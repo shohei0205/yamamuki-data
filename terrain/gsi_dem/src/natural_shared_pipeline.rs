@@ -36,7 +36,7 @@ const LEVELS: [(i64, f64); 8] = {
 };
 const FINEST_ERROR: f64 = LEVELS[0].1;
 const PROFILE: &str = "sibson-shared-no-lpf-z6-z13-symmetric-v2";
-const FIXED_PROFILE: &str = "local-hermite-smoothed-z6-z13-v1";
+const FIXED_PROFILE: &str = "local-hermite-smoothed-z6-z13-lod-v3";
 fn fully_inside(key: (u32, u32, u32), window: &[u32]) -> bool {
     if window.is_empty() {
         return true;
@@ -170,6 +170,10 @@ impl Dem {
             }
             self.cache.insert(key, a.clone());
             self.order.push_back(key);
+            DEM_READ_NS.fetch_add(
+                read_started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             return Ok(a);
         }
         let path = self
@@ -316,13 +320,41 @@ fn done(s: &Store, k: &str, v: Value) -> Result<()> {
     )?;
     Ok(())
 }
+thread_local! {
+    static SHAPE_PROGRESS: std::cell::Cell<Option<(i64,u64)>> = const { std::cell::Cell::new(None) };
+}
+struct ShapeProgress(Option<(i64, u64)>);
+impl ShapeProgress {
+    fn enter(z: i64, pass: u64) -> Self {
+        Self(SHAPE_PROGRESS.with(|state| state.replace(Some((z, pass)))))
+    }
+}
+impl Drop for ShapeProgress {
+    fn drop(&mut self) {
+        SHAPE_PROGRESS.with(|state| state.set(self.0));
+    }
+}
+fn annotate_progress(v: &mut Value) {
+    SHAPE_PROGRESS.with(|state| {
+        if let Some((z, pass)) = state.get() {
+            if v["z"].as_i64() == Some(z) {
+                v["phase"] = json!("fixed-shape");
+                v["shape_pass"] = json!(pass);
+            }
+        }
+    });
+}
 fn progress(root: &Path, mut v: Value) -> Result<()> {
     ensure!(
         !root.join("stop-requested").exists(),
         "停止要求を受けました。保存済み点・削減候補から再開できます"
     );
     #[cfg(not(test))]
-    crate::natural_shared_resources::check(root, 100 * 1024u64.pow(3))?;
+    crate::natural_shared_resources::check(
+        root,
+        crate::natural_shared_resources::MIN_FREE_DISK_BYTES,
+    )?;
+    annotate_progress(&mut v);
     v["resources"] = crate::natural_shared_resources::report();
     natural_inventory::progress(root, v)
 }
@@ -639,6 +671,30 @@ fn audit_all_policy(
     save: bool,
     stop_on_error: bool,
 ) -> Result<(bool, f64, u64)> {
+    let audit_signature = fit_cache::Verified::signature(s, inputs, "audit-values:v1")?;
+    let signature_key = format!("audit-signature-{z}");
+    let old_signature =
+        s.db.query_row(
+            "SELECT value FROM meta WHERE key=?",
+            [&signature_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if old_signature.as_deref() != Some(&audit_signature) {
+        let tx = s.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM audit WHERE z=?", [z])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES(?,?)",
+            params![signature_key, audit_signature],
+        )?;
+        tx.commit()?;
+    }
+    let mut reused_proofs = fit_cache::Verified::load_shared(s, z, inputs, "error:symmetric:v1")?;
+    let error_limit = LEVELS
+        .iter()
+        .find(|v| v.0 == z)
+        .context("監査品質がありません")?
+        .1;
     let epoch = s.epoch(z)?;
     let mut good = true;
     let mut maximum = 0f64;
@@ -659,19 +715,26 @@ fn audit_all_policy(
         let rasters = dem.read_many(group)?;
         let cached = {
             let mut stmt = s.db.prepare_cached(
-                "SELECT valid,up,down FROM audit WHERE z=? AND x=? AND y=? AND epoch=?",
+                "SELECT valid,up,down,epoch FROM audit WHERE z=? AND x=? AND y=?",
             )?;
             group
                 .iter()
-                .map(|i| {
-                    stmt.query_row(params![z, i.x, i.y, epoch], |r| {
-                        Ok((
-                            r.get::<_, u64>(0)?,
-                            r.get::<_, f64>(1)?,
-                            r.get::<_, f64>(2)?,
-                        ))
-                    })
-                    .optional()
+                .enumerate()
+                .map(|(k, i)| {
+                    let row = stmt
+                        .query_row(params![z, i.x, i.y], |r| {
+                            Ok((
+                                r.get::<_, u64>(0)?,
+                                r.get::<_, f64>(1)?,
+                                r.get::<_, f64>(2)?,
+                                r.get::<_, i64>(3)?,
+                            ))
+                        })
+                        .optional()?;
+                    Ok(row.and_then(|(valid, up, down, old)| {
+                        (old == epoch || (error == error_limit && reused_proofs.has(start + k)))
+                            .then_some((valid, up, down))
+                    }))
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -730,7 +793,13 @@ fn audit_all_policy(
             valid += a.valid;
             reused += usize::from(cached[k].is_some());
             good &= a.max <= error + 1e-8;
+            if save && error == error_limit && a.max <= error + 1e-8 {
+                reused_proofs.mark(&group[k]);
+            }
             if stop_on_error && !good {
+                if save {
+                    reused_proofs.save_shared(s)?;
+                }
                 progress(
                     root,
                     json!({"stage":"audit","z":z,"done":start+k+1,"total":inputs.len(),"maximum_directional_error":maximum,"valid_pixels":valid,"reused_inputs":reused,"fresh_inputs":start+k+1-reused,"early_failure":true,"workers":workers,"complete":false}),
@@ -738,12 +807,18 @@ fn audit_all_policy(
                 return Ok((false, maximum, valid));
             }
         }
+        if save && batch % 32 == 0 {
+            reused_proofs.save_shared(s)?;
+        }
         if batch % 4 == 0 || start + group.len() == inputs.len() {
             progress(
                 root,
                 json!({"stage":"audit","z":z,"done":start+group.len(),"total":inputs.len(),"maximum_directional_error":maximum,"valid_pixels":valid,"reused_inputs":reused,"fresh_inputs":start+group.len()-reused,"workers":workers,"profile":{"prepare_seconds":prepare_seconds,"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"elapsed_seconds":started.elapsed().as_secs_f64()},"complete":false}),
             )?;
         }
+    }
+    if save {
+        reused_proofs.save_shared(s)?;
     }
     Ok((good, maximum, valid))
 }
@@ -872,7 +947,7 @@ fn audit_affected_cached(
 /// 未生成地域の巨大な空円を避ける初期点。各PNGの実在する最高点を一つ置く。
 /// 初期点は固定せず、通常の誤差条件による削減対象とする。
 fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) -> Result<()> {
-    let stage = "seed-fixed-features-v1";
+    let stage = "seed-fixed-features-lod-v2";
     if state(s, stage)?.is_some() {
         return Ok(());
     }
@@ -882,7 +957,7 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
         .collect::<HashMap<_, _>>();
     let cursor =
         s.db.query_row(
-            "SELECT value FROM meta WHERE key='seed-feature-cursor'",
+            "SELECT value FROM meta WHERE key='seed-feature-lod-cursor'",
             [],
             |r| r.get::<_, String>(0),
         )
@@ -900,6 +975,7 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
                 }
             }
         }
+        let field = crate::natural_lod_policy::Field::new(&neighbors);
         let get = |x: i32, y: i32| -> Option<f64> {
             neighbors
                 .get(&(x.div_euclid(256), y.div_euclid(256)))
@@ -933,30 +1009,39 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
             if !peak && !pit {
                 continue;
             }
-            let mut lo = h;
-            let mut hi = h;
-            for dy in -12..=12 {
-                for dx in -12..=12 {
-                    if let Some(v) = get(x + dx, y + dy) {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                        peak &= v <= h;
-                        pit &= v >= h;
-                    }
-                }
+            if let Some((min_z, relief)) = field.minimum_level(x, y, h, peak, pit) {
+                anchors.push((
+                    quant([
+                        (input.x as f64 * 256. + x as f64 + 0.5) * STEP,
+                        (input.y as f64 * 256. + y as f64 + 0.5) * STEP,
+                        h,
+                    ])?,
+                    min_z,
+                    if peak { "peak" } else { "pit" },
+                    relief,
+                ));
             }
-            if peak && h - lo >= 3. || pit && hi - h >= 3. {
-                anchors.push(quant([
-                    (input.x as f64 * 256. + x as f64 + 0.5) * STEP,
-                    (input.y as f64 * 256. + y as f64 + 0.5) * STEP,
+        }
+        // 広い斜面の形を支える点は、2.4km四方に最大1点だけ残す。
+        // 細かな極値の全点固定を戻さず、強い起伏がある領域の高さを保持する。
+        let h = center[128 * 256 + 128];
+        let [low, high] = field.range(128, 128, 128);
+        if h.is_finite() && high - low >= 78.125 {
+            anchors.push((
+                quant([
+                    (input.x as f64 * 256. + 128.5) * STEP,
+                    (input.y as f64 * 256. + 128.5) * STEP,
                     h,
-                ])?);
-            }
+                ])?,
+                6,
+                "shape",
+                high - low,
+            ));
         }
         if !anchors.is_empty() {
             // 既存のXYは、画素中心そのものの保護標高へ揃えてから追加する。
             let tx = s.db.unchecked_transaction()?;
-            for q in &anchors {
+            for (q, _, _, _) in &anchors {
                 tx.execute(
                     "UPDATE points SET h=?3 WHERE x=?1 AND y=?2 AND guard<>1",
                     params![q[0], q[1], q[2]],
@@ -964,9 +1049,10 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
             }
             tx.commit()?;
             s.bump(13)?;
-            s.insert_batch(13, &anchors)?;
+            s.insert_batch(13, &anchors.iter().map(|a| a.0).collect::<Vec<_>>())?;
             let tx = s.db.unchecked_transaction()?;
-            for q in &anchors {
+            for (q, min_z, kind, relief) in &anchors {
+                tx.execute("INSERT INTO feature_min_levels SELECT id,?3,?4,?5 FROM points WHERE x=?1 AND y=?2 ON CONFLICT(id) DO UPDATE SET min_z=min(min_z,excluded.min_z),relief=max(relief,excluded.relief)",params![q[0],q[1],min_z,kind,relief])?;
                 tx.execute(
                     "UPDATE points SET guard=2 WHERE x=?1 AND y=?2 AND guard=0",
                     params![q[0], q[1]],
@@ -975,7 +1061,7 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
             tx.commit()?;
         }
         s.db.execute(
-            "INSERT OR REPLACE INTO meta VALUES('seed-feature-cursor',?1)",
+            "INSERT OR REPLACE INTO meta VALUES('seed-feature-lod-cursor',?1)",
             [(n + 1).to_string()],
         )?;
         if n % 32 == 0 || n + 1 == inputs.len() {
@@ -988,7 +1074,7 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
     done(
         s,
         stage,
-        json!({"policy":"protected maxima and minima of smoothed DEM; radius 12 pixels, prominence 3m; retained at all levels","epoch":s.epoch(13)?}),
+        json!({"policy":crate::natural_lod_policy::descriptor(),"epoch":s.epoch(13)?}),
     )?;
     Ok(())
 }
@@ -1788,7 +1874,7 @@ fn prune_serial(
     let mut patch_cache: Option<Patch> = None;
     let mut witnesses = Vec::new();
     loop {
-        let id=s.db.query_row("SELECT a.id FROM active a JOIN points p ON p.id=a.id WHERE a.z=? AND a.id>? AND p.guard=0 ORDER BY a.id LIMIT 1",params![z,cursor],|r|r.get::<_,i64>(0)).optional()?;
+        let id=s.db.query_row("SELECT a.id FROM active a JOIN points p ON p.id=a.id WHERE a.z=? AND a.id>? AND p.guard<>1 AND (p.guard=0 OR (?1<13 AND NOT EXISTS(SELECT 1 FROM feature_min_levels f WHERE f.id=p.id AND f.min_z<=?1))) ORDER BY a.id LIMIT 1",params![z,cursor],|r|r.get::<_,i64>(0)).optional()?;
         let Some(id) = id else { break };
         let q = s.point(id)?;
         let refresh = patch_cache.as_ref().is_none_or(|p| {
@@ -2083,26 +2169,7 @@ fn repair_certify_fit(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) -
 }
 // 挿入空洞とその頂点の一周近傍を含め、傾き復元が変わる範囲も無効化する。
 fn repair_support_circles(p: &Patch, xy: [f64; 2]) -> Result<Vec<[f64; 3]>> {
-    let faces = p
-        .model
-        .base
-        .faces_for_point([xy[0] - p.origin[0], xy[1] - p.origin[1]])?;
-    let mut selected = BTreeSet::new();
-    for face in faces {
-        selected.insert(face);
-        for &vertex in &p.model.base.topology.triangles[face * 3..face * 3 + 3] {
-            selected.extend(p.model.base.incident[vertex].iter().copied());
-        }
-    }
-    Ok(selected
-        .into_iter()
-        .map(|face| {
-            let mut c = p.model.base.circles[face];
-            c[0] += p.origin[0];
-            c[1] += p.origin[1];
-            c
-        })
-        .collect())
+    p.change_support_circles(xy)
 }
 fn repair_insert(
     s: &Store,
@@ -2119,6 +2186,8 @@ fn repair_insert(
         circles.extend(repair_support_circles(p, xy)?);
         angles.invalidate(&circles);
         errors.invalidate(&circles);
+        angles.refresh_shared(s)?;
+        errors.refresh_shared(s)?;
     }
     Ok(changed)
 }
@@ -2137,9 +2206,9 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
         repair_certify_fit(s, inputs, dem, root)?;
     }
     let spatial_inputs = input_index(inputs);
-    let local_checks = z < 13 && std::env::var_os("TERRAIN_FULL_CERTIFY").is_none();
-    let mut angle_proofs = fit_cache::Verified::empty(inputs);
-    let mut error_proofs = fit_cache::Verified::empty(inputs);
+    let local_checks = std::env::var_os("TERRAIN_FULL_CERTIFY").is_none();
+    let mut angle_proofs = fit_cache::Verified::load_shared(s, z, inputs, "angle:10deg:v1")?;
+    let mut error_proofs = fit_cache::Verified::load_shared(s, z, inputs, "error:symmetric:v1")?;
     let key = format!("certify-{z}");
     if state(s, &key)?.is_some_and(|v| v["epoch"].as_i64() == Some(s.epoch(z).unwrap_or(-1))) {
         return Ok(());
@@ -2192,20 +2261,30 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
         let mut prefetched = VecDeque::new();
         let mut unchanged_streak = 0usize;
         for (n, i) in inputs.iter().enumerate().skip(next) {
+            angle_proofs.refresh_shared(s)?;
+            error_proofs.refresh_shared(s)?;
             if local_checks && angle_proofs.has(n) {
                 continue;
             }
             let input_epoch = s.epoch(z)?;
             let before = changes;
             if prefetched.is_empty() && unchanged_streak >= 8 && prefetch_limit > 1 {
-                let bounds = inputs[n..(n + prefetch_limit).min(inputs.len())]
+                let selected = inputs
                     .iter()
-                    .map(rect)
+                    .enumerate()
+                    .skip(n)
+                    .filter(|(k, _)| !local_checks || !angle_proofs.has(*k))
+                    .take(prefetch_limit)
+                    .map(|(k, i)| (k, rect(i)))
                     .collect::<Vec<_>>();
-                prefetched = s.patches(z, &bounds)?.into();
+                let patches = s.patches(z, &selected.iter().map(|v| v.1).collect::<Vec<_>>())?;
+                prefetched = selected.into_iter().map(|v| v.0).zip(patches).collect();
             }
-            let mut p = if let Some(p) = prefetched.pop_front() {
-                p
+            while prefetched.front().is_some_and(|(k, _)| *k < n) {
+                prefetched.pop_front();
+            }
+            let mut p = if prefetched.front().is_some_and(|(k, _)| *k == n) {
+                prefetched.pop_front().unwrap().1
             } else {
                 s.patch(z, rect(i))?
             };
@@ -2221,6 +2300,7 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                         recertification_changes += 1;
                         angle_proofs.clear();
                         error_proofs.clear();
+                        s.invalidate_validation(z)?;
                     }
                     p = rebuilt;
                     rebuilt_at = changes;
@@ -2528,6 +2608,7 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                 }
             }
             if local_checks && input_epoch == s.epoch(z)? {
+                angle_proofs.refresh_shared(s)?;
                 angle_proofs.mark(i);
             }
             if changes == before {
@@ -2537,6 +2618,8 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                 prefetched.clear();
             }
             if n % 32 == 0 || n + 1 == inputs.len() {
+                angle_proofs.save_shared(s)?;
+                error_proofs.save_shared(s)?;
                 save_certify_cursor(s, z, inputs.len(), pass, n + 1, changes, min)?;
             }
             if n % 32 == 0 {
@@ -2546,13 +2629,16 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                 )?;
             }
         }
+        if changes == 0 && local_checks && angle_proofs.count() < inputs.len() {
+            // 中断カーソルが先へ進んでいても、未証明の領域を残して完了しない。
+            continue;
+        }
         if changes == 0 {
             let error = LEVELS.iter().find(|v| v.0 == z).unwrap().1;
-            let (ok, max, valid) = if local_checks && error_proofs.count() < inputs.len() {
-                (false, 0., 0)
-            } else {
-                audit_all_policy(s, z, error, inputs, dem, root, true, true)?
-            };
+            angle_proofs.save_shared(s)?;
+            error_proofs.save_shared(s)?;
+            let (ok, max, valid) = audit_all_policy(s, z, error, inputs, dem, root, true, true)?;
+            error_proofs = fit_cache::Verified::load_shared(s, z, inputs, "error:symmetric:v1")?;
             if !ok {
                 if z == 13 {
                     repair_certify_fit(s, inputs, dem, root)?;
@@ -2604,6 +2690,19 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                         };
                         if audit.max <= error {
                             if local_checks {
+                                error_proofs.refresh_shared(s)?;
+                                s.db.execute(
+                                    "INSERT OR REPLACE INTO audit VALUES(?,?,?,?,?,?,?)",
+                                    params![
+                                        z,
+                                        input.x,
+                                        input.y,
+                                        s.epoch(z)?,
+                                        audit.valid,
+                                        audit.up,
+                                        audit.down
+                                    ],
+                                )?;
                                 error_proofs.mark(input);
                             }
                             continue;
@@ -2623,6 +2722,8 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                         restored += 1;
                         repaired = true;
                     }
+                    angle_proofs.save_shared(s)?;
+                    error_proofs.save_shared(s)?;
                     progress(
                         root,
                         json!({"stage":"certify-repair","z":z,"pass":pass,
@@ -2658,6 +2759,8 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                     )?;
                 }
             }
+            angle_proofs.save_shared(s)?;
+            error_proofs.save_shared(s)?;
             done(
                 s,
                 &key,
@@ -2959,7 +3062,7 @@ fn pack_levels(
         }
     }
     if fixed_job(job) {
-        c.execute("INSERT OR REPLACE INTO metadata VALUES('fixed_slope_generation',?1)",[json!({"slopeMode":"local-hermite-v1","errorEvaluationMultiplier":1,"sourceSmoothing":job["source_smoothing"],"fixedSlopeAdjustment":{"mode":"local-hermite-v1","certifiedMultiplier":1,"peakGuardMetres":0.5,"storedCoefficientBytes":0}}).to_string()])?;
+        c.execute("INSERT OR REPLACE INTO metadata VALUES('fixed_slope_generation',?1)",[json!({"slopeMode":"local-hermite-v1","errorEvaluationMultiplier":1,"sourceSmoothing":job["source_smoothing"],"fixedSlopeAdjustment":{"mode":"local-hermite-v1","certifiedMultiplier":1,"lodFeaturePolicy":crate::natural_lod_policy::descriptor(),"storedCoefficientBytes":0}}).to_string()])?;
     }
     for (k, v) in [
         ("format", json!("national-shared-xyz-v1")),
@@ -3113,8 +3216,9 @@ fn audit_saved_levels(
                 continue;
             };
             let audit_key = format!(
-                "direct-certified-angle-v5:fixed={}:E{error}:{checksum}",
-                dem.root.is_file()
+                "direct-certified-angle-v6:fixed={}:E{error}:guard{}:{checksum}",
+                dem.root.is_file(),
+                fixed_shape::peak_guard(z)
             );
             if let Some(old) = work
                 .query_row(
@@ -3202,6 +3306,7 @@ fn audit_saved_levels(
                     i,
                     &source,
                     dem,
+                    z,
                 )?;
             }
             let up = blocks.iter().map(|v| v.0).fold(0f64, f64::max);
@@ -3230,7 +3335,7 @@ fn audit_saved_levels(
     }
     let(count,total,up,down):(i64,i64,f64,f64)=work.query_row("SELECT count(*),coalesce(sum(valid),0),coalesce(max(up),0),coalesce(max(down),0) FROM audits",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     Ok(
-        json!({"audit_blocks":count,"total_audited_pixels":total,"maximum_up":up,"maximum_down":down,"newly_tested_pixels":tested,"maximum_up_this_run":maximum_up,"maximum_down_this_run":maximum_down,"evaluator":if dem.root.is_file(){"local-hermite-v1 multiplier 1 / decoded-distribution-XYZ"}else{"direct-Sibson / decoded-distribution-XYZ"},"shape_audited_pixels_this_run":shape_pixels,"new_sharp_peaks":if dem.root.is_file(){Some(0)}else{None},"peak_guard_metres":if dem.root.is_file(){Some(0.5)}else{None},"all_valid_pixels":true}),
+        json!({"audit_blocks":count,"total_audited_pixels":total,"maximum_up":up,"maximum_down":down,"newly_tested_pixels":tested,"maximum_up_this_run":maximum_up,"maximum_down_this_run":maximum_down,"evaluator":if dem.root.is_file(){"local-hermite-v1 multiplier 1 / decoded-distribution-XYZ"}else{"direct-Sibson / decoded-distribution-XYZ"},"shape_audited_pixels_this_run":shape_pixels,"new_sharp_peaks":if dem.root.is_file(){Some(0)}else{None},"peak_guard_metres_by_zoom":if dem.root.is_file(){Some(crate::natural_lod_policy::descriptor())}else{None},"all_valid_pixels":true}),
     )
 }
 fn verify_seams(root: &Path) -> Result<Value> {
@@ -3353,6 +3458,67 @@ fn configured_threads(default: usize) -> usize {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
         .clamp(1, available)
+}
+/// 性能試験用コピーで、同世代の形状検出を変更せず比較する。
+pub fn benchmark_shape(
+    root: &Path,
+    z: i64,
+    start: usize,
+    count: usize,
+    output: &Path,
+) -> Result<()> {
+    ensure!(
+        (6..=13).contains(&z) && count > 0 && count <= 1024,
+        "比較範囲が不正です"
+    );
+    let probe = Connection::open_with_flags(
+        root.join("work.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    ensure!(
+        probe
+            .query_row(
+                "SELECT value FROM meta WHERE key='benchmark_only'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .optional()?
+            .as_deref()
+            == Some("true"),
+        "性能試験用コピーだけを指定できます"
+    );
+    drop(probe);
+    let s = Store::open(&root.join("work.sqlite3"), usize::MAX)?;
+    let job: Value = serde_json::from_slice(&fs::read(root.join("job.json"))?)?;
+    let c = Connection::open_with_flags(
+        root.join("inputs.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut stmt = c.prepare(
+        "SELECT x,y,sha256 FROM inputs WHERE state='cached' AND verified=1 ORDER BY y,x",
+    )?;
+    let inputs = stmt
+        .query_map([], |r| {
+            Ok(Input {
+                x: r.get(0)?,
+                y: r.get(1)?,
+                sha: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(!inputs.is_empty(), "比較対象の原本がありません");
+    s.cache_level(z)?;
+    let mut dem = Dem {
+        root: job["identity"]["cache"]
+            .as_str()
+            .context("元DEMキャッシュなし")?
+            .into(),
+        cache: HashMap::new(),
+        order: VecDeque::new(),
+    };
+    let result = fixed_shape::benchmark(&s, z, &inputs, &mut dem, start, count)?;
+    fs::write(output, serde_json::to_vec_pretty(&result)?)?;
+    Ok(())
 }
 /// 本番と分離した限定キューで、同じ削減・誤差証明を計測する。配布物は作らない。
 pub fn benchmark_prune(root: &Path, z: i64, limit: usize) -> Result<()> {
@@ -3554,7 +3720,19 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
             let (fine, _) = pair[0];
             let (z, e) = pair[1];
             timed(root, &format!("prune-{z}"), || {
-                prune(&s, z, fine, e, &inputs, &mut dem, root)
+                prune(
+                    &s,
+                    z,
+                    fine,
+                    if fixed_job(&job) {
+                        crate::natural_lod_policy::prune_target(z, e)
+                    } else {
+                        e
+                    },
+                    &inputs,
+                    &mut dem,
+                    root,
+                )
             })?;
             timed(root, &format!("certify-{z}"), || {
                 certify(&s, z, &inputs, &mut dem, root)
@@ -3603,6 +3781,34 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shape_progress_preserves_parent_pass_across_nested_certification() {
+        let mut initial = serde_json::json!({"stage":"certify","z":13,"pass":1});
+        super::annotate_progress(&mut initial);
+        assert!(initial.get("shape_pass").is_none());
+        {
+            let _outer = super::ShapeProgress::enter(13, 7);
+            let mut nested = initial.clone();
+            super::annotate_progress(&mut nested);
+            assert_eq!(nested["pass"], 1);
+            assert_eq!(nested["shape_pass"], 7);
+            assert_eq!(nested["phase"], "fixed-shape");
+            {
+                let _inner = super::ShapeProgress::enter(12, 3);
+                let mut other = serde_json::json!({"z":12,"pass":2});
+                super::annotate_progress(&mut other);
+                assert_eq!(other["shape_pass"], 3);
+            }
+            let mut restored = initial.clone();
+            super::annotate_progress(&mut restored);
+            assert_eq!(restored["shape_pass"], 7);
+            let mut other = serde_json::json!({"z":12,"pass":1});
+            super::annotate_progress(&mut other);
+            assert!(other.get("phase").is_none());
+        }
+        super::annotate_progress(&mut initial);
+        assert!(initial.get("shape_pass").is_none());
+    }
     use super::*;
     fn temporary() -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4616,6 +4822,224 @@ mod tests {
         proof.invalidate(&circles);
         assert!(!proof.has(0));
         assert!(proof.has(1));
+        drop(s);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn phase_proofs_survive_restart_only_outside_certified_insert_scopes() -> Result<()> {
+        let root = temporary();
+        fixture(&root)?;
+        let (s, job, inputs) = initialize(&root, 8192, &[14500, 6400, 14503, 6401])?;
+        s.db.execute(
+            "INSERT OR IGNORE INTO active SELECT 12,id FROM points WHERE guard=1",
+            [],
+        )?;
+        s.bump(12)?;
+        s.db.execute("INSERT OR REPLACE INTO meta VALUES('fixed-slope','1')", [])?;
+        let b = fit_bounds(&inputs[0]);
+        for y in 0..17 {
+            for x in 0..17 {
+                s.insert(
+                    12,
+                    quant([
+                        b[0] + STEP * (x as f64 * 16. + 0.5),
+                        b[1] + STEP * (y as f64 * 16. + 0.5),
+                        0.,
+                    ])?,
+                    false,
+                )?;
+            }
+        }
+        let mut dem = Dem {
+            root: PathBuf::from(job["identity"]["cache"].as_str().unwrap()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        let error = LEVELS.iter().find(|v| v.0 == 12).unwrap().1;
+        assert!(audit_all(&s, 12, error, &inputs, &mut dem, &root, true)?.0);
+        for kind in ["angle:10deg:v1", "shape:guard-0.5:v1"] {
+            let mut proof = fit_cache::Verified::load_shared(&s, 12, &inputs, kind)?;
+            for input in &inputs {
+                proof.mark(input);
+            }
+            proof.save_shared(&s)?;
+        }
+        let mut p = s.patch(12, b)?;
+        assert!(s.insert_cached(
+            12,
+            quant([b[0] + STEP * 127.37, b[1] + STEP * 129.71, 1.])?,
+            &mut p
+        )?);
+        for kind in ["angle:10deg:v1", "shape:guard-0.5:v1", "error:symmetric:v1"] {
+            let proof = fit_cache::Verified::load_shared(&s, 12, &inputs, kind)?;
+            assert!(!proof.has(0), "{kind}");
+            assert!(proof.has(1), "{kind}");
+        }
+        let incremental = audit_all(&s, 12, error, &inputs, &mut dem, &root, true)?;
+        let progress: Value = serde_json::from_slice(&fs::read(root.join("progress.json"))?)?;
+        assert_eq!(progress["reused_inputs"], 1);
+        assert_eq!(progress["fresh_inputs"], 1);
+        let mut maximum = 0f64;
+        let mut valid = 0u64;
+        for input in &inputs {
+            let patch = s.patch(12, rect(input))?;
+            let raster = dem.read(input)?;
+            let full = audit_patch(&patch, input, &raster)?;
+            maximum = maximum.max(full.max);
+            valid += full.valid;
+        }
+        assert_eq!(incremental, (maximum <= error + 1e-8, maximum, valid));
+        drop(s);
+        let s = Store::open(&root.join("work.sqlite3"), 8192)?;
+        let mut proof = fit_cache::Verified::load_shared(&s, 12, &inputs, "shape:guard-0.5:v1")?;
+        assert!(!proof.has(0));
+        assert!(proof.has(1));
+        s.invalidate_validation(12)?;
+        proof.refresh_shared(&s)?;
+        assert_eq!(proof.count(), 0);
+        for i in &inputs {
+            proof.mark(i);
+        }
+        proof.save_shared(&s)?;
+        s.bump(12)?;
+        proof.refresh_shared(&s)?;
+        assert_eq!(proof.count(), 0);
+        drop(s);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn missing_change_history_and_changed_input_identity_reject_phase_proofs() -> Result<()> {
+        let root = temporary();
+        fixture(&root)?;
+        let (s, _, inputs) = initialize(&root, 8192, &[14500, 6400, 14503, 6401])?;
+        let mut proof = fit_cache::Verified::load_shared(&s, 13, &inputs, "shape:guard-0.5:v1")?;
+        for i in &inputs {
+            proof.mark(i);
+        }
+        proof.save_shared(&s)?;
+        let mut changed = inputs.clone();
+        changed[0].sha = "different".into();
+        assert_eq!(
+            fit_cache::Verified::load_shared(&s, 13, &changed, "shape:guard-0.5:v1")?.count(),
+            0
+        );
+        for i in &inputs {
+            proof.mark(i);
+        }
+        proof.save_shared(&s)?;
+        let b = rect(&inputs[0]);
+        s.insert(
+            13,
+            quant([b[0] + STEP * 125.3, b[1] + STEP * 129.7, 1.])?,
+            false,
+        )?;
+        s.db.execute("DELETE FROM validation_changes WHERE z=13", [])?;
+        assert_eq!(
+            fit_cache::Verified::load_shared(&s, 13, &inputs, "shape:guard-0.5:v1")?.count(),
+            0
+        );
+        drop(s);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn changed_height_invalidates_local_phase_proofs_and_untracked_deletion_fails_closed()
+    -> Result<()> {
+        let root = temporary();
+        fixture(&root)?;
+        let (s, _, inputs) = initialize(&root, 8192, &[14500, 6400, 14503, 6401])?;
+        s.db.execute("INSERT OR REPLACE INTO meta VALUES('fixed-slope','1')", [])?;
+        let b = fit_bounds(&inputs[0]);
+        for y in 0..17 {
+            for x in 0..17 {
+                s.insert(
+                    13,
+                    quant([
+                        b[0] + STEP * (x as f64 * 16. + 0.5),
+                        b[1] + STEP * (y as f64 * 16. + 0.5),
+                        0.,
+                    ])?,
+                    false,
+                )?;
+            }
+        }
+        let mut proof = fit_cache::Verified::load_shared(&s, 13, &inputs, "shape:guard-0.5:v1")?;
+        for i in &inputs {
+            proof.mark(i);
+        }
+        proof.save_shared(&s)?;
+        let point = quant([b[0] + STEP * 128.5, b[1] + STEP * 128.5, 1.])?;
+        assert!(s.replace_finest_height(point)?);
+        proof.refresh_shared(&s)?;
+        assert!(!proof.has(0));
+        assert!(proof.has(1));
+        proof.save_shared(&s)?;
+        let id = s.db.query_row(
+            "SELECT id FROM points WHERE x=? AND y=?",
+            params![point[0], point[1]],
+            |r| r.get::<_, i64>(0),
+        )?;
+        s.set_active(13, id, false)?;
+        proof.refresh_shared(&s)?;
+        assert_eq!(proof.count(), 0);
+        drop(s);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn coarse_pruning_releases_fine_only_guards_but_keeps_major_features() -> Result<()> {
+        let root = temporary();
+        fixture(&root)?;
+        let (s, job, inputs) = initialize(&root, 8192, &[14500, 6400, 14503, 6401])?;
+        let b = rect(&inputs[0]);
+        let mut ids = Vec::new();
+        for (x, y, min_z) in [
+            (50., 50., Some(6)),
+            (120., 70., Some(13)),
+            (80., 160., None),
+        ] {
+            let q = quant([b[0] + STEP * x, b[1] + STEP * y, 0.])?;
+            s.insert(13, q, false)?;
+            let id = s.db.query_row(
+                "SELECT id FROM points WHERE x=? AND y=?",
+                params![q[0], q[1]],
+                |r| r.get::<_, i64>(0),
+            )?;
+            s.db.execute("UPDATE points SET guard=2 WHERE id=?", [id])?;
+            if let Some(z) = min_z {
+                s.db.execute(
+                    "INSERT INTO feature_min_levels VALUES(?,?,'peak',100.)",
+                    params![id, z],
+                )?;
+            }
+            ids.push(id);
+        }
+        let mut dem = Dem {
+            root: PathBuf::from(job["identity"]["cache"].as_str().unwrap()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        prune(&s, 12, 13, 37.5, &inputs, &mut dem, &root)?;
+        let active = |id| -> Result<bool> {
+            Ok(s.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active WHERE z=12 AND id=?)",
+                [id],
+                |r| r.get(0),
+            )?)
+        };
+        assert!(active(ids[0])?);
+        assert!(!active(ids[1])?);
+        assert!(!active(ids[2])?);
+        assert_eq!(
+            s.db.query_row(
+                "SELECT count(*) FROM active WHERE z=13 AND id IN (?1,?2,?3)",
+                params![ids[0], ids[1], ids[2]],
+                |r| r.get::<_, i64>(0)
+            )?,
+            3
+        );
         drop(s);
         fs::remove_dir_all(root)?;
         Ok(())

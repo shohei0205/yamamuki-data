@@ -59,6 +59,9 @@ impl Tile {
         Ok(bytes)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("tile_envelope_parse");
+
         ensure!(
             bytes.len() >= 56 && bytes.len() <= 16777320 && &bytes[..4] == b"NTS1",
             "地形タイルの形式・長さが不正です"
@@ -114,6 +117,9 @@ impl Tile {
 }
 
 pub fn point_hash(points: &[[i32; 3]]) -> [u8; 32] {
+    #[cfg(feature = "decode-profile")]
+    let _timing = crate::decode_profile::span("xyz_sha256");
+
     let mut hash = Sha256::new();
     for p in points {
         for v in p {
@@ -121,6 +127,12 @@ pub fn point_hash(points: &[[i32; 3]]) -> [u8; 32] {
         }
     }
     hash.finalize().into()
+}
+
+struct DecodedTile {
+    points: Arc<Vec<[i32; 3]>>,
+    // 自分と祖先ごとの最大相対深さ。別の子から参照しても制限を再検査できる。
+    dependencies: Vec<(Key, usize)>,
 }
 
 pub struct Database {
@@ -133,7 +145,7 @@ pub struct Database {
     /// 元DEMに対する上下の許容誤差の大きい方。表示側のLOD選択に使う。
     pub level_errors: HashMap<u32, f64>,
     pub fixed_slope_levels: HashSet<u32>,
-    cache: HashMap<Key, Arc<Vec<[i32; 3]>>>,
+    cache: HashMap<Key, DecodedTile>,
 }
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -284,20 +296,46 @@ impl Database {
             .query_row(params![self.dataset,self.levels.get(&key.0).context("ズームがありません")?,key.1,key.2],|r|r.get(0))?)
     }
     pub fn tile(&self, key: Key) -> Result<Tile> {
-        let (encoding,bytes):(String,Vec<u8>)=self.connection.query_row("SELECT encoding,payload FROM terrain_tiles WHERE dataset_key=?1 AND level_key=?2 AND x=?3 AND y=?4",params![self.dataset,self.levels.get(&key.0).context("親または指定ズームがありません")?,key.1,key.2],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("sqlite_statement_prepare");
+        let mut statement=self.connection.prepare("SELECT encoding,payload FROM terrain_tiles WHERE dataset_key=?1 AND level_key=?2 AND x=?3 AND y=?4")?;
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("sqlite_blob_read");
+        let (encoding, bytes): (String, Vec<u8>) = statement.query_row(
+            params![
+                self.dataset,
+                self.levels
+                    .get(&key.0)
+                    .context("親または指定ズームがありません")?,
+                key.1,
+                key.2
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
         ensure!(encoding == ENCODING, "未対応の地形圧縮形式です");
         Tile::decode(&bytes)
     }
     pub fn points(&mut self, key: Key) -> Result<Arc<Vec<[i32; 3]>>> {
         if let Some(points) = self.cache.get(&key) {
-            return Ok(points.clone());
+            return Ok(points.points.clone());
         }
-        // 依存検査で読んだ圧縮BLOBを復号にも使い、同じタイルを二度読まない。
-        let mut tiles = HashMap::new();
-        self.check_dependencies(key, &mut HashSet::new(), 0, &mut tiles)?;
-        if self.cache.values().map(|p| p.len() * 12).sum::<usize>() > 256 * 1024 * 1024 {
+        // 検査で再利用する親が途中で破棄されないよう、削除は検査前に行う。
+        if self
+            .cache
+            .values()
+            .map(|p| p.points.len() * 12)
+            .sum::<usize>()
+            > 256 * 1024 * 1024
+        {
             self.cache.retain(|k, _| k.0 == 6);
         }
+        // 未読BLOBだけを検査・復号で共有し、復号済み親は検査結果も再利用する。
+        let mut tiles = HashMap::new();
+        self.check_dependencies(key, &mut HashSet::new(), 0, &mut tiles)?;
         self.restore(key, &mut HashSet::new(), 0, &mut tiles)
     }
     fn check_dependencies(
@@ -308,6 +346,14 @@ impl Database {
         tiles: &mut HashMap<Key, Tile>,
     ) -> Result<()> {
         ensure!(depth <= 2, "地形の差分依存が深すぎます");
+        if let Some(cached) = self.cache.get(&key) {
+            for &(ancestor, relative_depth) in &cached.dependencies {
+                ensure!(depth + relative_depth <= 2, "地形の差分依存が深すぎます");
+                deps.insert(ancestor);
+                ensure!(deps.len() <= 16, "地形の依存数が多すぎます");
+            }
+            return Ok(());
+        }
         deps.insert(key);
         ensure!(deps.len() <= 16, "地形の依存数が多すぎます");
         let parents = if let Some(tile) = tiles.get(&key) {
@@ -332,7 +378,7 @@ impl Database {
         tiles: &mut HashMap<Key, Tile>,
     ) -> Result<Arc<Vec<[i32; 3]>>> {
         if let Some(points) = self.cache.get(&key) {
-            return Ok(points.clone());
+            return Ok(points.points.clone());
         }
         ensure!(depth < 3, "地形の差分依存が深すぎます");
         deps.insert(key);
@@ -341,9 +387,18 @@ impl Database {
             .remove(&key)
             .context("依存検査済みの地形タイルがありません")?;
         let mut parents = Vec::new();
+        let mut dependencies = HashMap::from([(key, 0usize)]);
         for parent in tile.parents {
             ensure!(parent.0 < key.0, "親タイルは粗いズームでなければなりません");
             parents.push(self.restore(parent, deps, depth + 1, tiles)?);
+            let cached = self
+                .cache
+                .get(&parent)
+                .context("復号済み親の依存検査情報がありません")?;
+            for &(ancestor, distance) in &cached.dependencies {
+                let entry = dependencies.entry(ancestor).or_default();
+                *entry = (*entry).max(distance + 1);
+            }
         }
         let parent_slices = parents.iter().map(|p| p.as_slice()).collect::<Vec<_>>();
         let points =
@@ -353,7 +408,13 @@ impl Database {
             "地形XYZの点数またはSHA-256が一致しません"
         );
         let points = Arc::new(points);
-        self.cache.insert(key, points.clone());
+        self.cache.insert(
+            key,
+            DecodedTile {
+                points: points.clone(),
+                dependencies: dependencies.into_iter().collect(),
+            },
+        );
         Ok(points)
     }
     /// 全国生成で初期点を走査するとき、復号済み全タイルを常駐させない。

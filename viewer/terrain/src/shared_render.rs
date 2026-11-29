@@ -229,10 +229,170 @@ impl LandcoverGpu {
     }
 }
 #[derive(Clone)]
+struct PreviousMeshPipelines {
+    compute: wgpu::ComputePipeline,
+    read_layout: wgpu::BindGroupLayout,
+    write_layout: wgpu::BindGroupLayout,
+}
+impl PreviousMeshPipelines {
+    fn new(
+        device: &wgpu::Device,
+        base: &wgpu::BindGroupLayout,
+        landcover: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let read_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("旧描画格子の読取"),
+            entries: &[storage_layout(0)],
+        });
+        let mut output = storage_layout(0);
+        output.visibility = wgpu::ShaderStages::COMPUTE;
+        output.ty = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let mut tasks = storage_layout(1);
+        tasks.visibility = wgpu::ShaderStages::COMPUTE;
+        let write_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("旧描画格子の作成"),
+            entries: &[output, tasks],
+        });
+        let source = previous_mesh_shader_source();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("旧描画格子の前計算"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[base, landcover, &write_layout],
+            push_constant_ranges: &[],
+        });
+        let compute = crate::gpu_profile::timed("旧描画格子の前計算", || {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("旧描画格子の前計算"),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some("prepare_previous_mesh"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        Self {
+            compute,
+            read_layout,
+            write_layout,
+        }
+    }
+}
+struct PreviousMesh {
+    read: wgpu::BindGroup,
+    write: wgpu::BindGroup,
+    groups: [u32; 2],
+    stamp: Option<([u64; 2], u32, bool, bool)>,
+    available: bool,
+    bytes: u64,
+}
+impl PreviousMesh {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: &PreviousMeshPipelines,
+        jobs: &[[u32; 4]],
+        vertices: u64,
+    ) -> Self {
+        // 極端に大きい旧格子は追加確保せず、その遷移を一括切替にする。
+        let available = vertices * 16 <= u64::from(device.limits().max_storage_buffer_binding_size)
+            && jobs.len() <= device.limits().max_compute_workgroups_per_dimension as usize
+            && jobs
+                .iter()
+                .all(|j| j[3].div_ceil(64) <= device.limits().max_compute_workgroups_per_dimension);
+        let bytes = if available {
+            (vertices * 16).max(16)
+        } else {
+            16
+        };
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("旧描画格子の頂点表"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let dummy = [[0u32; 4]];
+        let tasks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("旧描画格子の評価区画"),
+            contents: bytemuck::cast_slice(if jobs.is_empty() { &dummy } else { jobs }),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let read = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("旧描画格子の参照"),
+            layout: &pipelines.read_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: output.as_entire_binding(),
+            }],
+        });
+        let write = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("旧描画格子の評価先"),
+            layout: &pipelines.write_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tasks.as_entire_binding(),
+                },
+            ],
+        });
+        let groups = if available {
+            [
+                jobs.iter().map(|j| j[3].div_ceil(64)).max().unwrap_or(0),
+                jobs.len() as u32,
+            ]
+        } else {
+            [0; 2]
+        };
+        Self {
+            read,
+            write,
+            groups,
+            stamp: None,
+            available,
+            bytes: bytes + tasks.size(),
+        }
+    }
+}
+fn previous_mesh_jobs(
+    records: &mut [Record],
+    links: &mut Vec<u32>,
+    plans: &[Option<PreviousPlan>],
+) -> (Vec<[u32; 4]>, u64) {
+    let mut jobs = Vec::new();
+    let mut vertices = 0u64;
+    for (i, plan) in plans.iter().enumerate() {
+        let owner = records.len() - plans.len() + i;
+        let Some(plan) = plan else { continue };
+        records[owner].transition[1] = links.len() as u32 + 1;
+        for (i, part) in plan.plan.patches.iter().enumerate() {
+            let count = (part.bounds[3] as u32 + 1).pow(2);
+            links.push(vertices as u32);
+            jobs.push([
+                owner as u32,
+                records[owner].draw[0] + i as u32 * 16,
+                vertices as u32,
+                count,
+            ]);
+            vertices += u64::from(count);
+        }
+    }
+    (jobs, vertices)
+}
+#[derive(Clone)]
 struct SharedPipelines {
     compute: wgpu::ComputePipeline,
     pipeline: wgpu::RenderPipeline,
     fast_pipeline: wgpu::RenderPipeline,
+    previous_mesh: Arc<PreviousMeshPipelines>,
     fallback: wgpu::RenderPipeline,
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
@@ -272,6 +432,7 @@ pub struct Renderer {
 
     pipeline: wgpu::RenderPipeline,
     fast_pipeline: wgpu::RenderPipeline,
+    previous_mesh: Arc<PreviousMeshPipelines>,
     fallback: wgpu::RenderPipeline,
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
@@ -281,7 +442,12 @@ pub struct Renderer {
 fn storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT
+            | if matches!(binding, 3 | 4 | 5) {
+                wgpu::ShaderStages::COMPUTE
+            } else {
+                wgpu::ShaderStages::empty()
+            },
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -311,9 +477,96 @@ pub(crate) struct PreviousPlan {
     pub plan: crate::shared_patches::Plan,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PreviousSeams {
+    candidates: Vec<u32>,
+    compact: Vec<u32>,
+    pad: f32,
+    single_field: u32,
+    background: bool,
+}
+
+impl PreviousSeams {
+    pub(crate) fn valid(&self, count: usize) -> bool {
+        self.pad.is_finite()
+            && self.pad >= 0.
+            && self.single_field <= 1
+            && self.candidates.len() <= count
+            && self.compact.len() <= count
+            && self
+                .candidates
+                .iter()
+                .chain(&self.compact)
+                .all(|i| (*i as usize) < count)
+    }
+}
+
+fn freeze_previous_seams(
+    records: &[Record],
+    links: &[u32],
+    owner: usize,
+    current: usize,
+    remap: &std::collections::HashMap<usize, u32>,
+) -> Option<PreviousSeams> {
+    let r = records[owner];
+    let map = |base: u32, count: u32| -> Option<Vec<u32>> {
+        links
+            .get(base as usize..base as usize + count as usize)?
+            .iter()
+            .filter(|&&id| (id as usize >= current) == (owner >= current))
+            .map(|&id| remap.get(&(id as usize)).copied())
+            .collect()
+    };
+    Some(PreviousSeams {
+        candidates: map(r.neighbors[0], r.data[3])?,
+        compact: map(r.blend_data[0], r.blend_data[1])?,
+        pad: f32::from_bits(r.draw[3]),
+        single_field: r.transition[3],
+        background: r.bounds[3] > 0.,
+    })
+}
+
+fn install_previous_seams(
+    records: &mut [Record],
+    links: &mut Vec<u32>,
+    owner: usize,
+    current: usize,
+    keys: &[Key],
+    seams: &PreviousSeams,
+) {
+    let mut append = |ids: &[u32]| {
+        let start = links.len() as u32;
+        links.extend(ids.iter().map(|i| current as u32 + i));
+        let end_base = links.len() as u32;
+        let mut begin = 0;
+        while begin < ids.len() {
+            let mut end = begin + 1;
+            while end < ids.len()
+                && keys[current + ids[end] as usize] == keys[current + ids[begin] as usize]
+            {
+                end += 1;
+            }
+            links.extend(std::iter::repeat_n(end as u32, end - begin));
+            begin = end;
+        }
+        (start, ids.len() as u32, end_base)
+    };
+    let (start, count, end_base) = append(&seams.candidates);
+    records[owner].neighbors[0] = start;
+    records[owner].neighbors[1] = end_base;
+    records[owner].data[3] = count;
+    let (start, count, end_base) = append(&seams.compact);
+    records[owner].blend_data = [start, count, end_base, 0];
+    records[owner].draw[3] = seams.pad.to_bits();
+    records[owner].transition[3] = seams.single_field;
+    records[owner].bounds[3] = f32::from(seams.background);
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LayoutSnapshot {
     #[serde(default)]
     pub previous: Vec<Option<PreviousPlan>>,
+    #[serde(default)]
+    pub previous_seams: Vec<Option<PreviousSeams>>,
     pub plans: Vec<crate::shared_patches::Plan>,
     pub camera: [f64; 10],
     pub render_camera: Camera,
@@ -445,6 +698,9 @@ struct CachedScene {
     records: Vec<Record>,
     plans: Vec<crate::shared_patches::Plan>,
     previous_plans: Vec<Option<PreviousPlan>>,
+    previous_seams: Vec<Option<PreviousSeams>>,
+    link_data: Vec<u32>,
+    previous_mesh: PreviousMesh,
     plan_inputs: Option<Arc<Vec<crate::shared_patches::Input>>>,
     plan_job: Option<std::sync::Mutex<std::sync::mpsc::Receiver<PreparedPlan>>>,
     plans_from_gpu: bool,
@@ -644,18 +900,38 @@ fn target(device: &wgpu::Device, size: [u32; 2], depth: bool) -> wgpu::Texture {
         view_formats: &[],
     })
 }
-fn render_shader_source() -> String {
+fn previous_mesh_shader_source() -> String {
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         include_str!("shared_render.wgsl"),
         include_str!("globe.wgsl"),
-        include_str!("atmosphere.wgsl")
+        include_str!("atmosphere.wgsl"),
+        include_str!("previous_mesh.wgsl")
+    )
+}
+fn render_shader_source() -> String {
+    let source = include_str!("shared_render.wgsl").replace(
+        "vertices[k]=previousVertex(ids[k],part,owner);",
+        "vertices[k]=previousVertices[links[r.transition.y-1u+j]+ids[k]].xyz;",
+    );
+    format!(
+        "{}\n{}\n{}\n{}",
+        source,
+        include_str!("globe.wgsl"),
+        include_str!("atmosphere.wgsl"),
+        "@group(2) @binding(0) var<storage,read> previousVertices:array<vec4<f32>>;"
     )
 }
 // 通常表示では旧スナップショットの変形を使わない。分岐をGPUへ残すだけでも
 // レジスター使用量が増えるため、同じ接合式だけを使う専用プログラムにする。
 fn regular_render_shader_source() -> String {
     let mut source = render_shader_source();
+    let start = source.find("fn previousOwner(").unwrap();
+    let end = source[start..].find("fn levelColor(").unwrap() + start;
+    source.replace_range(
+        start..end,
+        "fn previousOwner(q:vec2<f32>,owner:u32)->u32{return 0xffffffffu;}\n",
+    );
     let start = source.find("fn surfaceFor(").unwrap();
     let end = source[start..].find("fn surface(q:").unwrap() + start;
     source.replace_range(start..end,"fn surfaceFor(q:vec2<f32>,owner:u32,allowMorph:bool)->vec3<f32>{return blend(q,owner,false); }\n");
@@ -732,7 +1008,8 @@ impl Renderer {
                                 storage_layout(7),
                                 wgpu::BindGroupLayoutEntry {
                                     binding: 1,
-                                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT
+                                        | wgpu::ShaderStages::COMPUTE,
                                     ty: wgpu::BindingType::Buffer {
                                         ty: wgpu::BufferBindingType::Uniform,
                                         has_dynamic_offset: false,
@@ -742,9 +1019,24 @@ impl Renderer {
                                 },
                             ],
                         });
+                    let previous_mesh_layout =
+                        d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("旧描画格子の読取"),
+                            entries: &[storage_layout(0)],
+                        });
+                    let previous_mesh_job = scope.spawn({
+                        let d = d.clone();
+                        let base = bind_layout.clone();
+                        let landcover = landcover.layout.clone();
+                        move || Arc::new(PreviousMeshPipelines::new(&d, &base, &landcover))
+                    });
                     let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: None,
-                        bind_group_layouts: &[&bind_layout, &landcover.layout],
+                        bind_group_layouts: &[
+                            &bind_layout,
+                            &landcover.layout,
+                            &previous_mesh_layout,
+                        ],
                         push_constant_ranges: &[],
                     });
                     let mut descriptor = wgpu::RenderPipelineDescriptor {
@@ -788,7 +1080,22 @@ impl Renderer {
                         multiview: None,
                         cache: None,
                     };
-                    let (pipeline, fast_pipeline) = std::thread::scope(|scope| {
+                    let (pipeline, fast_pipeline, control) = std::thread::scope(|scope| {
+                        let control = scope.spawn(|| {
+                            let mut control_descriptor = descriptor.clone();
+                            control_descriptor.vertex.entry_point = Some("control_vs");
+                            control_descriptor.fragment.as_mut().unwrap().entry_point =
+                                Some("control_fs");
+                            control_descriptor.depth_stencil.as_mut().unwrap().bias =
+                                wgpu::DepthBiasState {
+                                    constant: 2,
+                                    slope_scale: 1.,
+                                    clamp: 0.,
+                                };
+                            crate::gpu_profile::timed("制御点ワイヤー", || {
+                                d.create_render_pipeline(&control_descriptor)
+                            })
+                        });
                         let fast = scope.spawn(|| {
                             let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
                                 label: Some("通常表示の共有曲面"),
@@ -810,19 +1117,12 @@ impl Renderer {
                         (
                             pipeline,
                             fast.join().expect("通常表示プログラムの準備が停止しました"),
+                            control
+                                .join()
+                                .expect("制御点表示プログラムの準備が停止しました"),
                         )
                     });
                     let fallback = pipeline.clone();
-                    descriptor.vertex.entry_point = Some("control_vs");
-                    descriptor.fragment.as_mut().unwrap().entry_point = Some("control_fs");
-                    descriptor.depth_stencil.as_mut().unwrap().bias = wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.,
-                        clamp: 0.,
-                    };
-                    let control = crate::gpu_profile::timed("制御点ワイヤー", || {
-                        d.create_render_pipeline(&descriptor)
-                    });
                     let control_fallback = control.clone();
                     descriptor.vertex.entry_point = Some("globe_vs");
                     descriptor.fragment.as_mut().unwrap().entry_point = Some("globe_fs");
@@ -869,6 +1169,9 @@ impl Renderer {
                             .expect("曲面評価プログラムの準備が停止しました"),
                         pipeline,
                         fast_pipeline,
+                        previous_mesh: previous_mesh_job
+                            .join()
+                            .expect("旧描画格子の準備が停止しました"),
                         fallback,
                         control,
                         control_fallback,
@@ -887,6 +1190,7 @@ impl Renderer {
             compute,
             pipeline,
             fast_pipeline,
+            previous_mesh,
             fallback,
             control,
             control_fallback,
@@ -940,6 +1244,7 @@ impl Renderer {
             dem_compute: std::sync::OnceLock::new(),
             pipeline,
             fast_pipeline,
+            previous_mesh,
             fallback,
             control,
             control_fallback,
@@ -1192,7 +1497,8 @@ impl Renderer {
                 (
                     cache.triangles,
                     cache.visible_patches,
-                    cache._atlas.size() as usize
+                    cache.previous_mesh.bytes as usize
+                        + cache._atlas.size() as usize
                         + cache.metadata.size() as usize
                         + cache.views.size() as usize
                         + cache._links.size() as usize
@@ -1265,6 +1571,16 @@ impl Renderer {
             })
             .unwrap_or_default()
     }
+    pub(crate) fn animation_source(&self) -> Option<(Vec<Arc<Tile>>, usize)> {
+        let renderer = self.state.renderer.read();
+        let cache = renderer
+            .callback_resources
+            .get::<CachedScene>()
+            .filter(|c| {
+                c.owner_texture == self.texture && c.current > 0 && c.plans.len() == c.current
+            })?;
+        Some((cache.tiles[..cache.current].to_vec(), cache.primary))
+    }
     pub(crate) fn snapshot_display(
         &self,
     ) -> Option<(Vec<Arc<Tile>>, usize, usize, LayoutSnapshot)> {
@@ -1280,6 +1596,7 @@ impl Renderer {
                     c.current,
                     LayoutSnapshot {
                         previous: c.previous_plans.clone(),
+                        previous_seams: c.previous_seams.clone(),
                         plans: c.plans.clone(),
                         camera: c.camera,
                         render_camera: c.render_camera.clone(),
@@ -1668,17 +1985,7 @@ impl Renderer {
         if morph >= 1. {
             previous.clear();
         }
-        previous.retain(|t| {
-            retain_offscreen
-                || camera
-                    .visible_depth([
-                        t.origin[0],
-                        t.origin[1],
-                        t.origin[0] + t.side,
-                        t.origin[1] + t.side,
-                    ])
-                    .is_some()
-        });
+        // 旧接合が参照する視野外の隣接面も遷移中は保持する。
         let current_samples = tiles
             .iter()
             .chain(&roots)
@@ -1742,6 +2049,7 @@ impl Renderer {
         Callback::new_paint_callback(
             rect,
             Frame {
+                previous_mesh: self.previous_mesh.clone(),
                 gpu_culler: self.gpu_culler.clone(),
                 gpu_planner: self.gpu_planner.clone(),
                 wake: self.wake.clone(),
@@ -1839,6 +2147,7 @@ struct Frame {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     pipeline: wgpu::RenderPipeline,
+    previous_mesh: Arc<PreviousMeshPipelines>,
     fallback: wgpu::RenderPipeline,
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
@@ -2226,6 +2535,66 @@ impl CallbackTrait for Frame {
                     begin = end;
                 }
             }
+            // 新しいメッシュの分割や接合表で、表示済みの旧曲面を変形させない。
+            let continuing = old.is_some_and(|cache| {
+                cache.tiles[cache.current..].len() == all[current..].len()
+                    && cache.tiles[cache.current..]
+                        .iter()
+                        .zip(&all[current..])
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+            });
+            let previous_index = all[current..]
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (Arc::as_ptr(t) as usize, i as u32))
+                .collect::<std::collections::HashMap<_, _>>();
+            let remap = old
+                .map(|cache| {
+                    cache
+                        .tiles
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            previous_index
+                                .get(&(Arc::as_ptr(t) as usize))
+                                .copied()
+                                .map(|j| (i, j))
+                        })
+                        .collect::<std::collections::HashMap<_, _>>()
+                })
+                .unwrap_or_default();
+            let keys = all.iter().map(|t| t.key).collect::<Vec<_>>();
+            let mut previous_seams = Vec::new();
+            for i in current..all.len() {
+                let local = i - current;
+                let seams = self
+                    .frozen_layout
+                    .as_ref()
+                    .and_then(|l| l.previous_seams.get(local))
+                    .cloned()
+                    .flatten()
+                    .or_else(|| {
+                        let cache = old?;
+                        if continuing {
+                            return cache.previous_seams.get(local).cloned().flatten();
+                        }
+                        let owner = cache.tiles[..cache.current]
+                            .iter()
+                            .position(|t| Arc::ptr_eq(t, &all[i]))?;
+                        freeze_previous_seams(
+                            &cache.records,
+                            &cache.link_data,
+                            owner,
+                            cache.current,
+                            &remap,
+                        )
+                    });
+                let seams = seams.filter(|s| s.valid(all.len() - current));
+                if let Some(seams) = &seams {
+                    install_previous_seams(&mut records, &mut links, i, current, &keys, seams);
+                }
+                previous_seams.push(seams);
+            }
             // 旧表示で描いたパッチを隣接表の末尾へ保持する。座標は元の評価区画に
             // 対する相対値へ戻し、その後のカメラ移動や再分割には依存させない。
             let old_indices = old
@@ -2244,31 +2613,40 @@ impl CallbackTrait for Frame {
                     .as_ref()
                     .and_then(|l| l.previous.get(i - current))
                     .cloned()
-                    .flatten();
-                if let Some((c, j)) = old.and_then(|c| {
-                    old_indices
-                        .get(&(Arc::as_ptr(&all[i]) as usize))
-                        .map(|&j| (c, j))
-                }) {
-                    let mut patches = c.plans[j].patches.clone();
-                    for patch in &mut patches {
-                        for e in 0..4 {
-                            let axis = if e < 2 { 1 } else { 0 };
-                            patch.origins[e] = (f64::from(patch.origins[e]) + c.camera[axis]
-                                - all[i].origin[axis])
-                                as f32;
-                            let axis = if e < 2 { 0 } else { 1 };
-                            patch.lines[e] = (f64::from(patch.lines[e]) + c.camera[axis]
-                                - all[i].origin[axis])
-                                as f32;
+                    .flatten()
+                    .or_else(|| {
+                        if continuing {
+                            old.and_then(|c| c.previous_plans.get(i - current).cloned().flatten())
+                        } else {
+                            None
                         }
-                    }
-                    let mut plan = c.plans[j].clone();
-                    plan.patches = patches;
-                    previous = Some(PreviousPlan {
-                        background: c.records[j].bounds[3] > 0.,
-                        plan,
                     });
+                if previous.is_none() {
+                    if let Some((c, j)) = old.and_then(|c| {
+                        old_indices
+                            .get(&(Arc::as_ptr(&all[i]) as usize))
+                            .map(|&j| (c, j))
+                    }) {
+                        let mut patches = c.plans[j].patches.clone();
+                        for patch in &mut patches {
+                            for e in 0..4 {
+                                let axis = if e < 2 { 1 } else { 0 };
+                                patch.origins[e] = (f64::from(patch.origins[e]) + c.camera[axis]
+                                    - all[i].origin[axis])
+                                    as f32;
+                                let axis = if e < 2 { 0 } else { 1 };
+                                patch.lines[e] = (f64::from(patch.lines[e]) + c.camera[axis]
+                                    - all[i].origin[axis])
+                                    as f32;
+                            }
+                        }
+                        let mut plan = c.plans[j].clone();
+                        plan.patches = patches;
+                        previous = Some(PreviousPlan {
+                            background: c.records[j].bounds[3] > 0.,
+                            plan,
+                        });
+                    }
                 }
                 if let Some(p) = &previous {
                     records[i].draw[0] = links.len() as u32;
@@ -2281,6 +2659,14 @@ impl CallbackTrait for Frame {
                 }
                 previous_plans.push(previous);
             }
+            let (previous_jobs, previous_vertices) =
+                previous_mesh_jobs(&mut records, &mut links, &previous_plans);
+            let previous_mesh = PreviousMesh::new(
+                device,
+                &self.previous_mesh,
+                &previous_jobs,
+                previous_vertices,
+            );
             let atlas = if allocation.reuse {
                 old.unwrap()._atlas.clone()
             } else {
@@ -2455,6 +2841,9 @@ impl CallbackTrait for Frame {
                 records,
                 plans: Vec::new(),
                 previous_plans,
+                previous_seams,
+                link_data: links,
+                previous_mesh,
                 plan_inputs: None,
                 plan_job: None,
                 plans_from_gpu: false,
@@ -2753,7 +3142,11 @@ impl CallbackTrait for Frame {
                     tile.side as f32,
                     self.settings[0],
                     self.settings[1],
-                    self.morph,
+                    if cache.previous_mesh.available {
+                        self.morph
+                    } else {
+                        1.
+                    },
                 ],
                 flags: [tile.n, u32::from(self.smooth), self.wire, i as u32],
                 extra: [
@@ -2841,6 +3234,32 @@ impl CallbackTrait for Frame {
             }
             scene.encode(encoder, pipelines, camera.gpu_planning);
         }
+        let previous_stamp = (
+            camera.center.map(f64::to_bits),
+            self.settings[0].to_bits(),
+            self.join,
+            cache.clipped_background,
+        );
+        if self.morph < 1.
+            && cache.previous_mesh.stamp != Some(previous_stamp)
+            && cache.previous_mesh.groups.iter().all(|n| *n > 0)
+            && !cache.bindings.is_empty()
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("旧描画格子を一度だけ評価"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.previous_mesh.compute);
+            pass.set_bind_group(0, &cache.bindings[0], &[]);
+            pass.set_bind_group(1, &self.landcover_group, &[]);
+            pass.set_bind_group(2, &cache.previous_mesh.write, &[]);
+            pass.dispatch_workgroups(
+                cache.previous_mesh.groups[0],
+                cache.previous_mesh.groups[1],
+                1,
+            );
+            cache.previous_mesh.stamp = Some(previous_stamp);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("全国地形"),
             color_attachments: &[
@@ -2879,6 +3298,7 @@ impl CallbackTrait for Frame {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.landcover_group, &[]);
+        pass.set_bind_group(2, &cache.previous_mesh.read, &[]);
         if camera.globe && !cache.bindings.is_empty() {
             pass.set_pipeline(&self.globe_pipeline);
             pass.set_bind_group(0, &cache.bindings[0], &[]);
@@ -2987,6 +3407,44 @@ impl CallbackTrait for Frame {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn previous_mesh_jobs_keep_current_records_and_patch_offsets() {
+        use super::*;
+        let mut records = vec![<Record as bytemuck::Zeroable>::zeroed(); 4];
+        records[2].draw[0] = 10;
+        records[3].draw[0] = 42;
+        let patch = |n| crate::shared_patches::Patch {
+            bounds: [0., 0., 1., n as f32],
+            edges: [0.; 4],
+            origins: [0.; 4],
+            lines: [0.; 4],
+        };
+        let plans = vec![
+            Some(PreviousPlan {
+                background: false,
+                plan: crate::shared_patches::Plan {
+                    patches: vec![patch(2), patch(4)],
+                    groups: Vec::new(),
+                },
+            }),
+            Some(PreviousPlan {
+                background: false,
+                plan: crate::shared_patches::Plan {
+                    patches: vec![patch(1)],
+                    groups: Vec::new(),
+                },
+            }),
+        ];
+        let mut links = vec![0; 58];
+        let (jobs, vertices) = previous_mesh_jobs(&mut records, &mut links, &plans);
+        assert_eq!(records[0].transition, [0; 4]);
+        assert_eq!(records[1].transition, [0; 4]);
+        assert_eq!(records[2].transition[1], 59);
+        assert_eq!(records[3].transition[1], 61);
+        assert_eq!(jobs, vec![[2, 10, 0, 9], [2, 26, 9, 25], [3, 42, 34, 4]]);
+        assert_eq!(&links[58..], &[0, 9, 34]);
+        assert_eq!(vertices, 38);
+    }
     #[test]
     fn uniform_slots_keep_bindings_when_meshes_reorder() {
         let original = super::uniform_slots(&[10, 20, 30], &[], 4);
@@ -3134,6 +3592,7 @@ mod tests {
             include_str!("sibson_gpu_controls.wgsl").to_string(),
             super::render_shader_source(),
             super::regular_render_shader_source(),
+            super::previous_mesh_shader_source(),
         ] {
             let module = naga::front::wgsl::parse_str(&source).expect("WGSL parse");
             naga::valid::Validator::new(
@@ -4614,5 +5073,56 @@ mod upload_roundtrip_tests {
         drop(previous);
         assert_eq!(renderer.source_bytes(), 0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod previous_seam_tests {
+    use super::*;
+    use bytemuck::Zeroable;
+    #[test]
+    fn old_seam_graph_is_remapped_without_new_lod_neighbors() {
+        let mut old = vec![Record::zeroed(); 3];
+        old[0].neighbors = [0, 0, 0, 0];
+        old[0].data[3] = 3;
+        old[0].blend_data = [3, 2, 0, 0];
+        old[0].draw[3] = 12f32.to_bits();
+        old[0].transition[3] = 1;
+        let links = vec![0, 1, 2, 1, 2];
+        let remap = std::collections::HashMap::from([(0, 1), (1, 0)]);
+        let seams = freeze_previous_seams(&old, &links, 0, 2, &remap).unwrap();
+        assert_eq!(seams.candidates, vec![1, 0]);
+        assert_eq!(seams.compact, vec![0]);
+        assert!(seams.valid(2));
+        let mut next = vec![Record::zeroed(); 4];
+        let mut links = Vec::new();
+        let keys = [(13, 0, 0), (13, 1, 0), (12, 1, 0), (12, 0, 0)];
+        install_previous_seams(&mut next, &mut links, 3, 2, &keys, &seams);
+        let r = next[3];
+        assert_eq!(
+            &links[r.neighbors[0] as usize..][..r.data[3] as usize],
+            &[3, 2]
+        );
+        assert_eq!(links[r.blend_data[0] as usize], 2);
+        assert_eq!(r.draw[3], 12f32.to_bits());
+        assert_eq!(r.transition[3], 1);
+        let missing = std::collections::HashMap::from([(0, 0)]);
+        assert!(freeze_previous_seams(&old, &[0, 1, 2, 1, 2], 0, 2, &missing).is_none());
+    }
+    #[test]
+    fn malformed_snapshot_seam_indices_are_rejected() {
+        let mut seams = PreviousSeams {
+            candidates: vec![0],
+            compact: vec![0],
+            pad: 1.,
+            single_field: 1,
+            background: false,
+        };
+        assert!(seams.valid(1));
+        seams.compact[0] = 1;
+        assert!(!seams.valid(1));
+        seams.compact[0] = 0;
+        seams.pad = f32::NAN;
+        assert!(!seams.valid(1));
     }
 }

@@ -292,10 +292,10 @@ fn previousHeight(q:vec2<f32>,owner:u32,fallback:f32)->vec2<f32>{
  }
  return vec2(0.);
 }
-fn surfaceFor(q:vec2<f32>,owner:u32,allowMorph:bool)->vec3<f32>{
+fn previousOwner(q:vec2<f32>,owner:u32)->u32{
  let own=records[owner];
  var prior=0xffffffffu;var finest=0u;
- if allowMorph&&view.settings.w<1.&&view.extra.x<arrayLength(&records) {
+ if view.settings.w<1.&&view.extra.x<arrayLength(&records) {
   if own.transition.x>0u {prior=own.transition.x-1u;}
   else {for(var j=0u;j<own.data.w;j++){
    let id=links[own.neighbors.x+j];
@@ -309,6 +309,16 @@ fn surfaceFor(q:vec2<f32>,owner:u32,allowMorph:bool)->vec3<f32>{
    }
   }}
  }
+ return prior;
+}
+fn levelColor(z:u32)->vec3<f32>{
+ let hue=fract(f32(z)*.618034);
+ let channels=abs(fract(vec3(hue)+vec3(0.,2./3.,1./3.))*6.-3.);
+ return .95*mix(vec3(1.),clamp(channels-1.,vec3(0.),vec3(1.)),.7);
+}
+fn surfaceFor(q:vec2<f32>,owner:u32,allowMorph:bool)->vec3<f32>{
+ var prior=0xffffffffu;
+ if allowMorph{prior=previousOwner(q,owner);}
  // 新旧の接合関数を一つの呼出し箇所にまとめ、コンパイラーの重複展開を抑える。
  let count=select(1u,2u,prior!=0xffffffffu);
  var value=vec3(0.);
@@ -447,9 +457,9 @@ struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
  let shade=clamp(flat+.70*(max(dot(normal,light),0.)-light.y)*view.settings.z,.08,1.3);
  var base=landcoverColor(v.position,mix(vec3(.41,.49,.33),vec3(.65,.62,.47),smoothstep(900.,3800.,v.height)));
  if (view.extra.w&2u)!=0u{
-  let hue=fract(f32(records[view.flags.w].data.z)*.618034);
-  let channels=abs(fract(vec3(hue)+vec3(0.,2./3.,1./3.))*6.-3.);
-  base=.95*mix(vec3(1.),clamp(channels-1.,vec3(0.),vec3(1.)),.7);
+  base=levelColor(records[view.flags.w].data.z);
+  let previous=previousOwner(v.position.xz/view.offset.z,view.flags.w);
+  if previous!=0xffffffffu{base=mix(levelColor(records[previous].data.z),base,view.settings.w);}
  }
  let elevationMode=(view.extra.w&128u)!=0u;
  if elevationMode{base=elevationColor(v.height);}
@@ -464,8 +474,15 @@ struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
  }
  if (view.extra.w&1u)!=0u{
   let d=min(v.uv,vec2(1.)-v.uv)/max(fwidth(v.uv),vec2(.000001));
-  color*=mix(.25,1.,clamp(min(d.x,d.y),0.,1.));
-  if min(d.x,d.y)<1. {materialWeight=-1.;}
+  var coverage=1.-clamp(min(d.x,d.y),0.,1.);
+  let previous=previousOwner(v.position.xz/view.offset.z,view.flags.w);
+  // 旧タイル本来の外周と新タイルの外周を、標高と同じ割合で混ぜる。
+  let oldRecord=records[select(view.flags.w,previous,previous!=0xffffffffu)];
+  let oldUV=(v.position.xz/view.offset.z-oldRecord.tile.xy)/oldRecord.tile.z;
+  let oldD=min(oldUV,vec2(1.)-oldUV)/max(fwidth(oldUV),vec2(.000001));
+  if previous!=0xffffffffu{coverage=mix(1.-clamp(min(oldD.x,oldD.y),0.,1.),coverage,view.settings.w);}
+  color*=1.-.75*coverage;
+  if coverage>0. {materialWeight=-1.;}
  }
  return Fragment(vec4(linear(color),1.),vec4(v.position.xz/view.offset.z,shade,materialWeight*(v.height+10000.)));
 }

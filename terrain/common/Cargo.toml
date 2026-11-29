@@ -19,3 +19,10 @@ yamamuki-data-sqlite = { path = "../../surface/common" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+decode-profile = []
+
+[[example]]
+name = "decode_profile"
+required-features = ["decode-profile"]

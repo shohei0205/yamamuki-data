@@ -16,3 +16,6 @@ pub mod recompress;
 pub mod local_slope;
 
 pub mod dem_cache;
+
+#[cfg(feature = "decode-profile")]
+pub mod decode_profile;

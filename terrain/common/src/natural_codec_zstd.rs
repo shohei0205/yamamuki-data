@@ -126,6 +126,8 @@ pub(crate) fn decode(
     origin: [i32; 2],
     parents: &[&[[i32; 3]]],
 ) -> Result<Vec<[i32; 3]>> {
+    #[cfg(feature = "decode-profile")]
+    let _timing = crate::decode_profile::span("zstd_envelope_validation");
     ensure!(
         bytes.len() >= 32 && bytes.len() <= LIMIT,
         "Zstandard制御点本文の長さが不正です"
@@ -162,19 +164,31 @@ pub(crate) fn decode(
             == bytes.len() - 32,
         "余分なZstandardフレームがあります"
     );
+    #[cfg(feature = "decode-profile")]
+    drop(_timing);
+    #[cfg(feature = "decode-profile")]
+    let _timing = crate::decode_profile::span("intermediate_buffer");
     let mut legacy = if delta {
         b"NDC1".to_vec()
     } else {
         b"NQC1".to_vec()
     };
     legacy.extend_from_slice(&bytes[4..24]);
+    #[cfg(feature = "decode-profile")]
+    drop(_timing);
     DECODER.with(|cell| -> Result<()> {
         let mut decoder = cell.borrow_mut();
         if decoder.is_none() {
             *decoder = Some(zstd::bulk::Decompressor::new()?);
         }
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("zstd_decompress");
         let raw = decoder.as_mut().unwrap().decompress(&bytes[32..], length)?;
         ensure!(raw.len() == length, "Zstandard展開後の長さが一致しません");
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("intermediate_buffer");
         legacy.extend(raw);
         Ok(())
     })?;

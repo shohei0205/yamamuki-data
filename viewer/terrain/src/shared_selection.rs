@@ -426,6 +426,74 @@ pub(crate) fn fallback_ancestors(catalog: &HashMap<Key, usize>, keys: &[Key]) ->
     result
 }
 
+pub(crate) fn ancestor(a: Key, b: Key) -> bool {
+    a.0 <= b.0 && (b.1 >> (b.0 - a.0)) == a.1 && (b.2 >> (b.0 - a.0)) == a.2
+}
+
+/// 同じ場所の目標と表示中レベルの差。背景の粗いタイルより詳細な表示を優先する。
+pub(crate) fn level_gap(target: &[Key], displayed: &[Key]) -> u32 {
+    target
+        .iter()
+        .map(|&goal| {
+            displayed
+                .iter()
+                .filter(|&&key| ancestor(key, goal) || ancestor(goal, key))
+                .map(|key| key.0)
+                .max()
+                .map(|z| z.abs_diff(goal.0))
+                .unwrap_or(goal.0)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// 大きな差は目標の一段手前まで追従し、最後の一段を分けて表示する。
+pub(crate) fn progressive_selection(
+    catalog: &HashMap<Key, usize>,
+    target: &[Key],
+    displayed: &[Key],
+) -> Vec<Key> {
+    let mut selected = BTreeSet::new();
+    for &goal in target {
+        // ズームアウトは中間レベルの準備を待たない。
+        if displayed.iter().any(|&key| ancestor(goal, key)) {
+            selected.insert(goal);
+            continue;
+        }
+        let current = displayed
+            .iter()
+            .filter(|&&key| ancestor(key, goal))
+            .map(|k| k.0)
+            .max();
+        let step = if let Some(current) = current {
+            let advance = goal.0.saturating_sub(current).saturating_sub(1).max(1);
+            let limit = (current + advance).min(goal.0);
+            (current + 1..=limit)
+                .rev()
+                .map(|z| (z, goal.1 >> (goal.0 - z), goal.2 >> (goal.0 - z)))
+                .find(|key| catalog.contains_key(key))
+                .unwrap_or(goal)
+        } else {
+            // まだ地形を表示していない領域は、収録済みの最粗レベルから始める。
+            (0..=goal.0)
+                .map(|z| (z, goal.1 >> (goal.0 - z), goal.2 >> (goal.0 - z)))
+                .find(|key| catalog.contains_key(key))
+                .unwrap_or(goal)
+        };
+        selected.insert(step);
+    }
+    // 新しく画面に入る領域との境で親子が重複しないようにする。
+    selected
+        .iter()
+        .filter(|&&key| {
+            !selected
+                .iter()
+                .any(|&other| other != key && ancestor(other, key))
+        })
+        .copied()
+        .collect()
+}
+
 pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
     let levels = catalog.keys().map(|k| k.0).collect::<BTreeSet<_>>();
     let Some(&minimum) = levels.first() else {
@@ -1024,5 +1092,114 @@ mod subset_tests {
         assert_eq!(select(&catalog, &c), vec![high]);
         let catalog = HashMap::from([(high, 1)]);
         assert_eq!(select(&catalog, &c), vec![high]);
+    }
+}
+
+#[cfg(test)]
+mod progressive_tests {
+    use super::*;
+    fn path() -> (HashMap<Key, usize>, Key) {
+        let fine = (13, 7228, 3207);
+        let catalog = (6..=13)
+            .map(|z| ((z, fine.1 >> (13 - z), fine.2 >> (13 - z)), 5))
+            .collect();
+        (catalog, fine)
+    }
+    #[test]
+    fn large_zoom_in_catches_up_then_displays_the_final_level() {
+        let (catalog, fine) = path();
+        let mut displayed = Vec::new();
+        for z in [6, 12, 13] {
+            let next = progressive_selection(&catalog, &[fine], &displayed);
+            assert_eq!(next, vec![(z, fine.1 >> (13 - z), fine.2 >> (13 - z))]);
+            displayed = next;
+        }
+        assert_eq!(
+            progressive_selection(&catalog, &[fine], &displayed),
+            vec![fine]
+        );
+    }
+    #[test]
+    fn catchup_advance_is_gap_minus_one_with_a_minimum_of_one() {
+        let (catalog, fine) = path();
+        let key = |z| (z, fine.1 >> (13 - z), fine.2 >> (13 - z));
+        for (target, expected) in [
+            (7, 7),
+            (8, 7),
+            (9, 8),
+            (10, 9),
+            (11, 10),
+            (12, 11),
+            (13, 12),
+        ] {
+            assert_eq!(
+                progressive_selection(&catalog, &[key(target)], &[key(6)]),
+                vec![key(expected)]
+            );
+        }
+        let mut missing = catalog;
+        missing.remove(&key(12));
+        assert_eq!(
+            progressive_selection(&missing, &[fine], &[key(6)]),
+            vec![key(11)]
+        );
+        assert_eq!(
+            progressive_selection(&missing, &[fine], &[key(11)]),
+            vec![fine]
+        );
+    }
+    #[test]
+    fn level_gap_uses_the_visible_detail_and_absolute_zoom_difference() {
+        let (_, fine) = path();
+        let key = |z| (z, fine.1 >> (13 - z), fine.2 >> (13 - z));
+        assert_eq!(level_gap(&[fine], &[key(6), key(11)]), 2);
+        assert_eq!(level_gap(&[fine], &[key(6), key(12)]), 1);
+        assert_eq!(level_gap(&[key(11)], &[fine]), 2);
+        assert_eq!(level_gap(&[key(11)], &[key(6), fine]), 2);
+        assert_eq!(level_gap(&[key(6)], &[key(6), fine]), 7);
+        assert_eq!(level_gap(&[fine], &[fine]), 0);
+    }
+    #[test]
+    fn catchup_uses_the_closest_available_level_below_target() {
+        let (mut catalog, fine) = path();
+        catalog.retain(|k, _| [6, 9, 11, 13].contains(&k.0));
+        let mut displayed = Vec::new();
+        for z in [6, 11, 13] {
+            displayed = progressive_selection(&catalog, &[fine], &displayed);
+            assert_eq!(displayed[0].0, z);
+        }
+    }
+    #[test]
+    fn zoom_out_and_target_changes_do_not_wait_for_finer_levels() {
+        let (catalog, fine) = path();
+        let coarse = (6, fine.1 >> 7, fine.2 >> 7);
+        assert_eq!(
+            progressive_selection(&catalog, &[coarse], &[fine]),
+            vec![coarse]
+        );
+        let medium = (9, fine.1 >> 4, fine.2 >> 4);
+        assert_eq!(
+            progressive_selection(&catalog, &[medium], &[fine]),
+            vec![medium]
+        );
+        assert_eq!(progressive_selection(&catalog, &[fine], &[medium])[0].0, 12);
+    }
+    #[test]
+    fn nearby_branches_refine_without_overlapping_parent_and_child() {
+        let (mut catalog, fine) = path();
+        let other = (13, fine.1 ^ 16, fine.2);
+        for z in 6..=13 {
+            catalog.insert((z, other.1 >> (13 - z), other.2 >> (13 - z)), 5);
+        }
+        let mut displayed = Vec::new();
+        for _ in 0..8 {
+            displayed = progressive_selection(&catalog, &[fine, other], &displayed);
+            for &a in &displayed {
+                for &b in &displayed {
+                    assert!(a == b || !ancestor(a, b));
+                }
+            }
+        }
+        assert_eq!(displayed.iter().map(|k| k.0).min(), Some(13));
     }
 }

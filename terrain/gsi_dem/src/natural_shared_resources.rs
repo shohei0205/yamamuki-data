@@ -2,11 +2,13 @@
 use anyhow::{Result, ensure};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+// ディスクの下限は十進の30GBとする。
+pub const MIN_FREE_DISK_BYTES: u64 = 30_000_000_000;
 static PEAK_WS: AtomicUsize = AtomicUsize::new(0);
 static PEAK_PRIVATE: AtomicUsize = AtomicUsize::new(0);
 static FREE_DISK: AtomicU64 = AtomicU64::new(0);
 pub fn report() -> serde_json::Value {
-    serde_json::json!({"peak_working_set_bytes":PEAK_WS.load(Ordering::Relaxed),"peak_private_bytes":PEAK_PRIVATE.load(Ordering::Relaxed),"last_free_disk_bytes":FREE_DISK.load(Ordering::Relaxed),"scope":"single-Rust-engine / no child processes"})
+    serde_json::json!({"peak_working_set_bytes":PEAK_WS.load(Ordering::Relaxed),"peak_private_bytes":PEAK_PRIVATE.load(Ordering::Relaxed),"last_free_disk_bytes":FREE_DISK.load(Ordering::Relaxed),"minimum_free_disk_bytes":MIN_FREE_DISK_BYTES,"scope":"single-Rust-engine / no child processes"})
 }
 fn validate(ws: usize, private: usize, free: u64, min_free: u64) -> Result<()> {
     ensure!(
@@ -86,6 +88,11 @@ pub fn check(_path: &Path, _min_free: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disk_floor_accepts_30gb_and_rejects_one_byte_less() {
+        assert!(validate(0, 0, 30_000_000_000, MIN_FREE_DISK_BYTES).is_ok());
+        assert!(validate(0, 0, 29_999_999_999, MIN_FREE_DISK_BYTES).is_err());
+    }
     #[test]
     fn over_budget_is_rejected() {
         assert!(validate(8 * 1024usize.pow(3) + 1, 0, 100, 0).is_err());

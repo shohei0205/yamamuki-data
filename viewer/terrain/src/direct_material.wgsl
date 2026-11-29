@@ -52,7 +52,9 @@ fn coordinate(p:vec4<f32>)->vec2<f32>{
  if any(uv<margin)||any(uv>vec2(1.)-margin){discard;}
  return params.visibility.x;
 }
+override fixed_filter:u32=0xffffffffu;
 fn material_filter()->u32 {
+ if fixed_filter!=0xffffffffu{return fixed_filter;}
  let flags=u32(params.settings.w);
  return ((flags>>3u)&3u)|(((flags>>6u)&3u)<<2u);
 }

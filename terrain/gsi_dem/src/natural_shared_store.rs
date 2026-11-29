@@ -81,6 +81,28 @@ pub struct Patch {
     pub certified_bounds: [f64; 4],
 }
 impl Patch {
+    pub fn change_support_circles(&self, xy: [f64; 2]) -> Result<Vec<[f64; 3]>> {
+        let faces = self
+            .model
+            .base
+            .faces_for_point([xy[0] - self.origin[0], xy[1] - self.origin[1]])?;
+        let mut selected = BTreeSet::new();
+        for face in faces {
+            selected.insert(face);
+            for &vertex in &self.model.base.topology.triangles[face * 3..face * 3 + 3] {
+                selected.extend(self.model.base.incident[vertex].iter().copied());
+            }
+        }
+        Ok(selected
+            .into_iter()
+            .map(|face| {
+                let mut c = self.model.base.circles[face];
+                c[0] += self.origin[0];
+                c[1] += self.origin[1];
+                c
+            })
+            .collect())
+    }
     pub fn restore_id(&mut self, k: usize, id: i64) {
         self.ids[k] = id;
         if let Some(index) = self.id_index.get_mut() {
@@ -180,8 +202,12 @@ impl Store {
         CREATE TABLE IF NOT EXISTS pages(z INTEGER,key TEXT,epoch INTEGER,payload BLOB,PRIMARY KEY(z,key)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS audit(z INTEGER,x INTEGER,y INTEGER,epoch INTEGER,valid INTEGER,up REAL,down REAL,PRIMARY KEY(z,x,y)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS stages(name TEXT PRIMARY KEY,state TEXT,details TEXT) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS feature_min_levels(id INTEGER PRIMARY KEY,min_z INTEGER NOT NULL,kind TEXT NOT NULL,relief REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS angle_banned(z INTEGER,id INTEGER,PRIMARY KEY(z,id)) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS removed(z INTEGER,id INTEGER,PRIMARY KEY(z,id)) WITHOUT ROWID;")?;
+        CREATE TABLE IF NOT EXISTS removed(z INTEGER,id INTEGER,PRIMARY KEY(z,id)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS validation_proofs(z INTEGER,kind TEXT,signature TEXT,epoch INTEGER,generation INTEGER,flags BLOB,PRIMARY KEY(z,kind)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS validation_changes(z INTEGER,epoch INTEGER,previous INTEGER,circles TEXT,PRIMARY KEY(z,epoch)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS validation_generations(z INTEGER PRIMARY KEY,generation INTEGER NOT NULL);")?;
         Ok(Self {
             db,
             limit,
@@ -284,6 +310,56 @@ impl Store {
             .optional()?
             .unwrap_or(0))
     }
+    pub fn validation_active(&self, z: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM validation_proofs WHERE z=?)",
+            [z],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn validation_generation(&self, z: i64) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT generation FROM validation_generations WHERE z=?",
+                [z],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+    pub fn invalidate_validation(&self, z: i64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("INSERT INTO validation_generations VALUES(?1,1) ON CONFLICT(z) DO UPDATE SET generation=generation+1",[z])?;
+        tx.execute("DELETE FROM validation_proofs WHERE z=?", [z])?;
+        tx.execute("DELETE FROM validation_changes WHERE z=?", [z])?;
+        tx.execute("DELETE FROM audit WHERE z=?", [z])?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn record_validation_change(&self, z: i64, previous: i64, circles: &[[f64; 3]]) -> Result<()> {
+        let epoch = self.epoch(z)?;
+        if epoch == previous {
+            return Ok(());
+        }
+        ensure!(
+            epoch > previous
+                && !circles.is_empty()
+                && circles
+                    .iter()
+                    .all(|c| c.iter().all(|v| v.is_finite()) && c[2] >= 0.),
+            "変更影響域の証明が不正です"
+        );
+        self.db.execute(
+            "INSERT OR REPLACE INTO validation_changes VALUES(?,?,?,?)",
+            params![z, epoch, previous, serde_json::to_string(circles)?],
+        )?;
+        Ok(())
+    }
+    fn point_scope(&self, z: i64, xy: [f64; 2]) -> Result<Vec<[f64; 3]>> {
+        self.patch(z, [xy[0] - 1., xy[1] - 1., xy[0] + 1., xy[1] + 1.])?
+            .change_support_circles(xy)
+    }
     pub fn bump(&self, z: i64) -> Result<()> {
         self.db.execute(
             "INSERT INTO epochs VALUES(?,1) ON CONFLICT(z) DO UPDATE SET epoch=epoch+1",
@@ -317,6 +393,13 @@ impl Store {
             "粗品質の作成後に共通標高は変更できません"
         );
         let epoch = self.epoch(13)?;
+        let track = self.validation_active(13)?;
+        let xy = [p[0] as f64 / 16., p[1] as f64 / 16.];
+        let mut circles = if track {
+            self.point_scope(13, xy)?
+        } else {
+            Vec::new()
+        };
         self.db
             .execute("UPDATE points SET h=?2 WHERE id=?1", params![id, p[2]])?;
         self.bump(13)?;
@@ -339,9 +422,29 @@ impl Store {
                 c.epoch = epoch + 1;
             }
         }
+        if track {
+            circles.extend(self.point_scope(13, xy)?);
+            self.record_validation_change(13, epoch, &circles)?;
+        }
         Ok(true)
     }
     pub fn insert(&self, z: i64, p: [i32; 3], guard: bool) -> Result<bool> {
+        let track = !guard && self.validation_active(z)?;
+        let previous = self.epoch(z)?;
+        let xy = [p[0] as f64 / 16., p[1] as f64 / 16.];
+        let mut circles = if track {
+            self.point_scope(z, xy)?
+        } else {
+            Vec::new()
+        };
+        let changed = self.insert_untracked(z, p, guard)?;
+        if changed && track {
+            circles.extend(self.point_scope(z, xy)?);
+            self.record_validation_change(z, previous, &circles)?;
+        }
+        Ok(changed)
+    }
+    fn insert_untracked(&self, z: i64, p: [i32; 3], guard: bool) -> Result<bool> {
         self.certificates.invalidate();
         let previous_epoch = self.epoch(z)?;
         let tx = self.db.unchecked_transaction()?;
@@ -444,6 +547,13 @@ impl Store {
     /// 一つの確定した適合提案を原子的に保存する。FULL同期は提案ごとに一度。
     pub fn insert_batch(&self, z: i64, points: &[[i32; 3]]) -> Result<usize> {
         self.certificates.invalidate();
+        if self.validation_active(z)? {
+            let mut changed = 0;
+            for &point in points {
+                changed += usize::from(self.insert(z, point, false)?);
+            }
+            return Ok(changed);
+        }
         if points.is_empty() {
             return Ok(0);
         }
@@ -503,7 +613,16 @@ impl Store {
             && xy[0] <= b[2]
             && xy[1] >= b[1]
             && xy[1] <= b[3];
-        let changed = self.insert(z, q, false)?;
+        let previous = self.epoch(z)?;
+        let track = self.validation_active(z)?;
+        let mut circles = if !track {
+            Vec::new()
+        } else if reusable {
+            patch.change_support_circles(xy)?
+        } else {
+            self.point_scope(z, xy)?
+        };
+        let changed = self.insert_untracked(z, q, false)?;
         if !reusable {
             *patch = self.patch(z, b)?;
         } else if changed {
@@ -534,6 +653,14 @@ impl Store {
             patch.id_index.take();
             patch.ids.push(id);
             patch.epoch = self.epoch(z)?;
+        }
+        if changed && track {
+            if reusable {
+                circles.extend(patch.change_support_circles(xy)?);
+            } else {
+                circles.extend(self.point_scope(z, xy)?);
+            }
+            self.record_validation_change(z, previous, &circles)?;
         }
         Ok(changed)
     }
@@ -936,10 +1063,15 @@ impl Store {
             return Ok(b);
         };
         // 再利用領域の大きさだけを調整する。支持閉包や配布点数は打ち切らない。
+        let requested = std::env::var("TERRAIN_PRUNE_CACHE_POINTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096)
+            .clamp(256, 32768);
         let budget = if self.limit == usize::MAX {
-            32768
+            requested
         } else {
-            (self.limit / 4).max(4)
+            (self.limit / 4).max(4).min(requested)
         };
         for _ in 0..32 {
             let padding = ((b[2] - b[0]).max(b[3] - b[1])

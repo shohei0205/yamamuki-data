@@ -816,6 +816,7 @@ impl Tiles {
         let regions = transition_regions(tiles, details);
         let mut next_transitions = HashMap::new();
         let mut quads = Vec::new();
+        let mut diagnostics = Vec::new();
         for region in regions {
             let desired = self
                 .cached_ancestor(region)
@@ -850,7 +851,14 @@ impl Tiles {
                 if transition.current.is_none() {
                     transition.current = previous.map(|(tile, _)| tile);
                 }
-                transition.update(target, target_image.is_some(), self.animate_lod, now);
+                let gap = transition.current.map_or(0, |old| old.z.abs_diff(target.z));
+                transition.update_with_gap(
+                    target,
+                    target_image.is_some(),
+                    self.animate_lod,
+                    now,
+                    gap,
+                );
                 let current = transition.current.unwrap_or(target);
                 let (old, amount) = transition
                     .blend(ui.ctx(), now)
@@ -870,6 +878,11 @@ impl Tiles {
                     quad.edge_filter = self.edge_filter;
                     quad.amount = Some(amount);
                     quads.push(quad);
+                    let sources = [
+                        if ready[0] { old } else { current },
+                        if ready[1] { current } else { old },
+                    ];
+                    diagnostics.push((region, sources, amount));
                     history.record(
                         region,
                         if amount < 0.5 && ready[0] {
@@ -886,6 +899,7 @@ impl Tiles {
                     let uv = lod_fade::sample(region, target.z, lod_fade::FULL_UV).1;
                     view.paint_tile_uv(painter, rect, region, image.id(), image.uv(uv));
                     history.record(region, target);
+                    diagnostics.push((region, [target; 2], 1.));
                 }
             }
         }
@@ -902,36 +916,35 @@ impl Tiles {
                 self.material_pass != 0,
             );
         }
-        if self.level_colors {
-            if let Some(history) = self.draw_history.get(&self.material_pass) {
-                for (&region, &(source, _)) in &history.previous {
-                    crate::terrain_material::clipped_tile_fill(
-                        painter,
-                        rect,
-                        view,
-                        source,
-                        region,
-                        self.material_pass != 0,
-                        1.,
-                    );
-                }
+        for (region, [old, current], amount) in diagnostics {
+            if self.level_colors {
+                crate::terrain_material::crossfade_tile_fill(
+                    painter,
+                    rect,
+                    view,
+                    [old, current],
+                    region,
+                    self.material_pass != 0,
+                    amount,
+                );
             }
-        }
-        if self.borders {
-            // 旧レベルで広域を全面列挙せず、保持しているタイルだけを見る。
-            for (&tile, (entry, _)) in &self.cache {
-                if tile.z == tile_zoom
-                    && matches!(entry, Cached::Texture(_, _))
-                    && Rect::from_points(&view.tile_corners(rect, tile)).intersects(rect)
-                {
-                    crate::terrain_material::tile_border(
-                        painter,
-                        rect,
-                        view,
-                        tile,
-                        self.material_pass != 0,
-                        egui::Color32::from_rgb(240, 95, 35),
-                    );
+            if self.borders {
+                for (source, weight) in if old == current {
+                    vec![(current, 1.)]
+                } else {
+                    vec![(old, 1. - amount), (current, amount)]
+                } {
+                    if weight > 0. {
+                        crate::terrain_material::clipped_tile_border(
+                            painter,
+                            rect,
+                            view,
+                            source,
+                            region,
+                            self.material_pass != 0,
+                            egui::Color32::from_rgb(240, 95, 35).gamma_multiply(weight),
+                        );
+                    }
                 }
             }
         }

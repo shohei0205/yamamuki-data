@@ -1551,7 +1551,15 @@ impl Surface {
                     {
                         transition.current = Some(fallback);
                     }
-                    transition.update(desired.clone(), ready, self.animate_lod, now);
+                    let gap = transition.current.as_ref().map_or(0, |old| {
+                        old.levels
+                            .iter()
+                            .zip(&desired.levels)
+                            .filter_map(|(a, b)| Some(a.as_ref()?.abs_diff(*b.as_ref()?)))
+                            .max()
+                            .unwrap_or(0)
+                    });
+                    transition.update_with_gap(desired.clone(), ready, self.animate_lod, now, gap);
                     if !ready {
                         ui.ctx().request_repaint();
                     }
@@ -1640,7 +1648,7 @@ impl Surface {
                         }
                     }
                 } else {
-                    transition.update(desired.clone(), true, false, now);
+                    transition.update_with_gap(desired.clone(), true, false, now, 0);
                     for (layer, key) in desired.draw_keys() {
                         if let Some(entry) = self.cache.get_mut(&key) {
                             entry.touched = self.frame;

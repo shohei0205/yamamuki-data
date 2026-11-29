@@ -37,11 +37,12 @@ struct Request {
     version: u64,
     camera: selection::Camera,
     resident: HashSet<Key>,
+    displayed: Option<Vec<Key>>,
 }
 enum Message {
     Catalog(HashMap<Key, usize>, String, String, [f64; 8], [f64; 2], f32),
     Packet(u64, Arc<Packet>, bool),
-    Selected(u64, Vec<Key>),
+    Selected(u64, Vec<Key>, u32),
     Ready(u64, usize, f64),
     Error(String),
     Preparing(String),
@@ -110,6 +111,7 @@ fn worker(
             .map_or(2, usize::from)
             .clamp(1, 8);
         let mut next = None;
+        let mut last_selection: Option<Instant> = None;
         loop {
             let mut request = if let Some(request) = next.take() {
                 request
@@ -125,7 +127,33 @@ fn worker(
             request.camera.level_errors_m = db.level_errors;
             request.camera.coarse_level_errors_m = db.coarse_level_errors;
             let started = Instant::now();
-            let keys = selection::select(&db.catalog, &request.camera);
+            let target = selection::select(&db.catalog, &request.camera);
+            // 目標との実際の差をワーカーで判定し、2段以上なら要求間隔も待たない。
+            if let (Some(displayed), Some(last)) = (&request.displayed, last_selection) {
+                if selection::level_gap(&target, displayed) < 2 {
+                    let wait = Duration::from_millis(200).saturating_sub(last.elapsed());
+                    if !wait.is_zero() {
+                        match requests.recv_timeout(wait) {
+                            Ok(new) => {
+                                next = Some(new);
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                }
+            }
+
+            let keys = if request.camera.auto {
+                request.displayed.as_ref().map_or_else(
+                    || target.clone(),
+                    |displayed| selection::progressive_selection(&db.catalog, &target, displayed),
+                )
+            } else {
+                target.clone()
+            };
+            let remaining_gap = selection::level_gap(&target, &keys);
             if !request.camera.auto && keys.len() > 256 {
                 send(Message::Error(format!(
                     "固定z{}の表示範囲が広すぎます（{}タイル）。拡大するか自動LODを選んでください。",
@@ -134,13 +162,23 @@ fn worker(
                 )));
                 continue;
             }
-            send(Message::Selected(request.version, keys.clone()));
+            last_selection = Some(Instant::now());
+            send(Message::Selected(
+                request.version,
+                keys.clone(),
+                remaining_gap,
+            ));
             let mut interrupted = false;
             // 近景の詳細待ちに全国最粗レベルを露出させない。祖先を先に背景へ渡す。
-            let fallback = selection::fallback_ancestors(&db.catalog, &keys)
-                .into_iter()
-                .filter(|key| !request.resident.contains(key))
-                .collect::<Vec<_>>();
+            let fallback = if request.camera.auto && request.displayed.is_some() {
+                // 表示済みの地形を維持できるので、飛ばす中間LODの描画準備はしない。
+                Vec::new()
+            } else {
+                selection::fallback_ancestors(&db.catalog, &keys)
+                    .into_iter()
+                    .filter(|key| !request.resident.contains(key))
+                    .collect::<Vec<_>>()
+            };
             for batch in fallback.chunks(parallelism) {
                 match requests.try_recv() {
                     Ok(new) => {
@@ -339,15 +377,16 @@ struct App {
     previous: Vec<Arc<shared_render::Tile>>,
     previous_primary: usize,
     transition: Instant,
+    transition_duration: Duration,
     wanted: Vec<Key>,
     pending_roots: VecDeque<Key>,
     fallback_keys: HashSet<Key>,
     scene_pending: bool,
+    refinement_pending: Option<(Instant, u32)>,
     preparation: Option<(u64, Arc<Vec<PlannedField>>)>,
     preparation_camera: Option<selection::Camera>,
     version: u64,
     queued: bool,
-    last_request: Instant,
     last_frame: Instant,
     fps: f32,
     settings: [f32; 3],
@@ -416,15 +455,16 @@ impl App {
             previous: Vec::new(),
             previous_primary: 0,
             transition: Instant::now() - Duration::from_secs(1),
+            transition_duration: Duration::from_millis(450),
             wanted: Vec::new(),
             pending_roots: VecDeque::new(),
             fallback_keys: HashSet::new(),
             scene_pending: false,
+            refinement_pending: None,
             preparation: None,
             preparation_camera: None,
             version: 0,
             queued: true,
-            last_request: Instant::now() - Duration::from_secs(1),
             last_frame: Instant::now(),
             fps: 0.,
             settings: [0.25, 1., 0.],
@@ -621,6 +661,23 @@ impl App {
             self.remembered.pop_front();
         }
     }
+    fn displayed_levels(&self) -> Vec<Key> {
+        let mut keys = self.shown.iter().map(|tile| tile.key).collect::<Vec<_>>();
+        keys.extend(
+            self.roots
+                .iter()
+                .filter(|tile| {
+                    !self
+                        .shown
+                        .iter()
+                        .any(|shown| selection::ancestor(shown.key, tile.key))
+                })
+                .map(|tile| tile.key),
+        );
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
     fn restore_remembered_scene(&mut self) {
         let Some(i) = self
             .remembered
@@ -630,6 +687,17 @@ impl App {
             return;
         };
         let scene = self.remembered.remove(i).unwrap();
+        if self.camera.auto && !self.catalog.is_empty() {
+            let mut target = scene.tiles.iter().map(|t| t.key).collect::<Vec<_>>();
+            target.sort_unstable();
+            target.dedup();
+            if selection::progressive_selection(&self.catalog, &target, &self.displayed_levels())
+                != target
+            {
+                self.remembered.push_back(scene);
+                return;
+            }
+        }
         let changed = self.shown.len() != scene.tiles.len()
             || self
                 .shown
@@ -828,7 +896,7 @@ impl App {
         let mut upload_time = Duration::ZERO;
         let mut uploaded = 0;
         let mut incomplete = missing;
-        if self.transition.elapsed() >= Duration::from_millis(450) {
+        if !self.animate || self.transition.elapsed() >= self.transition_duration {
             self.previous.clear();
         }
         let mut next = Vec::new();
@@ -921,21 +989,52 @@ impl App {
         let changed = !same_meshes(&self.shown, &next);
         if changed
             && !self.previous.is_empty()
-            && self.transition.elapsed() < Duration::from_millis(450)
+            && self.transition.elapsed() < self.transition_duration
         {
             return Ok(false);
         }
         // 全領域が揃ってから背景と本体を同時に切り替え、準備途中の穴を作らない。
         if changed {
-            // 分割が異なる旧面を新しい接合格子へ変形すると、境界だけが一時的に
-            // 凹む。全区画が揃った新メッシュへ一括で切り替え、旧面を再評価しない。
+            let lod_changed = self.shown.iter().any(|old| {
+                next.iter().any(|new| {
+                    old.key.0 != new.key.0
+                        && (selection::ancestor(old.key, new.key)
+                            || selection::ancestor(new.key, old.key))
+                })
+            });
+            let prior = if self.animate && lod_changed {
+                self.renderer.animation_source()
+            } else {
+                None
+            };
+            if let Some((tiles, primary)) = prior {
+                self.previous = tiles;
+                self.previous_primary = primary;
+                self.transition_duration = Duration::from_millis(
+                    if self.refinement_pending.is_some_and(|(_, gap)| {
+                        gap.saturating_add(selection::level_gap(
+                            &self.wanted,
+                            &self.displayed_levels(),
+                        )) >= 2
+                    }) {
+                        100
+                    } else {
+                        450
+                    },
+                );
+                self.transition = Instant::now();
+            } else {
+                self.previous.clear();
+                self.previous_primary = 0;
+                self.transition = Instant::now() - Duration::from_secs(1);
+            }
             self.shown = next;
-            self.previous.clear();
-            self.previous_primary = 0;
-            self.transition = Instant::now() - Duration::from_secs(1);
+            if let Some((displayed, _)) = self.refinement_pending.as_mut() {
+                *displayed = Instant::now();
+            }
         }
         self.local_background = background;
-        if self.transition.elapsed() >= Duration::from_millis(450) {
+        if !self.animate || self.transition.elapsed() >= self.transition_duration {
             self.previous.clear();
         }
         self.remember_scene();
@@ -1053,6 +1152,7 @@ impl App {
         self.wanted.clear();
         self.pending_roots.clear();
         self.scene_pending = false;
+        self.refinement_pending = None;
         self.preparation = None;
         self.queued = true;
         self.loading = true;
@@ -1154,7 +1254,7 @@ impl eframe::App for App {
                             scene_changed = true;
                         }
                     }
-                    Message::Selected(version, keys) => {
+                    Message::Selected(version, keys, remaining_gap) => {
                         if version == self.version {
                             if self
                                 .remembered_until_selection
@@ -1162,6 +1262,8 @@ impl eframe::App for App {
                             {
                                 self.remembered_until_selection = None;
                             }
+                            self.refinement_pending =
+                                (remaining_gap > 0).then(|| (Instant::now(), remaining_gap));
                             self.wanted = keys;
                             let mut fallback_keys = self.wanted.clone();
                             fallback_keys.extend(self.shown.iter().map(|tile| tile.key));
@@ -1188,8 +1290,13 @@ impl eframe::App for App {
                     Message::Ready(version, n, seconds) => {
                         if version == self.version {
                             self.loading = false;
-                            self.status =
-                                format!("読込完了 {n}タイル ／ 復号・補助情報 {:0.2}秒", seconds);
+                            self.status = if self.refinement_pending.is_some() {
+                                format!(
+                                    "地形を段階的に精細化中 {n}タイル ／ 復号・補助情報 {seconds:0.2}秒"
+                                )
+                            } else {
+                                format!("読込完了 {n}タイル ／ 復号・補助情報 {seconds:0.2}秒")
+                            };
                             self.ready_since = Some(now);
                             if self.smoke.is_some() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1201,6 +1308,7 @@ impl eframe::App for App {
                         self.status = message;
                     }
                     Message::Error(error) => {
+                        self.refinement_pending = None;
                         self.remembered_until_selection = None;
                         eprintln!("地形読込: {error}");
                         self.loading = false;
@@ -1226,7 +1334,7 @@ impl eframe::App for App {
             }
             if self.scene_pending
                 || (!self.previous.is_empty()
-                    && self.transition.elapsed() >= Duration::from_millis(450))
+                    && self.transition.elapsed() >= self.transition_duration)
             {
                 match self.scene() {
                     Ok(done) => self.scene_pending = !done,
@@ -1234,6 +1342,7 @@ impl eframe::App for App {
                         self.status = format!("{e:#}");
                         self.loading = false;
                         self.scene_pending = false;
+                        self.refinement_pending = None;
                     }
                 }
             }
@@ -1280,7 +1389,7 @@ impl eframe::App for App {
                     egui::ComboBox::from_id_salt("wire").selected_text(["ワイヤーなし","描画網＋陰影","描画網のみ","制御点TIN＋陰影","制御点TINのみ"][self.wire as usize]).show_ui(ui,|ui|{
                         for (i,label) in ["ワイヤーなし","描画網＋陰影","描画網のみ","制御点TIN＋陰影","制御点TINのみ"].iter().enumerate(){ui.selectable_value(&mut self.wire,i as u32,*label);}
                     });
-                    ui.checkbox(&mut self.borders,"タイル境界");ui.checkbox(&mut self.colors,"LOD色分け");ui.checkbox(&mut self.join,"異LOD接合");ui.checkbox(&mut self.animate,"LODを滑らかに切替");
+                    ui.checkbox(&mut self.borders,"タイル境界");ui.checkbox(&mut self.colors,"LOD色分け");ui.checkbox(&mut self.join,"異LOD接合");ui.checkbox(&mut self.animate,"レベル切り替えをアニメーション");
                 });
             });
             if self.scene_pending&&!self.loading{ui.label("GPU曲面を準備中（直前の地形を維持）");}else{ui.label(&self.status);}
@@ -1370,7 +1479,9 @@ impl eframe::App for App {
                 self.previous.clone(),
                 {
                     let t = if self.animate {
-                        (self.transition.elapsed().as_secs_f32() / 0.45).min(1.)
+                        (self.transition.elapsed().as_secs_f32()
+                            / self.transition_duration.as_secs_f32())
+                        .min(1.)
                     } else {
                         1.
                     };
@@ -1410,7 +1521,12 @@ impl eframe::App for App {
         }
         if self.zoom_probe.is_some() {
             let begin = self.zoom_probe.as_ref().unwrap().1;
-            if begin.is_none() && !self.loading && !self.scene_pending && !self.shown.is_empty() {
+            if begin.is_none()
+                && !self.loading
+                && !self.scene_pending
+                && self.refinement_pending.is_none()
+                && !self.shown.is_empty()
+            {
                 self.zoom_probe.as_mut().unwrap().1 = Some(now);
             }
             if let Some(start) = self.zoom_probe.as_ref().unwrap().1 {
@@ -1423,6 +1539,7 @@ impl eframe::App for App {
                     self.settled = false;
                 }
                 let done = seconds > 4.5
+                    && self.refinement_pending.is_none()
                     && !self.loading
                     && !self.scene_pending
                     && !self.queued
@@ -1456,14 +1573,20 @@ impl eframe::App for App {
                 }
             }
         }
-        if self.queued
-            && !self.catalog.is_empty()
-            && now.duration_since(self.last_request) > Duration::from_millis(200)
+        // 中間地形を実際に表示してから次へ進む。視点変更の要求は従来通り優先する。
+        if !self.loading
+            && !self.scene_pending
+            && self
+                .refinement_pending
+                .is_some_and(|(t, gap)| gap >= 2 || t.elapsed() >= Duration::from_millis(100))
         {
+            self.refinement_pending = None;
+            self.queued = true;
+        }
+        if self.queued && !self.catalog.is_empty() {
             self.version += 1;
             self.loading = true;
             self.queued = false;
-            self.last_request = now;
             self.ready_since = None;
             if self
                 .send
@@ -1471,6 +1594,7 @@ impl eframe::App for App {
                     version: self.version,
                     camera: self.camera.clone(),
                     resident: self.packets.keys().copied().collect(),
+                    displayed: Some(self.displayed_levels()),
                 })
                 .is_err()
             {
@@ -1536,7 +1660,8 @@ impl eframe::App for App {
         }
         if self.loading
             || self.scene_pending
-            || self.transition.elapsed() < Duration::from_millis(450)
+            || self.refinement_pending.is_some()
+            || self.transition.elapsed() < self.transition_duration
             || self.renderer.landcover_blend(self.landcover_style.animate) < 1.
             || !self.pending_roots.is_empty()
         {
@@ -2093,7 +2218,7 @@ impl TerrainView {
         {
             (Arc::as_ptr(tile) as usize).hash(&mut hash);
         }
-        if self.app.transition.elapsed() < Duration::from_millis(450) {
+        if self.app.transition.elapsed() < self.app.transition_duration {
             (self.app.transition.elapsed().as_millis() / 100).hash(&mut hash);
         }
         for point in points {
@@ -2158,7 +2283,7 @@ impl TerrainView {
             .previous
             .iter()
             .take(self.app.previous_primary)
-            .filter(|_| self.app.transition.elapsed() < Duration::from_millis(450));
+            .filter(|_| self.app.transition.elapsed() < self.app.transition_duration);
         let levels = self
             .app
             .shown
@@ -2350,7 +2475,7 @@ impl TerrainView {
             ui.colored_label(egui::Color32::RED, error);
         }
         ui.checkbox(&mut self.app.join, "境界接合");
-        ui.checkbox(&mut self.app.animate, "LODを滑らかに切替");
+        ui.checkbox(&mut self.app.animate, "レベル切り替えをアニメーション");
         ui.checkbox(&mut self.app.borders, "タイル境界");
         ui.checkbox(&mut self.app.colors, "タイルをレベル別に色分け");
         wire_control(ui, &mut self.app.wire);
@@ -2607,6 +2732,99 @@ mod notification_tests {
         Ok(())
     }
     #[test]
+    fn cached_fine_packets_follow_catchup_and_final_lod_requests() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "terrain-progressive-{}.sqlite3",
+            std::process::id()
+        ));
+        let mut conn = yamamuki_data_sqlite::rusqlite::Connection::open(&path)?;
+        yamamuki_data_sqlite::initialize(&conn)?;
+        yamamuki_terrain::fixture::create(&mut conn)?;
+        drop(conn);
+        let db = Database::open(&path)?;
+        let fine = *db.catalog.keys().find(|key| key.0 == 13).unwrap();
+        let b = shared_data::bounds(fine);
+        let camera = selection::Camera {
+            center: [(b[0] + b[2]) / 2., (b[1] + b[3]) / 2.],
+            distance: 100.,
+            pitch: 1.56,
+            maximum: 13,
+            auto: true,
+            viewport: [1200., 800.],
+            level_errors_m: db.level_errors,
+            ..Default::default()
+        };
+        assert_eq!(selection::select(&db.catalog, &camera), vec![fine]);
+        let resident = db.catalog.keys().copied().collect::<HashSet<_>>();
+        let (tx, requests) = mpsc::channel();
+        let (messages, rx) = mpsc::channel();
+        let source = path.clone();
+        let handle = std::thread::spawn(move || {
+            worker(source, requests, messages, egui::Context::default())
+        });
+        let mut displayed = Vec::new();
+        for z in [6, 12, 13] {
+            let version = u64::from(z);
+            tx.send(Request {
+                version,
+                camera: camera.clone(),
+                resident: resident.clone(),
+                displayed: Some(displayed.clone()),
+            })?;
+            let mut stage = None;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(10))? {
+                    Message::Selected(v, keys, more) if v == version => {
+                        assert!(keys.iter().all(|key| key.0 == z), "{keys:?}");
+                        assert_eq!(more > 0, z < 13);
+                        stage = Some(keys);
+                    }
+                    Message::Ready(v, ..) if v == version => break,
+                    Message::Error(e) => anyhow::bail!("{e}"),
+                    _ => {}
+                }
+            }
+            displayed = stage.expect("段階選択が通知されない");
+        }
+        // 中間を飛ばす場合、UIが未保持の中間LODも先回りして準備しない。
+        let root = *db.catalog.keys().find(|key| key.0 == 6).unwrap();
+        let mut displayed = vec![root];
+        let mut resident = HashSet::from([root]);
+        for z in [12, 13] {
+            let version = 100 + u64::from(z);
+            tx.send(Request {
+                version,
+                camera: camera.clone(),
+                resident: resident.clone(),
+                displayed: Some(displayed.clone()),
+            })?;
+            let mut packets = 0;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(10))? {
+                    Message::Selected(v, keys, _) if v == version => {
+                        assert!(keys.iter().all(|key| key.0 == z));
+                        displayed = keys;
+                    }
+                    Message::Packet(v, packet, background) if v == version => {
+                        assert!(!background);
+                        assert_eq!(packet.key.0, z, "飛ばすLODを描画準備している");
+                        resident.insert(packet.key);
+                        packets += 1;
+                    }
+                    Message::Ready(v, ..) if v == version => break,
+                    Message::Error(e) => anyhow::bail!("{e}"),
+                    _ => {}
+                }
+            }
+            assert!(packets > 0);
+        }
+        drop(tx);
+        handle.join().unwrap();
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+    #[test]
     fn decoded_children_do_not_change_the_requested_automatic_lod() -> Result<()> {
         use yamamuki_terrain::sqlite::{ENCODING, Tile, WORLD, point_hash};
         let path = std::env::temp_dir().join(format!(
@@ -2682,6 +2900,7 @@ mod notification_tests {
             version: 1,
             camera: camera.clone(),
             resident: HashSet::new(),
+            displayed: None,
         })?;
         let source = path.clone();
         let handle = std::thread::spawn(move || {
@@ -2713,10 +2932,11 @@ mod notification_tests {
             version: 2,
             camera,
             resident,
+            displayed: None,
         })?;
         loop {
             match rx.recv_timeout(Duration::from_secs(5))? {
-                Message::Selected(2, keys) => {
+                Message::Selected(2, keys, _) => {
                     assert_eq!(
                         keys, expected,
                         "復号済みの細かいデータがあるだけで目標LODを変更した"
@@ -2760,6 +2980,7 @@ mod notification_tests {
                 version,
                 camera: camera.clone(),
                 resident: HashSet::new(),
+                displayed: None,
             })?;
         }
         let source = path.clone();
@@ -2776,7 +2997,7 @@ mod notification_tests {
         loop {
             match rx.recv_timeout(Duration::from_secs(5))? {
                 Message::Catalog(..) => {}
-                Message::Selected(version, keys) => {
+                Message::Selected(version, keys, _) => {
                     assert_eq!(version, 2);
                     assert!(!keys.is_empty());
                     selected = true;
@@ -2819,12 +3040,13 @@ mod notification_tests {
                 tx.send(Message::Ready(version, 96, 0.)).unwrap();
             }
         }
-        tx.send(Message::Selected(100, vec![(13, 1, 2)])).unwrap();
+        tx.send(Message::Selected(100, vec![(13, 1, 2)], 0))
+            .unwrap();
         tx.send(Message::Ready(100, 1, 0.)).unwrap();
         let messages = drain_messages(&rx);
         assert_eq!(messages.len(), 9602);
         assert!(
-            matches!(&messages[messages.len()-2],Message::Selected(100,keys)if keys==&vec![(13,1,2)])
+            matches!(&messages[messages.len()-2],Message::Selected(100,keys,_)if keys==&vec![(13,1,2)])
         );
         assert!(rx.try_recv().is_err());
     }
@@ -3316,6 +3538,70 @@ mod remembered_scene_tests {
             "national",
             None,
         ))
+    }
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUで段階ごとの表示完了を検査する"
+    )]
+    fn progressive_gpu_scene_commits_catchup_then_final_refinement() -> Result<()> {
+        let mut app = app().ok_or_else(|| anyhow::anyhow!("GPUがありません"))?;
+        let fine = (13, 7228, 3207);
+        app.catalog.clear();
+        app.packets.clear();
+        app.roots.clear();
+        app.shown.clear();
+        app.camera.auto = true;
+        app.camera.maximum = 13;
+        app.camera.pitch = 1.56;
+        app.camera.distance = 5000.;
+        app.camera.viewport = [128., 128.];
+        app.camera.mesh_pixels = 32.;
+        let b = shared_data::bounds(fine);
+        app.camera.center = [(b[0] + b[2]) / 2., (b[1] + b[3]) / 2.];
+        app.resolution = 16;
+        app.base_level = 6;
+        app.loading = false;
+        for z in 6..=13 {
+            let key = (z, fine.1 >> (13 - z), fine.2 >> (13 - z));
+            app.catalog.insert(key, 4);
+            app.packets
+                .insert(key, Arc::new(Packet::constant_plane(key, 0.)?));
+        }
+        let root = (6, fine.1 >> 7, fine.2 >> 7);
+        let base = app.renderer.upload(&app.packets[&root], 8)?;
+        app.shown = vec![base.clone()];
+        app.roots = vec![base];
+        for z in [12, 13] {
+            app.wanted =
+                selection::progressive_selection(&app.catalog, &[fine], &app.displayed_levels());
+            assert_eq!(app.wanted[0].0, z);
+            app.refinement_pending =
+                (z < 13).then(|| (Instant::now() - Duration::from_secs(1), 13 - z));
+            let start = Instant::now();
+            loop {
+                if app.scene()? {
+                    break;
+                }
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "z{z}のGPU準備が完了しません"
+                );
+                app.renderer.state.device.poll(eframe::wgpu::Maintain::Poll);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                app.shown.iter().all(|tile| tile.key.0 == z),
+                "z{z}を表示せずに先へ進んだ"
+            );
+            if z < 13 {
+                assert!(
+                    app.refinement_pending.unwrap().0.elapsed() < Duration::from_millis(100),
+                    "表示完了時刻が更新されない"
+                );
+            }
+        }
+        Ok(())
     }
     #[test]
     #[cfg_attr(

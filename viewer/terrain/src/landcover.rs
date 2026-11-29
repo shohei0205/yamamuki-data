@@ -120,7 +120,7 @@ impl Style {
         }
     }
     pub fn controls(&mut self, ui: &mut egui::Ui, _blur: bool, _layered: bool, _shade: bool) {
-        ui.checkbox(&mut self.animate, "地表LODを滑らかに切替");
+        ui.checkbox(&mut self.animate, "レベル切り替えをアニメーション");
         ui.checkbox(&mut self.bilinear, "バイリニア補間");
     }
 }

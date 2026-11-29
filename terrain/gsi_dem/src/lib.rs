@@ -9,3 +9,5 @@ pub mod natural_shared_store;
 pub mod slope_smoothing;
 
 pub mod national_smoothing;
+
+pub mod natural_lod_policy;

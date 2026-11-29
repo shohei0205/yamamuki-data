@@ -331,6 +331,8 @@ pub(crate) fn decode_global_block_refs(
     {
         return Err(());
     }
+    #[cfg(feature = "decode-profile")]
+    let _timing = crate::decode_profile::span("integer_columns");
     let mut columns = Vec::new();
     while !r.end() {
         if columns.len() == 7 {
@@ -343,13 +345,22 @@ pub(crate) fn decode_global_block_refs(
         }
         columns.push(stream_block(b, block)?);
     }
+    #[cfg(feature = "decode-profile")]
+    drop(_timing);
     let mut out = Vec::new();
     if magic == b"NQC1" {
         if pc != 0 || nf != n || columns.len() != 3 || columns.iter().any(|c| c.len() != n) {
             return Err(());
         }
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("output_allocation");
         out.try_reserve_exact(n).map_err(|_| ())?;
         out.resize(n, [0; 3]);
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("xyz_reconstruction");
+
         let mut sum = [0i64; 3];
         for i in 0..n {
             for k in 0..3 {
@@ -360,6 +371,8 @@ pub(crate) fn decode_global_block_refs(
                 out[i][k] = i32::try_from(v).map_err(|_| ())?;
             }
         }
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
     } else if magic == b"NDC1" {
         if columns.len() != 7
             || columns[0].len() != n
@@ -368,8 +381,15 @@ pub(crate) fn decode_global_block_refs(
         {
             return Err(());
         }
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("output_allocation");
         out.try_reserve_exact(n).map_err(|_| ())?;
         out.resize(n, [0; 3]);
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
+        #[cfg(feature = "decode-profile")]
+        let _timing = crate::decode_profile::span("xyz_reconstruction");
+
         let mut last = vec![0i64; pc];
         let mut sum = [0i64; 3];
         let mut fresh = 0;
@@ -419,9 +439,13 @@ pub(crate) fn decode_global_block_refs(
         if fresh != nf || inherited != n - nf {
             return Err(());
         }
+        #[cfg(feature = "decode-profile")]
+        drop(_timing);
     } else {
         return Err(());
     }
+    #[cfg(feature = "decode-profile")]
+    let _timing = crate::decode_profile::span("coordinate_validation");
     if out
         .iter()
         .any(|p| p[0] < 0 || p[1] < 0 || p[0] > 641200267 || p[1] > 641200267)

@@ -8,16 +8,6 @@ pub struct BorderCapture {
     pub uv: egui::Rect,
     pub fill: bool,
 }
-pub fn tile_border(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    view: &crate::map::View,
-    tile: crate::map::Tile,
-    material: bool,
-    color: egui::Color32,
-) {
-    clipped_tile_border(painter, rect, view, tile, tile, material, color);
-}
 /// 表示区画で切り取られた元タイルの、本来の外周だけを描く。
 pub fn clipped_tile_border(
     painter: &egui::Painter,
@@ -65,6 +55,27 @@ pub fn tile_level_color(z: u32) -> egui::Color32 {
     let hue = (z as f32 * 0.618034).fract();
     egui::ecolor::Hsva::new(hue, 0.7, 0.95, 0.48).into()
 }
+/// 新旧で透明度を変えず、レベル色だけをクロスフェードする。
+pub fn crossfade_tile_fill(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &crate::map::View,
+    sources: [crate::map::Tile; 2],
+    region: crate::map::Tile,
+    material: bool,
+    amount: f32,
+) {
+    let colors = sources.map(|source| tile_level_color(source.z));
+    let a = colors[0].to_array();
+    let b = colors[1].to_array();
+    let color = egui::Color32::from_rgba_premultiplied(
+        (f32::from(a[0]) * (1. - amount) + f32::from(b[0]) * amount).round() as u8,
+        (f32::from(a[1]) * (1. - amount) + f32::from(b[1]) * amount).round() as u8,
+        (f32::from(a[2]) * (1. - amount) + f32::from(b[2]) * amount).round() as u8,
+        (f32::from(a[3]) * (1. - amount) + f32::from(b[3]) * amount).round() as u8,
+    );
+    paint_tile_fill(painter, rect, view, region, material, color);
+}
 pub fn clipped_tile_fill(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -78,6 +89,16 @@ pub fn clipped_tile_fill(
         return;
     };
     let color = tile_level_color(source.z).gamma_multiply(weight.clamp(0., 1.));
+    paint_tile_fill(painter, rect, view, tile, material, color);
+}
+fn paint_tile_fill(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &crate::map::View,
+    tile: crate::map::Tile,
+    material: bool,
+    color: egui::Color32,
+) {
     let corners = view.tile_corners(rect, tile);
     if material {
         let area = egui::Rect::from_points(&corners);
@@ -237,6 +258,49 @@ fn intersects_view(tile: [f64; 4], view: [f64; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn level_crossfade_keeps_opacity_and_blends_the_source_colors() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256., 256.));
+        let view = crate::map::View {
+            center: [0.5; 2],
+            zoom: 0.,
+            orientation: Default::default(),
+        };
+        let sources = [
+            crate::map::Tile { z: 0, x: 0, y: 0 },
+            crate::map::Tile { z: 1, x: 0, y: 0 },
+        ];
+        for amount in [0., 0.5, 1.] {
+            let output = ctx.run(Default::default(), |ctx| {
+                crossfade_tile_fill(
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    rect,
+                    &view,
+                    sources,
+                    sources[1],
+                    true,
+                    amount,
+                );
+            });
+            let fill = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Callback(c) => c.callback.downcast_ref::<BorderCapture>(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(fill.color.a(), tile_level_color(0).a());
+            let a = tile_level_color(0).to_array();
+            let b = tile_level_color(1).to_array();
+            for channel in 0..3 {
+                let expected =
+                    f32::from(a[channel]) * (1. - amount) + f32::from(b[channel]) * amount;
+                assert!((f32::from(fill.color.to_array()[channel]) - expected).abs() <= 0.5);
+            }
+        }
+    }
     #[test]
     fn level_fill_uses_source_level_and_only_the_displayed_quadrant() {
         let ctx = egui::Context::default();

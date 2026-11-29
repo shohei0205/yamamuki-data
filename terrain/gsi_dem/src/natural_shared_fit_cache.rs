@@ -1,6 +1,14 @@
 //! 適合済み入力の証明を保持し、挿入前後の支持円に触れる入力だけを無効化する。
 use super::*;
+struct Shared {
+    z: i64,
+    kind: String,
+    signature: String,
+    epoch: i64,
+    generation: i64,
+}
 pub(super) struct Verified {
+    shared: Option<Shared>,
     flags: Vec<u8>,
     count: usize,
     index: rstar::RTree<InputBox>,
@@ -10,6 +18,7 @@ pub(super) struct Verified {
 impl Verified {
     pub fn empty(inputs: &[Input]) -> Self {
         Self {
+            shared: None,
             flags: vec![0; inputs.len().div_ceil(8)],
             count: 0,
             index: input_index(inputs),
@@ -20,6 +29,119 @@ impl Verified {
                 .collect(),
             enabled: true,
         }
+    }
+    pub fn signature(s: &Store, inputs: &[Input], kind: &str) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(format!(
+            "validation-v1:{PROFILE}:{LEVELS:?}:fixed={}:kind={kind}",
+            s.fixed_slope()?
+        ));
+        for i in inputs {
+            digest.update(i.x.to_le_bytes());
+            digest.update(i.y.to_le_bytes());
+            digest.update(i.sha.as_bytes());
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+    pub fn load_shared(s: &Store, z: i64, inputs: &[Input], kind: &str) -> Result<Self> {
+        let mut result = Self::empty(inputs);
+        if std::env::var_os("TERRAIN_NO_PHASE_REUSE").is_some() {
+            return Ok(result);
+        }
+        let signature = Self::signature(s, inputs, kind)?;
+        let epoch = s.epoch(z)?;
+        let generation = s.validation_generation(z)?;
+        let row=s.db.query_row("SELECT signature,epoch,generation,flags FROM validation_proofs WHERE z=? AND kind=?",params![z,kind],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,Vec<u8>>(3)?))).optional()?;
+        let mut previous = epoch;
+        let mut old_generation = generation;
+        if let Some((sig, ep, stored_generation, flags)) = row {
+            let padding_ok = inputs.len() % 8 == 0
+                || flags
+                    .last()
+                    .is_some_and(|b| b & !((1u8 << (inputs.len() % 8)) - 1) == 0);
+            if sig == signature && flags.len() == result.flags.len() && padding_ok {
+                result.flags = flags;
+                result.count = result.flags.iter().map(|v| v.count_ones() as usize).sum();
+                previous = ep;
+                old_generation = stored_generation;
+            }
+        }
+        result.shared = Some(Shared {
+            z,
+            kind: kind.into(),
+            signature,
+            epoch: previous,
+            generation: old_generation,
+        });
+        result.refresh_shared(s)?;
+        result.save_shared(s)?;
+        Ok(result)
+    }
+    pub fn is_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+    pub fn refresh_shared(&mut self, s: &Store) -> Result<()> {
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(());
+        };
+        let (z, previous, old_generation) = (shared.z, shared.epoch, shared.generation);
+        let epoch = s.epoch(z)?;
+        let generation = s.validation_generation(z)?;
+        if generation != old_generation || previous > epoch {
+            self.clear();
+        } else if previous < epoch && self.count > 0 {
+            let mut cursor = previous;
+            let mut stmt=s.db.prepare("SELECT previous,epoch,circles FROM validation_changes WHERE z=? AND epoch>? AND epoch<=? ORDER BY epoch")?;
+            let rows = stmt.query_map(params![z, previous, epoch], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (from, to, text) = row?;
+                if from != cursor || to <= from {
+                    self.clear();
+                    break;
+                }
+                match serde_json::from_str::<Vec<[f64; 3]>>(&text) {
+                    Ok(circles) if !circles.is_empty() => self.invalidate(&circles),
+                    _ => {
+                        self.clear();
+                        break;
+                    }
+                }
+                cursor = to;
+                if self.count == 0 {
+                    break;
+                }
+            }
+            if cursor != epoch {
+                self.clear();
+            }
+        }
+        let shared = self.shared.as_mut().unwrap();
+        shared.epoch = epoch;
+        shared.generation = generation;
+        Ok(())
+    }
+    pub fn save_shared(&mut self, s: &Store) -> Result<()> {
+        self.refresh_shared(s)?;
+        if let Some(shared) = &self.shared {
+            s.db.execute(
+                "INSERT OR REPLACE INTO validation_proofs VALUES(?,?,?,?,?,?)",
+                params![
+                    shared.z,
+                    shared.kind,
+                    shared.signature,
+                    shared.epoch,
+                    shared.generation,
+                    self.flags
+                ],
+            )?;
+        }
+        Ok(())
     }
     pub fn clear(&mut self) {
         self.flags.fill(0);
@@ -59,6 +181,7 @@ impl Verified {
         };
         let count = flags.iter().map(|v| v.count_ones() as usize).sum();
         Ok(Self {
+            shared: None,
             flags,
             count,
             index: input_index(inputs),

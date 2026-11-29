@@ -361,3 +361,87 @@ fn selection_rejects_missing_parent_and_duplicate_zoom() {
         assert!(yamamuki_terrain::select::copy_levels(&mut conn, file.path(), &levels).is_err());
     }
 }
+
+fn insert_dependency_tile(
+    conn: &common::rusqlite::Connection,
+    key: yamamuki_terrain::sqlite::Key,
+    parents: Vec<yamamuki_terrain::sqlite::Key>,
+) {
+    use yamamuki_terrain::{
+        natural_codec,
+        sqlite::{ENCODING, point_hash},
+    };
+    let points = vec![[100, 100, 0], [200, 100, 8], [100, 200, 16]];
+    let controls = if parents.is_empty() {
+        natural_codec::independent(&points).unwrap()
+    } else {
+        let refs = (0..points.len()).map(|i| Some((0, i))).collect::<Vec<_>>();
+        natural_codec::delta(&points, &refs, &vec![points.clone(); parents.len()]).unwrap()
+    };
+    let tile = Tile {
+        origin: [0, 0],
+        count: points.len(),
+        parents,
+        hash: point_hash(&points),
+        controls,
+    };
+    conn.execute(
+        "INSERT INTO terrain_tiles VALUES(1,?1,?2,?3,?4,?5)",
+        common::rusqlite::params![key.0, key.1, key.2, ENCODING, tile.encode().unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+#[cfg(feature = "decode-profile")]
+fn validated_parent_reuse_reads_only_child_and_clear_restores_full_validation() {
+    use yamamuki_terrain::decode_profile;
+    let (file, mut db) = database();
+    let conn = common::rusqlite::Connection::open(file.path()).unwrap();
+    let a = (6, 0, 0);
+    let b = (7, 0, 0);
+    let child = (8, 0, 0);
+    insert_dependency_tile(&conn, a, vec![]);
+    insert_dependency_tile(&conn, b, vec![a]);
+    insert_dependency_tile(&conn, child, vec![b]);
+    let expected = db.points(b).unwrap();
+    decode_profile::reset();
+    assert_eq!(db.points(child).unwrap().as_ref(), expected.as_ref());
+    let stats = decode_profile::take();
+    assert_eq!(stats["sqlite_blob_read"][0], 1);
+    assert_eq!(stats["xyz_sha256"][0], 1);
+    decode_profile::reset();
+    assert_eq!(db.points(child).unwrap().as_ref(), expected.as_ref());
+    assert_eq!(decode_profile::take(), serde_json::json!({}));
+    db.clear_decoded_cache();
+    decode_profile::reset();
+    assert_eq!(db.points(child).unwrap().as_ref(), expected.as_ref());
+    let stats = decode_profile::take();
+    assert_eq!(stats["sqlite_blob_read"][0], 3);
+    assert_eq!(stats["xyz_sha256"][0], 3);
+}
+
+#[test]
+fn cached_parent_summaries_still_enforce_combined_dependency_limit() {
+    let (file, mut db) = database();
+    let conn = common::rusqlite::Connection::open(file.path()).unwrap();
+    let mut parents = Vec::new();
+    for branch in 0..4 {
+        let roots = (branch * 4..branch * 4 + 4)
+            .map(|i| (6, i, 0))
+            .collect::<Vec<_>>();
+        for &key in &roots {
+            insert_dependency_tile(&conn, key, vec![]);
+        }
+        let key = (7, branch, 0);
+        insert_dependency_tile(&conn, key, roots);
+        db.points(key).unwrap();
+        parents.push(key);
+    }
+    let child = (8, 0, 0);
+    insert_dependency_tile(&conn, child, parents);
+    let error = db.points(child).unwrap_err();
+    assert!(error.to_string().contains("依存数"), "{error:#}");
+    db.clear_decoded_cache();
+    assert!(db.points(child).unwrap_err().to_string().contains("依存数"));
+}

@@ -181,9 +181,22 @@ pub(crate) struct Renderer {
     cull: bool,
     cache: std::sync::Mutex<Cache>,
 }
-struct FilteredPrograms {
+struct FilterPrograms {
     color: wgpu::RenderPipeline,
     shade: wgpu::RenderPipeline,
+}
+struct FilteredPrograms {
+    modes: [FilterPrograms; 3],
+}
+impl FilteredPrograms {
+    fn for_mode(&self, mode: Interpolation) -> Option<&FilterPrograms> {
+        match mode {
+            Interpolation::Edge => Some(&self.modes[0]),
+            Interpolation::Bicubic => Some(&self.modes[1]),
+            Interpolation::BSpline => Some(&self.modes[2]),
+            _ => None,
+        }
+    }
 }
 impl Renderer {
     fn pipeline(
@@ -194,7 +207,24 @@ impl Renderer {
         color: wgpu::BlendComponent,
         mask: wgpu::ColorWrites,
     ) -> wgpu::RenderPipeline {
-        crate::gpu_profile::timed(entry, || {
+        Self::pipeline_for_filter(device, shader, pipeline_layout, entry, color, mask, None)
+    }
+    fn pipeline_for_filter(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        entry: &str,
+        color: wgpu::BlendComponent,
+        mask: wgpu::ColorWrites,
+        filter: Option<Interpolation>,
+    ) -> wgpu::RenderPipeline {
+        let constants = filter
+            .map(|mode| {
+                std::collections::HashMap::from([("fixed_filter".to_owned(), mode as u32 as f64)])
+            })
+            .unwrap_or_default();
+        let label = filter.map_or_else(|| entry.to_owned(), |mode| format!("{entry} {mode:?}"));
+        crate::gpu_profile::timed(&label, || {
             let targets = [Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
                 blend: Some(wgpu::BlendState {
@@ -228,7 +258,10 @@ impl Renderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
                     targets: if entry == "occlusion" { &[] } else { &targets },
                 }),
                 multiview: None,
@@ -394,8 +427,6 @@ impl Renderer {
                 cache: None,
             })
         };
-        let bounds_collect = crate::gpu_profile::timed("地図範囲集約", || compute("collect"));
-        let bounds_reduce = crate::gpu_profile::timed("地図矩形計算", || compute("bound"));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&layout, &sampler_layout, &bounds_vertex_layout],
@@ -448,30 +479,53 @@ impl Renderer {
                         label: Some("高品質画像補間"),
                         source: wgpu::ShaderSource::Wgsl(Self::shader_source(false).into()),
                     });
-                    std::thread::scope(|scope| {
-                        let color = scope.spawn(|| {
-                            Self::pipeline(
-                                &device,
-                                &shader,
-                                &layout,
-                                "color",
-                                blend(wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha),
-                                wgpu::ColorWrites::ALL,
-                            )
-                        });
-                        let shade = Self::pipeline(
-                            &device,
-                            &shader,
-                            &layout,
-                            "shade",
-                            blend(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Src),
-                            wgpu::ColorWrites::COLOR,
-                        );
-                        FilteredPrograms {
-                            color: color.join().expect("画像補間の準備に失敗"),
-                            shade,
-                        }
-                    })
+                    let modes = std::thread::scope(|scope| {
+                        [
+                            Interpolation::Edge,
+                            Interpolation::Bicubic,
+                            Interpolation::BSpline,
+                        ]
+                        .map(|mode| {
+                            scope.spawn({
+                                let shader = &shader;
+                                let device = &device;
+                                let layout = &layout;
+                                move || {
+                                    std::thread::scope(|inner| {
+                                        let color = inner.spawn(|| {
+                                            Self::pipeline_for_filter(
+                                                device,
+                                                shader,
+                                                layout,
+                                                "color",
+                                                blend(
+                                                    wgpu::BlendFactor::One,
+                                                    wgpu::BlendFactor::OneMinusSrcAlpha,
+                                                ),
+                                                wgpu::ColorWrites::ALL,
+                                                Some(mode),
+                                            )
+                                        });
+                                        let shade = Self::pipeline_for_filter(
+                                            device,
+                                            shader,
+                                            layout,
+                                            "shade",
+                                            blend(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Src),
+                                            wgpu::ColorWrites::COLOR,
+                                            Some(mode),
+                                        );
+                                        FilterPrograms {
+                                            color: color.join().expect("画像補間の準備に失敗"),
+                                            shade,
+                                        }
+                                    })
+                                }
+                            })
+                        })
+                        .map(|job| job.join().expect("画像補間の準備に失敗"))
+                    });
+                    FilteredPrograms { modes }
                 }))
                 .map_err(|panic| {
                     let text = panic
@@ -487,6 +541,8 @@ impl Renderer {
             });
             result
         });
+        let bounds_collect = crate::gpu_profile::timed("地図範囲集約", || compute("collect"));
+        let bounds_reduce = crate::gpu_profile::timed("地図矩形計算", || compute("bound"));
         Self {
             bounds_compute_layout,
             bounds_vertex_layout,
@@ -1029,10 +1085,18 @@ impl Renderer {
             .as_ref()
             .and_then(|p| p.get())
             .and_then(|p| p.as_ref().ok());
-        let color_pipeline = filtered.map_or(&self.color, |p| &p.color);
-        let shade_pipeline = filtered.map_or(&self.shade, |p| &p.shade);
+
         let mut last_surface = None;
         for (draw_index, (group, shade, clip, offset)) in draws.iter().enumerate() {
+            let programs = filtered.and_then(|p| {
+                p.for_mode(
+                    commands
+                        .get(draw_index)
+                        .map_or(Interpolation::Bilinear, |c| c.edge_filter),
+                )
+            });
+            let color_pipeline = programs.map_or(&self.color, |p| &p.color);
+            let shade_pipeline = programs.map_or(&self.shade, |p| &p.shade);
             let surface = commands
                 .get(draw_index)
                 .and_then(|c| c.surface.as_ref())

@@ -51,7 +51,7 @@ cargo run --locked --release --manifest-path viewer/Cargo.toml -- --check-terrai
 
 「地形：下書き Release 加工・検査」はアップロードされたSQLiteを再復号して確認し、配布識別子をUTC日時・Run ID・試行番号で確定する。SQLite内の `data_version`、manifestの `version`、Releaseの予定タグをそろえる。加工だけでは一般公開しない。その後の試用公開・正式公開には共通Actionを使う。
 
-Windowsで空き容量100GiB以上のドライブを指定できる場合、PNG準備から全レベル生成・保存後監査までのCLI試験も実行できる。
+Windowsで空き容量30GB以上のドライブを指定できる場合、PNG準備から全レベル生成・保存後監査までのCLI試験も実行できる。
 
 ```powershell
 $env:TERRAIN_SMOKE_ROOT = (Resolve-Path build/terrain).Path
@@ -68,10 +68,6 @@ cargo run --release --locked --manifest-path terrain/Cargo.toml -p terrain-tool 
 
 出力は新規ファイルとし、既存のファイルを上書きしない。変換中と変換後に全XYZ・SHA-256・親依存を照合する。レベルごとの本文容量と復号時間も表示する。計測はI/O・親復元・SHA検査を除いた本文復号で、アプリの読み込み全体とは区別する。SQLiteの他のデータも保持する。
 
-通常生成も、小さくなるタイルに大きなRiceブロック＋Zstandardを採用する。本文が増える場合は従来形式を維持する。形式の詳細は[地形SQLite形式](formats/sqlite.md#nqz1ndz1大きなriceブロックzstandard)を参照する。
+通常生成も、小さくなるタイルに大きなRiceブロック＋Zstandardを採用する。本文が増える場合はNQC1・NDC1を維持する。形式の詳細は[地形SQLite形式](formats/sqlite.md#nqz1ndz1大きなriceブロックzstandard)を参照する。
 
-圧縮候補の比較は `cargo run --release --locked --manifest-path terrain/Cargo.toml -p yamamuki-terrain --example codec_probe -- <SQLite> 1000` で実行できる。元データは従来形式のSQLiteを指定する。全域から一定間隔で約1,000タイルを抽出し、全XYZを照合して容量・復号時間を比較する。
-
-全国z6〜z13の40,180タイルで全整数XYZ・順序・SHA-256・親依存を照合した結果：SQLite全体は223,195,648 → 216,030,208 bytes（約3.2%削減）、制御点本文は208,090,638 → 201,081,349 bytes（約3.4%削減）。28,542タイルを新方式へ変更した。
-
-変更前の復号器と新方式を同じ全国タイルで各5回比較すると、本文復号の合計は1,205.886 → 778.641ms（約35%短縮）だった。I/O・親の読み込み・ハッシュ検査は含まない。既存形式を読む場合にも64bit単位のビット読取の最適化が適用される。Windowsで計測した値であり、アプリ全体の読込時間やmacOS実機の速度とは区別する。
+圧縮候補の比較は `cargo run --release --locked --manifest-path terrain/Cargo.toml -p yamamuki-terrain --example codec_probe -- <SQLite> 1000` で実行できる。入力にはNQC1・NDC1を収録したSQLiteを指定する。全域から一定間隔で約1,000タイルを抽出し、全XYZを照合して容量・復号時間を比較する。

@@ -162,6 +162,18 @@ impl Snapshot {
                 layout.previous.is_empty() || layout.previous.len() == self.counts[3],
                 "旧描画パッチの構成が不正です"
             );
+            anyhow::ensure!(
+                layout.previous_seams.is_empty() || layout.previous_seams.len() == self.counts[3],
+                "旧接合情報の構成が不正です"
+            );
+            anyhow::ensure!(
+                layout
+                    .previous_seams
+                    .iter()
+                    .flatten()
+                    .all(|s| s.valid(self.counts[3])),
+                "旧接合情報の参照が不正です"
+            );
             for p in layout
                 .plans
                 .iter()
@@ -514,6 +526,184 @@ mod tests {
             .chunks_exact(row as usize)
             .flat_map(|r| r[..(width * 16) as usize].iter().copied())
             .collect())
+    }
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUでLODアニメーションと旧接合の固定を検査する"
+    )]
+    fn lod_animation_preserves_old_seams_and_interpolates_drawn_heights() -> Result<()> {
+        check_lod_animation(1)
+    }
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUで複数レベルを飛び越すアニメーションを検査する"
+    )]
+    fn lod_animation_preserves_old_seams_after_three_level_jump() -> Result<()> {
+        check_lod_animation(3)
+    }
+    fn check_lod_animation(level_jump: u32) -> Result<()> {
+        let backend = if cfg!(windows) {
+            eframe::wgpu::Backends::DX12
+        } else {
+            eframe::wgpu::Backends::METAL
+        };
+        let mut app = crate::remembered_scene_tests::app_with_backend(backend)
+            .ok_or_else(|| anyhow::anyhow!("GPUがありません"))?;
+        app.animate = true;
+        app.camera.globe = false;
+        app.camera.pitch = 1.56;
+        app.camera.distance = 5000.;
+        app.camera.height = 200.;
+        app.camera.viewport = [128., 128.];
+        app.resolution = 32;
+        app.base_level = 13 - level_jump;
+        app.loading = false;
+        app.roots.clear();
+        app.shown.clear();
+        app.catalog.clear();
+        app.packets.clear();
+        let shift = level_jump - 1;
+        let left = (13 - level_jump, 3614 >> shift, 1603 >> shift);
+        let right = (left.0, left.1 + 1, left.2);
+        let b = shared_data::bounds(left);
+        app.camera.center = [b[2], (b[1] + b[3]) / 2.];
+        for (key, height) in [(left, 100.), (right, 300.)] {
+            let packet = Arc::new(shared_data::Packet::constant_plane(key, height)?);
+            app.catalog.insert(key, 4);
+            app.shown.push(app.renderer.upload(&packet, 8)?);
+            app.packets.insert(key, packet);
+        }
+        let mut view = TerrainView {
+            app,
+            label: String::new(),
+            automatic_maximum: None,
+        };
+        let height = |bytes: &[u8], x: usize| {
+            let values: &[[f32; 4]] = bytemuck::cast_slice(bytes);
+            values[64 * 128 + x][3].abs() - 10000.
+        };
+        view.app.frozen_morph = Some(1.);
+        let initial = draw(&mut view)?;
+        let mut target = Vec::new();
+        for (parent, h) in [(left, 300.), (right, 500.)] {
+            let width = 1 << level_jump;
+            for y in 0..width {
+                for x in 0..width {
+                    let key = (13, parent.1 * width + x, parent.2 * width + y);
+                    view.app
+                        .packets
+                        .insert(key, Arc::new(shared_data::Packet::constant_plane(key, h)?));
+                    view.app.catalog.insert(key, 4);
+                    target.push(key);
+                }
+            }
+        }
+        view.app.wanted = target;
+        view.app.frozen_morph = None;
+        let start = Instant::now();
+        while !view.app.scene()? {
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "新LOD準備が完了しません"
+            );
+            view.app
+                .renderer
+                .state
+                .device
+                .poll(eframe::wgpu::Maintain::Wait);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        anyhow::ensure!(
+            !view.app.previous.is_empty(),
+            "LOD変更でアニメーションが開始されない"
+        );
+        view.app.frozen_morph = Some(0.);
+        let first = draw(&mut view)?;
+        view.app.frozen_morph = Some(0.5);
+        let middle = draw(&mut view)?;
+        let layout = view.app.renderer.snapshot_display().unwrap().3;
+        anyhow::ensure!(
+            layout.previous_seams.iter().flatten().count() == 2,
+            "旧接合が保持されていない"
+        );
+        let _: shared_render::LayoutSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&layout)?)?;
+        // 遷移中に背景が届いても、旧曲面の接合・格子を再計算しない。
+        let background_key = (left.0 - 1, left.1 >> 1, left.2 >> 1);
+        let background = shared_data::Packet::constant_plane(background_key, -1000.)?;
+        view.app
+            .roots
+            .push(view.app.renderer.upload(&background, 32)?);
+        view.app.frozen_morph = Some(0.);
+        let after_background = draw(&mut view)?;
+        for x in [48, 56, 63, 64, 72, 80] {
+            anyhow::ensure!(
+                (height(&first, x) - height(&after_background, x)).abs() < 0.5,
+                "背景追加で旧接合が変形"
+            );
+        }
+        view.app.frozen_morph = Some(1.);
+        let last = draw(&mut view)?;
+        if let Some(path) = std::env::var_os("YAMAMUKI_LOD_COMPARE_DIR") {
+            let path = std::path::PathBuf::from(path);
+            std::fs::create_dir_all(&path)?;
+            for (name, data) in [
+                ("initial", &initial),
+                ("first", &first),
+                ("middle", &middle),
+                ("background", &after_background),
+                ("last", &last),
+            ] {
+                std::fs::write(path.join(format!("lod-{level_jump}-{name}.bin")), data)?;
+            }
+        }
+        for x in [48, 56, 63, 64, 72, 80] {
+            let (before, a, m, b) = (
+                height(&initial, x),
+                height(&first, x),
+                height(&middle, x),
+                height(&last, x),
+            );
+            anyhow::ensure!(
+                (before - a).abs() < 0.5,
+                "開始時の旧接合が変形: x{x} {before}->{a}"
+            );
+            anyhow::ensure!(
+                m > a + 20. && m < b - 20.,
+                "高さが補間されていない: x{x} {a}/{m}/{b}"
+            );
+            anyhow::ensure!(a > 90. && b < 510., "境界に余分な凹み・突起: x{x} {a}/{b}");
+        }
+        // 同じLODで分割密度だけ変えたときと、設定OFF時は補間しない。
+        view.app.transition = Instant::now() - Duration::from_secs(1);
+        view.app.frozen_morph = None;
+        view.app.resolution = 16;
+        for disable in [false, true] {
+            if disable {
+                view.app.animate = false;
+                view.app.wanted = vec![left, right];
+            }
+            let start = Instant::now();
+            while !view.app.scene()? {
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "即時切替が完了しません"
+                );
+                view.app
+                    .renderer
+                    .state
+                    .device
+                    .poll(eframe::wgpu::Maintain::Wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            anyhow::ensure!(
+                view.app.previous.is_empty(),
+                "分割更新またはOFF時にアニメーションが残る"
+            );
+        }
+        Ok(())
     }
     #[test]
     #[ignore = "操作記録のカメラ履歴で実際の非同期更新を進める"]

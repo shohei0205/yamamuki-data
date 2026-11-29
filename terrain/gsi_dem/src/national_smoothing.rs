@@ -244,10 +244,11 @@ pub fn prepare_fixed(
     }
     let target_hash = format!("{:x}", digest.finalize());
     let mut job = original.clone();
-    job["settings"]["profile"] = json!("local-hermite-smoothed-z6-z13-v1");
+    job["settings"]["profile"] = json!("local-hermite-smoothed-z6-z13-lod-v3");
     job["settings"]["codec"]["max_points_per_tile"] = Value::Null;
     job["settings"]["generation"]["slope_mode"] = json!("local-hermite-v1");
     job["settings"]["generation"]["error_evaluation_multiplier"] = json!(1);
+    job["settings"]["generation"]["lod_feature_policy"] = crate::natural_lod_policy::descriptor();
     job["settings"]["generation"]["source_smoothing"] = identity["config"].clone();
     job["source_smoothing"] = json!({"mode":"ridge-preserving-gaussian-v2","config":identity["config"],"chunkTiles":8,"haloTiles":1,"sourceGenerationId":original["generation_id"],"rawInputManifestSha256":original["input_manifest_sha256"],"targetTileInventorySha256":target_hash,"targetQuantizationMetres":0.01,"tiles":count});
     job["identity"]["seed_database"] = json!(seed_database.to_string_lossy());

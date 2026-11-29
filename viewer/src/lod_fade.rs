@@ -7,12 +7,14 @@ use wgpu::util::DeviceExt;
 use yamamuki_terrain_view::direct_material::Interpolation;
 
 const SECONDS: f64 = 0.22;
+const FAST_SECONDS: f64 = 0.10;
 pub const FULL_UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
 
 #[derive(Clone)]
 pub struct State<T> {
     pub current: Option<T>,
     previous: Option<(T, f64)>,
+    duration: f64,
 }
 
 impl<T> Default for State<T> {
@@ -20,25 +22,45 @@ impl<T> Default for State<T> {
         Self {
             current: None,
             previous: None,
+            duration: SECONDS,
         }
     }
 }
 
 impl<T: PartialEq> State<T> {
+    #[cfg(test)]
     pub fn update(&mut self, target: T, ready: bool, fade: bool, now: f64) {
-        // OFFに切り替えたら、進行中のフェードもそのフレームで終える。
+        self.update_with_gap(target, ready, fade, now, 1);
+    }
+
+    pub fn update_with_gap(&mut self, target: T, ready: bool, fade: bool, now: f64, gap: u32) {
+        let retarget = ready
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|current| current != &target);
+        let catching_up = gap >= 2 || (retarget && self.transitioning(now));
         if !fade {
             self.previous = None;
+        }
+        // 表示中の混合率は保ち、残り時間だけを短くする。切替元へ巻き戻さない。
+        if retarget && self.duration > FAST_SECONDS {
+            if let Some((_, start)) = &mut self.previous {
+                let progress = ((now - *start) / self.duration).clamp(0., 1.);
+                *start = now - progress * FAST_SECONDS;
+                self.duration = FAST_SECONDS;
+            }
         }
         if self
             .previous
             .as_ref()
-            .is_some_and(|(_, start)| now >= start + SECONDS)
+            .is_some_and(|(_, start)| now >= start + self.duration)
         {
             self.previous = None;
         }
         if self.previous.is_none() && ready && self.current.as_ref() != Some(&target) {
             let previous = self.current.replace(target);
+            self.duration = if catching_up { FAST_SECONDS } else { SECONDS };
             if fade {
                 self.previous = previous.map(|previous| (previous, now));
             }
@@ -48,13 +70,13 @@ impl<T: PartialEq> State<T> {
     pub fn transitioning(&self, now: f64) -> bool {
         self.previous
             .as_ref()
-            .is_some_and(|(_, start)| now < start + SECONDS)
+            .is_some_and(|(_, start)| now < start + self.duration)
     }
 
     pub fn blend(&self, ctx: &egui::Context, now: f64) -> Option<(&T, f32)> {
         let (previous, start) = self.previous.as_ref()?;
         ctx.request_repaint();
-        let t = ((now - start) / SECONDS).clamp(0., 1.) as f32;
+        let t = ((now - start) / self.duration).clamp(0., 1.) as f32;
         Some((previous, t * t * (3. - 2. * t)))
     }
 }
@@ -552,10 +574,37 @@ mod tests {
         state.update(10, true, true, 2.);
         state.update(11, true, true, 2.1);
         assert_eq!(state.current, Some(10));
-        assert_eq!(state.previous, Some((9, 2.)));
+        assert_eq!(state.previous.as_ref().map(|p| p.0), Some(9));
         state.update(11, true, true, 3.);
         assert_eq!(state.current, Some(11));
         assert_eq!(state.previous, Some((10, 3.)));
+    }
+
+    #[test]
+    fn rapid_retarget_preserves_mix_and_finishes_without_waiting_for_every_level() {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        state.update_with_gap(9, true, true, 0., 0);
+        state.update_with_gap(10, true, true, 1., 1);
+        let before = state.blend(&ctx, 1.05).unwrap().1;
+        state.update_with_gap(13, true, true, 1.05, 3);
+        assert!((before - state.blend(&ctx, 1.05).unwrap().1).abs() < 0.00001);
+        assert_eq!(state.current, Some(10));
+        state.update_with_gap(14, true, true, 1.14, 4);
+        assert_eq!(state.current, Some(14));
+        assert_eq!(state.blend(&ctx, 1.14).unwrap().0, &10);
+        assert!(!state.transitioning(1.241));
+    }
+
+    #[test]
+    fn distant_target_uses_short_fade_but_waits_for_gpu_ready_image() {
+        let mut state = State::default();
+        state.update_with_gap(12, true, true, 0., 0);
+        state.update_with_gap(6, false, true, 1., 6);
+        assert_eq!(state.current, Some(12));
+        state.update_with_gap(6, true, true, 2., 6);
+        assert!(state.transitioning(2.05));
+        assert!(!state.transitioning(2.101));
     }
 
     #[test]

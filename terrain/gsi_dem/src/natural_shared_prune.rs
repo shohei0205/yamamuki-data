@@ -551,6 +551,12 @@ fn split_queue(s: &Store, z: i64, threads: usize, root: &Path) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+// 領域外へ影響する先頭候補を、他レーンのまとめ評価が続く間も待たせない。
+fn needs_blocked_refill(pending: &[(usize, i64, i64, [f64; 3])], blocked: &[Option<i64>]) -> bool {
+    pending
+        .iter()
+        .any(|(lane, _, id, _)| blocked[*lane] == Some(*id))
+}
 pub(super) fn run(
     s: &Store,
     z: i64,
@@ -596,7 +602,7 @@ pub(super) fn run(
         let bench_cursor=s.db.query_row("SELECT value FROM meta WHERE key='benchmark_prune_min_id' AND EXISTS(SELECT 1 FROM meta WHERE key='benchmark_only')",[],|r|r.get::<_,String>(0)).optional()?.unwrap_or_else(||"0".into()).parse::<i64>()?;
         let old_cursor = old_cursor.max(bench_cursor);
         let tx = s.db.unchecked_transaction()?;
-        tx.execute("INSERT INTO prune_queue SELECT ?1,ntile(?2) OVER(ORDER BY p.y,p.x,a.id)-1,row_number() OVER(ORDER BY p.y,p.x,a.id),a.id FROM active a JOIN points p ON p.id=a.id WHERE a.z=?1 AND p.guard=0 AND a.id>?3",params![z,workers,old_cursor])?;
+        tx.execute("INSERT INTO prune_queue SELECT ?1,ntile(?2) OVER(ORDER BY p.y,p.x,a.id)-1,row_number() OVER(ORDER BY p.y,p.x,a.id),a.id FROM active a JOIN points p ON p.id=a.id WHERE a.z=?1 AND p.guard<>1 AND (p.guard=0 OR (?1<13 AND NOT EXISTS(SELECT 1 FROM feature_min_levels f WHERE f.id=p.id AND f.min_z<=?1))) AND a.id>?3",params![z,workers,old_cursor])?;
         let n: i64 = tx.query_row("SELECT count(*) FROM prune_queue WHERE z=?", [z], |r| {
             r.get(0)
         })?;
@@ -636,12 +642,21 @@ pub(super) fn run(
     let mut turn = 0usize;
     let mut accepted = 0u64;
     let mut maximum_parallel_jobs = 0usize;
+    let mut last_parallel_jobs = 0usize;
+    let mut evaluation_batches = 0u64;
+    let mut evaluation_jobs = 0u64;
+    let mut refill_batches = 0u64;
+    let mut blocked_heads = 0usize;
     let initial_remaining = remaining;
     for counter in [&DEM_CACHE_HITS, &DEM_CACHE_MISSES, &DEM_READ_NS] {
         counter.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     let started = Instant::now();
     let mut prepare_seconds = 0.;
+    let mut dem_prepare_seconds = 0.;
+    let mut patch_prepare_seconds = 0.;
+    let mut region_prepare_seconds = 0.;
+    let mut precheck_seconds = 0.;
     let mut restore_seconds = 0.;
     let mut evaluate_seconds = 0.;
     let mut save_seconds = 0.;
@@ -667,7 +682,7 @@ pub(super) fn run(
     let block_size = std::env::var("TERRAIN_PRUNE_BLOCK_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1024)
+        .unwrap_or(64)
         .clamp(16, 4096);
     let mut blocked = vec![None; workers];
     let mut block_candidates = 0u64;
@@ -775,12 +790,14 @@ pub(super) fn run(
                 .try_for_each(restore)?;
         }
         restore_seconds += restore_started.elapsed().as_secs_f64();
+        let region_started = Instant::now();
         for &(stripe, _, _, q) in &pending {
             if caches[stripe].is_none() {
                 cache_rebuilds += 1;
                 missing.push((stripe, s.cache_region(z, [q[0], q[1]], expanded(q, z))?));
             }
         }
+        region_prepare_seconds += region_started.elapsed().as_secs_f64();
         if z == 13
             && !missing.is_empty()
             && std::env::var_os("TERRAIN_LEGACY_PRUNE_PREPARE").is_none()
@@ -826,20 +843,29 @@ pub(super) fn run(
             pending.retain(|(stripe, _, _, _)| !rejected_stripes.contains(stripe));
         }
         let late_requests = missing.iter().copied().collect::<HashMap<_, _>>();
-        let defer_prepare = blocks_enabled
-            && std::env::var_os("TERRAIN_ALTERNATE_PRUNE_BLOCKS").is_none_or(|_| turn % 2 == 0)
-            && snapshot.is_some();
+        blocked_heads = pending
+            .iter()
+            .filter(|(lane, _, id, _)| blocked[*lane] == Some(*id))
+            .count();
+        let refill = blocks_enabled
+            && needs_blocked_refill(&pending, &blocked)
+            && std::env::var_os("TERRAIN_DEFER_BLOCKED_PRUNE").is_none();
+        let use_blocks = blocks_enabled
+            && !refill
+            && std::env::var_os("TERRAIN_ALTERNATE_PRUNE_BLOCKS").is_none_or(|_| turn % 2 == 0);
+        refill_batches += u64::from(refill);
+        let defer_prepare = use_blocks && snapshot.is_some();
+        let patch_started = Instant::now();
         let rebuilt = if defer_prepare {
             Vec::new()
         } else {
             s.patches(z, &missing.iter().map(|(_, b)| *b).collect::<Vec<_>>())?
         };
+        patch_prepare_seconds += patch_started.elapsed().as_secs_f64();
         for ((stripe, _), patch) in missing.into_iter().zip(rebuilt) {
             caches[stripe] = Some(patch);
         }
-        if blocks_enabled
-            && std::env::var_os("TERRAIN_ALTERNATE_PRUNE_BLOCKS").is_none_or(|_| turn % 2 == 0)
-        {
+        if use_blocks {
             let mut chosen = Vec::<[f64; 4]>::new();
             let mut block_jobs = Vec::new();
             let coalesced_dem = std::env::var_os("TERRAIN_SERIAL_PRUNE_DEM_PREPARE").is_none();
@@ -892,7 +918,9 @@ pub(super) fn run(
                     raster_requests.push(region_inputs);
                     Vec::new()
                 } else {
+                    let dem_started = Instant::now();
                     let arrays = dem.read_many(&region_inputs)?;
+                    dem_prepare_seconds += dem_started.elapsed().as_secs_f64();
                     region_inputs.into_iter().zip(arrays).collect()
                 };
                 if let Some(p) = caches[stripe].as_mut() {
@@ -911,7 +939,9 @@ pub(super) fn run(
                 });
             }
             if coalesced_dem {
+                let dem_started = Instant::now();
                 let rasters = dem.read_groups(&raster_requests)?;
+                dem_prepare_seconds += dem_started.elapsed().as_secs_f64();
                 for (job, rasters) in block_jobs.iter_mut().zip(rasters) {
                     job.rasters = rasters;
                 }
@@ -919,6 +949,9 @@ pub(super) fn run(
             prepare_seconds += phase.elapsed().as_secs_f64();
             let block_started = Instant::now();
             maximum_parallel_jobs = maximum_parallel_jobs.max(block_jobs.len());
+            last_parallel_jobs = block_jobs.len();
+            evaluation_batches += u64::from(!block_jobs.is_empty());
+            evaluation_jobs += block_jobs.len() as u64;
             let results = block_jobs
                 .into_par_iter()
                 .map(|j| blocks::prepare_and_evaluate(j, error, root))
@@ -968,7 +1001,7 @@ pub(super) fn run(
                 turn = (turn + 1) % workers;
                 progress(
                     root,
-                    json!({"stage":"prune-parallel","z":z,"done":total-remaining,"total":total,"accepted":accepted,"workers":execution_threads,"lanes":workers,"complete":false,"profile":{"prepare_seconds":prepare_seconds,"restore_seconds":restore_seconds,"parallel_cache_restore":std::env::var_os("TERRAIN_SERIAL_PRUNE_CACHE_RESTORE").is_none(),"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"sync_seconds":sync_seconds,"cache_rebuilds":cache_rebuilds,"dem":dem_profile(),"closed_circles":s.certificate_stats(),"block_candidates":block_candidates,"block_size":block_size,"blocks_enabled":blocks_enabled,"fused_preparation":true,"coalesced_dem_preparation":std::env::var_os("TERRAIN_SERIAL_PRUNE_DEM_PREPARE").is_none(),"deferred_sync":deferred_sync,"elapsed_seconds":started.elapsed().as_secs_f64()}}),
+                    json!({"stage":"prune-parallel","z":z,"done":total-remaining,"total":total,"accepted":accepted,"workers":execution_threads,"lanes":workers,"parallel_jobs":last_parallel_jobs,"blocked_lanes":blocked_heads,"evaluation_batches":evaluation_batches,"evaluation_jobs":evaluation_jobs,"mean_parallel_jobs":evaluation_jobs as f64/evaluation_batches.max(1) as f64,"refill_batches":refill_batches,"complete":false,"profile":{"prepare_seconds":prepare_seconds,"dem_prepare_seconds":dem_prepare_seconds,"patch_prepare_seconds":patch_prepare_seconds,"region_prepare_seconds":region_prepare_seconds,"precheck_seconds":precheck_seconds,"restore_seconds":restore_seconds,"parallel_cache_restore":std::env::var_os("TERRAIN_SERIAL_PRUNE_CACHE_RESTORE").is_none(),"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"sync_seconds":sync_seconds,"cache_rebuilds":cache_rebuilds,"dem":dem_profile(),"closed_circles":s.certificate_stats(),"block_candidates":block_candidates,"block_size":block_size,"blocks_enabled":blocks_enabled,"fused_preparation":true,"coalesced_dem_preparation":std::env::var_os("TERRAIN_SERIAL_PRUNE_DEM_PREPARE").is_none(),"deferred_sync":deferred_sync,"elapsed_seconds":started.elapsed().as_secs_f64()}}),
                 )?;
                 continue;
             }
@@ -984,7 +1017,9 @@ pub(super) fn run(
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let patch_started = Instant::now();
         let late_patches = s.patches(z, &late.iter().map(|(_, b)| *b).collect::<Vec<_>>())?;
+        patch_prepare_seconds += patch_started.elapsed().as_secs_f64();
         for ((stripe, _), p) in late.into_iter().zip(late_patches) {
             caches[stripe] = Some(p);
         }
@@ -1009,6 +1044,7 @@ pub(super) fn run(
                 witnesses[stripe].clone(),
             ));
         }
+        let precheck_started = Instant::now();
         let prechecks = prechecks
             .into_par_iter()
             .map(
@@ -1060,6 +1096,7 @@ pub(super) fn run(
                 },
             )
             .collect::<Result<Vec<_>>>()?;
+        precheck_seconds += precheck_started.elapsed().as_secs_f64();
         for (stripe, sequence, id, _q, mut p, k, _own, failed, cs) in prechecks {
             if let Some(at) = failed {
                 early_rejections += 1;
@@ -1118,7 +1155,10 @@ pub(super) fn run(
                         if virtual_proofs && samples.len() >= 64 {
                             None
                         } else {
-                            Some(dem.read(i)?)
+                            let dem_started = Instant::now();
+                            let raster = dem.read(i)?;
+                            dem_prepare_seconds += dem_started.elapsed().as_secs_f64();
+                            Some(raster)
                         },
                         r,
                         None,
@@ -1161,6 +1201,7 @@ pub(super) fn run(
         }
         // 各候補の仮想削除を独立した読み取り専用ビューで証明する。
         // 巨大な外接円全体を矩形化せず、必要な元DEM領域だけを構築する。
+        let patch_started = Instant::now();
         let proofs = s.patches_omitting(
             z,
             &outside
@@ -1168,6 +1209,7 @@ pub(super) fn run(
                 .map(|&(_, _, b, omit)| (b, omit))
                 .collect::<Vec<_>>(),
         )?;
+        patch_prepare_seconds += patch_started.elapsed().as_secs_f64();
         for ((job, sample, _, _), proof) in outside.into_iter().zip(proofs) {
             jobs[job].samples[sample].3 = Some(proof);
         }
@@ -1175,6 +1217,9 @@ pub(super) fn run(
         let phase = Instant::now();
         evaluated_candidates += jobs.len() as u64;
         maximum_parallel_jobs = maximum_parallel_jobs.max(jobs.len());
+        last_parallel_jobs = jobs.len();
+        evaluation_batches += u64::from(!jobs.is_empty());
+        evaluation_jobs += jobs.len() as u64;
         let decisions = jobs
             .into_par_iter()
             .map(|j| evaluate(j, error, root))
@@ -1241,7 +1286,7 @@ pub(super) fn run(
         if (total - remaining) % 32 < workers as u64 || remaining == 0 {
             progress(
                 root,
-                json!({"stage":"prune-parallel","z":z,"done":total-remaining,"total":total,"accepted":accepted,"workers":execution_threads,"lanes":workers,"complete":false,"profile":{"prepare_seconds":prepare_seconds,"restore_seconds":restore_seconds,"parallel_cache_restore":std::env::var_os("TERRAIN_SERIAL_PRUNE_CACHE_RESTORE").is_none(),"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"sync_seconds":sync_seconds,"cache_rebuilds":cache_rebuilds,"dem":dem_profile(),"closed_circles":s.certificate_stats(),"preflight_rejections":preflight_rejections,"serial_candidates":serial_candidates,"expanded_candidates":expanded_candidates,"unaffected_regions":unaffected_regions,"early_rejections":early_rejections,"evaluated_candidates":evaluated_candidates,"elapsed_seconds":started.elapsed().as_secs_f64()}}),
+                json!({"stage":"prune-parallel","z":z,"done":total-remaining,"total":total,"accepted":accepted,"workers":execution_threads,"lanes":workers,"parallel_jobs":last_parallel_jobs,"blocked_lanes":blocked_heads,"evaluation_batches":evaluation_batches,"evaluation_jobs":evaluation_jobs,"mean_parallel_jobs":evaluation_jobs as f64/evaluation_batches.max(1) as f64,"refill_batches":refill_batches,"complete":false,"profile":{"prepare_seconds":prepare_seconds,"dem_prepare_seconds":dem_prepare_seconds,"patch_prepare_seconds":patch_prepare_seconds,"region_prepare_seconds":region_prepare_seconds,"precheck_seconds":precheck_seconds,"restore_seconds":restore_seconds,"parallel_cache_restore":std::env::var_os("TERRAIN_SERIAL_PRUNE_CACHE_RESTORE").is_none(),"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"sync_seconds":sync_seconds,"cache_rebuilds":cache_rebuilds,"dem":dem_profile(),"closed_circles":s.certificate_stats(),"preflight_rejections":preflight_rejections,"serial_candidates":serial_candidates,"expanded_candidates":expanded_candidates,"unaffected_regions":unaffected_regions,"early_rejections":early_rejections,"evaluated_candidates":evaluated_candidates,"elapsed_seconds":started.elapsed().as_secs_f64()}}),
             )?;
         }
     }
@@ -1261,7 +1306,7 @@ pub(super) fn run(
         } else {
             Value::Null
         };
-        let report = json!({"scope":"prune-only / limited real queue / no final audit","workers":execution_threads,"lanes":workers,"block_candidates":block_candidates,"block_size":block_size,"blocks_enabled":blocks_enabled,"fused_preparation":true,"coalesced_dem_preparation":std::env::var_os("TERRAIN_SERIAL_PRUNE_DEM_PREPARE").is_none(),"deferred_sync":deferred_sync,"processed_candidates":initial_remaining-remaining,"remaining_candidates":remaining,"accepted":accepted,"seconds":core_seconds,"quality_audit":quality,"prepare_seconds":prepare_seconds,"restore_seconds":restore_seconds,"parallel_cache_restore":std::env::var_os("TERRAIN_SERIAL_PRUNE_CACHE_RESTORE").is_none(),"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"sync_seconds":sync_seconds,"preflight_rejections":preflight_rejections,"cache_rebuilds":cache_rebuilds,"dem":dem_profile(),"closed_circles":s.certificate_stats(),"national_complete":false,"distributable":false});
+        let report = json!({"scope":"prune-only / limited real queue / no final audit","workers":execution_threads,"lanes":workers,"parallel_jobs":last_parallel_jobs,"blocked_lanes":blocked_heads,"evaluation_batches":evaluation_batches,"evaluation_jobs":evaluation_jobs,"mean_parallel_jobs":evaluation_jobs as f64/evaluation_batches.max(1) as f64,"refill_batches":refill_batches,"block_candidates":block_candidates,"block_size":block_size,"blocks_enabled":blocks_enabled,"fused_preparation":true,"coalesced_dem_preparation":std::env::var_os("TERRAIN_SERIAL_PRUNE_DEM_PREPARE").is_none(),"deferred_sync":deferred_sync,"processed_candidates":initial_remaining-remaining,"remaining_candidates":remaining,"accepted":accepted,"seconds":core_seconds,"quality_audit":quality,"prepare_seconds":prepare_seconds,"dem_prepare_seconds":dem_prepare_seconds,"patch_prepare_seconds":patch_prepare_seconds,"region_prepare_seconds":region_prepare_seconds,"precheck_seconds":precheck_seconds,"restore_seconds":restore_seconds,"parallel_cache_restore":std::env::var_os("TERRAIN_SERIAL_PRUNE_CACHE_RESTORE").is_none(),"evaluate_seconds":evaluate_seconds,"save_seconds":save_seconds,"sync_seconds":sync_seconds,"preflight_rejections":preflight_rejections,"cache_rebuilds":cache_rebuilds,"dem":dem_profile(),"closed_circles":s.certificate_stats(),"national_complete":false,"distributable":false});
         fs::write(
             root.join("benchmark-prune.json"),
             serde_json::to_vec_pretty(&report)?,
@@ -1282,6 +1327,14 @@ pub(super) fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn blocked_lane_heads_get_refilled_without_waiting_for_other_blocks() {
+        let pending = vec![(0, 1, 10, [0.; 3]), (1, 1, 20, [1.; 3])];
+        assert!(needs_blocked_refill(&pending, &[Some(10), None]));
+        assert!(needs_blocked_refill(&pending, &[None, Some(20)]));
+        assert!(!needs_blocked_refill(&pending, &[Some(9), Some(19)]));
+        assert!(!needs_blocked_refill(&[], &[Some(10), Some(20)]));
+    }
     #[test]
     fn deferred_removal_journal_matches_eager_sync() -> Result<()> {
         let s = Store::open(Path::new(":memory:"), 4096)?;

@@ -1,7 +1,7 @@
 //! Windowsの資源計測を含め、PNGから完成SQLiteまでCLIで確認する。
 #[cfg(windows)]
 #[test]
-#[ignore = "出力ドライブに100GiB以上の空き容量が必要"]
+#[ignore = "出力ドライブに30GB以上の空き容量が必要"]
 fn png_to_verified_distribution() {
     use std::{
         fs,
