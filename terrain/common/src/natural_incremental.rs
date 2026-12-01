@@ -152,7 +152,6 @@ impl Fast {
         self.insert_local_from(q, 0).map(|_| ())
     }
     pub fn insert_local_from(&mut self, q: [f64; 3], hint: usize) -> Result<usize> {
-        self.fixed_gradients.take();
         ensure!(q.iter().all(|v| v.is_finite()), "挿入点が非有限です");
         let (face, _) = self.base.locate(
             [q[0], q[1]],
@@ -245,6 +244,7 @@ impl Fast {
             }
         }
         affected.insert(id);
+        let gradient_vertices = affected.iter().copied().collect::<Vec<_>>();
         for v in affected {
             let mut neighbors = self.base.incident[v]
                 .iter()
@@ -260,11 +260,11 @@ impl Fast {
             self.base.neighbors[v] = neighbors;
             self.cells[v] = OnceLock::new();
         }
+        self.update_fixed_gradients(&gradient_vertices);
         self.base.circle_index = OnceLock::new();
         Ok(first)
     }
     pub fn remove_local(&mut self, id: usize) -> Result<RemovalUndo> {
-        self.fixed_gradients.take();
         ensure!(
             id < self.base.points.len()
                 && !self.base.incident[id].is_empty()
@@ -362,6 +362,7 @@ impl Fast {
                 }
             }
         }
+        let gradient_vertices = affected.clone();
         for v in affected {
             let mut neighbors = self.base.incident[v]
                 .iter()
@@ -376,10 +377,11 @@ impl Fast {
             neighbors.dedup();
             self.base.neighbors[v] = neighbors;
         }
+        self.update_fixed_gradients(&gradient_vertices);
         Ok(undo)
     }
     pub fn undo_remove_local(&mut self, undo: RemovalUndo) {
-        self.fixed_gradients.take();
+        let gradient_vertices = undo.neighbors.iter().map(|(v, _)| *v).collect::<Vec<_>>();
         self.base.topology.triangles.resize(undo.length * 3, 0);
         self.base.topology.halfedges.resize(undo.length * 3, EMPTY);
         self.base.circles.resize(undo.length, [0.; 3]);
@@ -400,6 +402,7 @@ impl Fast {
             self.cells[v] = cell;
         }
         self.base.circle_index = OnceLock::new();
+        self.update_fixed_gradients(&gradient_vertices);
         if let Some(index) = undo.index {
             let _ = self.base.circle_index.set(index);
         }
@@ -436,6 +439,10 @@ mod tests {
                     );
                 }
             }
+            assert_eq!(
+                m.fixed_gradients.get().unwrap().as_slice(),
+                expected.gradients.as_ref()
+            );
             Ok(())
         };
         check(&model)?;
@@ -455,6 +462,93 @@ mod tests {
         assert!(model.influence_faces(index).len() > model.base.incident[index].len());
         Ok(())
     }
+    #[test]
+    fn fixed_gradient_updates_match_complete_recalculation_across_many_edits() -> Result<()> {
+        let mut model = Fast::certified(
+            (0..21)
+                .flat_map(|y| {
+                    (0..21).map(move |x| {
+                        [
+                            x as f64 * 10.,
+                            y as f64 * 10.,
+                            ((x * 17 + y * 23) % 37) as f64,
+                        ]
+                    })
+                })
+                .collect(),
+        )?
+        .with_fixed_slope(true);
+        model.evaluate([99.3, 100.7], &mut Work::default())?;
+        let check = |m: &Fast| {
+            assert_eq!(
+                m.fixed_gradients.get().unwrap(),
+                &crate::natural_local_gradient::local_gradients(m)
+            );
+        };
+        let mut inserted = Vec::new();
+        for k in 0..60 {
+            let id = model.base.points.len();
+            model.insert_local([
+                20.1 + ((k * 137) % 1590) as f64 / 10.,
+                20.3 + ((k * 191) % 1590) as f64 / 10.,
+                ((k * 19) % 53) as f64,
+            ])?;
+            inserted.push(id);
+            check(&model);
+        }
+        for (k, id) in inserted.into_iter().rev().enumerate() {
+            let undo = model.remove_local(id)?;
+            check(&model);
+            if k % 3 == 0 {
+                model.undo_remove_local(undo);
+                check(&model);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn fixed_gradient_local_update_matches_full_recompute_and_profiles_cost() -> Result<()> {
+        let points = (0..64)
+            .flat_map(|y| {
+                (0..64).map(move |x| {
+                    [
+                        x as f64 * 10.,
+                        y as f64 * 10.,
+                        ((x * 17 + y * 23) % 53) as f64,
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        let run = |full: bool| -> Result<(Vec<f64>, f64)> {
+            let mut model = Fast::certified(points.clone())?.with_fixed_slope(true);
+            let mut work = Work::default();
+            let q = [321.3, 322.7];
+            model.evaluate(q, &mut work)?;
+            let started = std::time::Instant::now();
+            let mut values = Vec::new();
+            for _ in 0..32 {
+                let undo = model.remove_local(32 * 64 + 32)?;
+                if full {
+                    model.fixed_gradients.take();
+                }
+                values.push(model.evaluate(q, &mut work)?);
+                model.undo_remove_local(undo);
+                if full {
+                    model.fixed_gradients.take();
+                }
+                values.push(model.evaluate(q, &mut work)?);
+            }
+            Ok((values, started.elapsed().as_secs_f64()))
+        };
+        let (a, full) = run(true)?;
+        let (b, local) = run(false)?;
+        assert_eq!(a, b);
+        eprintln!(
+            "固定勾配更新：全点再計算 {full:.6}s → 局所更新 {local:.6}s / 4096点・削除復帰32回 / 全評価値一致"
+        );
+        Ok(())
+    }
+
     #[test]
     fn local_insertion_and_removal_match_full_rebuild() -> Result<()> {
         let mut points = vec![

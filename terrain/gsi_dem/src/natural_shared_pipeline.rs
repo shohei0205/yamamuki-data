@@ -3680,14 +3680,13 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
             })?;
         }
         // 再開時も原本変更を見逃さない。前回の監査結果だけで入力を信用しない。
-        for (n, input) in inputs.iter().enumerate().filter(|_| !seeding) {
-            dem.read(input)?;
-            if n % 32 == 0 {
-                progress(
-                    root,
-                    json!({"stage":"check-inputs","done":n+1,"total":inputs.len(),"complete":false}),
-                )?;
-            }
+        for (batch, group) in inputs.chunks(128).enumerate().filter(|_| !seeding) {
+            // 検査内容は保ち、復号と原本照合を独立タイルごとに並列化する。
+            dem.read_many(group)?;
+            progress(
+                root,
+                json!({"stage":"check-inputs","done":((batch+1)*128).min(inputs.len()),"total":inputs.len(),"complete":false}),
+            )?;
         }
         if mode == "verify" || root.join("terrain-shared.sqlite3").exists() {
             let report = verify_distribution(root)?;
@@ -4120,7 +4119,9 @@ mod tests {
         );
         assert!(audit_all(&s, 12, 60., &inputs, &mut dem, &root, false)?.0);
         let epoch = s.epoch(12)?;
-        parallel_prune::run(&s, 12, 13, 60., &inputs, &mut dem, &root, 2)?;
+        // 再開時の評価スレッド変更で、保存済みキューと点集合を作り直さない。
+        parallel_prune::run(&s, 12, 13, 60., &inputs, &mut dem, &root, 4)?;
+        assert_eq!(state(&s, "prune-queue-12")?.unwrap()["workers"], 2);
         assert_eq!(epoch, s.epoch(12)?);
         drop(s);
         fs::remove_dir_all(root)?;

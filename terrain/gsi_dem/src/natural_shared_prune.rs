@@ -64,24 +64,38 @@ fn sync(s: &Store, z: i64, p: &mut Option<Patch>, removed: &[Removal]) -> Result
     sync_epoch(s.epoch(z)?, p, removed)
 }
 fn sync_epoch(epoch: i64, p: &mut Option<Patch>, removed: &[Removal]) -> Result<()> {
+    sync_epoch_iter(epoch, p, removed.iter())
+}
+fn sync_epoch_iter<'a>(
+    epoch: i64,
+    p: &mut Option<Patch>,
+    removed: impl Iterator<Item = &'a Removal>,
+) -> Result<()> {
     let Some(m) = p.as_mut() else { return Ok(()) };
+    let reuse = std::env::var_os("TERRAIN_LEGACY_PRUNE_RESTORE_WALK").is_none();
+    let mut relevant_cache: Option<Vec<bool>> = None;
     for r in removed {
         if let Some(k) = m.index_of(r.id) {
             let q = m.point(k);
             if !inside([q[0], q[1]], m.certified_bounds) {
-                let faces = m
-                    .model
-                    .base
-                    .faces_for_rect_walk_from(m.local_rect(m.certified_bounds), m.hint_face)?;
-                let mut relevant = BTreeSet::new();
-                for f in faces {
-                    for &v in &m.model.base.topology.triangles[f * 3..f * 3 + 3] {
-                        relevant.insert(v);
-                        relevant.extend(m.model.base.neighbors[v].iter().copied());
+                if relevant_cache.is_none() || !reuse {
+                    let faces = m
+                        .model
+                        .base
+                        .faces_for_rect_walk_from(m.local_rect(m.certified_bounds), m.hint_face)?;
+                    let mut relevant = vec![false; m.ids.len()];
+                    for f in faces {
+                        for &v in &m.model.base.topology.triangles[f * 3..f * 3 + 3] {
+                            relevant[v] = true;
+                            for &neighbor in &m.model.base.neighbors[v] {
+                                relevant[neighbor] = true;
+                            }
+                        }
                     }
+                    relevant_cache = Some(relevant);
                 }
-                // 問い合わせと、その内点を削除した後の支持にも使わない余剰点は保持してよい。
-                if !relevant.contains(&k) {
+                // 形状が変わらない余剰点の判定では、同じ支持範囲の再走査を省く。
+                if !relevant_cache.as_ref().unwrap()[k] {
                     continue;
                 }
                 // 範囲外でも削除点の全域の星形接続が同一と証明できれば局所更新する。
@@ -97,6 +111,7 @@ fn sync_epoch(epoch: i64, p: &mut Option<Patch>, removed: &[Removal]) -> Result<
             let u = m.model.remove_local(k)?;
             m.hint_face = u.start_face;
             m.ids[k] = 0;
+            relevant_cache = None;
         }
     }
     if let Some(m) = p.as_mut() {
@@ -127,15 +142,15 @@ impl RemovalJournal {
             *p = None;
             return Ok(());
         }
-        for (at, removed) in &self.batches {
-            if *at > initial {
-                sync_epoch(*at, p, removed)?;
-                if p.is_none() {
-                    return Ok(());
-                }
-            }
-        }
-        sync_epoch(epoch, p, &[])
+        // 確定順序は保ち、工程境界ごとの同じ支持範囲の再走査だけを省く。
+        sync_epoch_iter(
+            epoch,
+            p,
+            self.batches
+                .iter()
+                .filter(|(at, _)| *at > initial)
+                .flat_map(|(_, removed)| removed.iter()),
+        )
     }
     fn record(&mut self, epoch: i64, removed: Vec<Removal>, parked: &mut [Vec<Option<Patch>>]) {
         self.count += removed.len();
@@ -315,6 +330,20 @@ fn region_within_changed_error_work(
     circles: &[[f64; 3]],
     work: &mut Work,
 ) -> Result<Option<[f64; 3]>> {
+    let hermite_bounds =
+        p.model.is_fixed_slope() && std::env::var_os("TERRAIN_NO_HERMITE_REMOVAL_BOUNDS").is_none();
+    region_within_changed_error_policy(p, i, raster, range, error, circles, work, hermite_bounds)
+}
+fn region_within_changed_error_policy(
+    p: &Patch,
+    i: &Input,
+    raster: &[f64],
+    range: [usize; 4],
+    error: f64,
+    circles: &[[f64; 3]],
+    work: &mut Work,
+    hermite_bounds: bool,
+) -> Result<Option<[f64; 3]>> {
     work.set_start(p.hint_face);
     let min_bound_pixels = std::env::var("TERRAIN_PRUNE_BOUND_MIN_PIXELS")
         .ok()
@@ -332,10 +361,33 @@ fn region_within_changed_error_work(
             if !circles.iter().any(|&c| circle_hits(c, b)) {
                 continue;
             }
-            if (r[2] - r[0]) * (r[3] - r[1]) > min_bound_pixels
-                && region_bound(p, i, raster, r)?.is_none_or(|(v, _)| v <= error)
-            {
-                continue;
+            if (r[2] - r[0]) * (r[3] - r[1]) > min_bound_pixels {
+                let proved = if hermite_bounds {
+                    let samples = (r[1]..r[3])
+                        .flat_map(|yy| (r[0]..r[2]).map(move |xx| (xx, yy)))
+                        .filter_map(|(xx, yy)| {
+                            let h = raster[yy * 256 + xx];
+                            h.is_finite().then_some((
+                                [
+                                    (i.x as f64 * 256. + xx as f64 + 0.5) * STEP - p.origin[0],
+                                    (i.y as f64 * 256. + yy as f64 + 0.5) * STEP - p.origin[1],
+                                ],
+                                h,
+                            ))
+                        });
+                    let bound = p.model.hermite_error_bounds_until(
+                        p.local_rect(b),
+                        samples,
+                        p.hint_face,
+                        error,
+                    )?;
+                    bound[0].max(bound[1]) <= error
+                } else {
+                    region_bound(p, i, raster, r)?.is_none_or(|(v, _)| v <= error)
+                };
+                if proved {
+                    continue;
+                }
             }
             for yy in r[1]..r[3] {
                 for xx in r[0]..r[2] {
@@ -616,8 +668,13 @@ pub(super) fn run(
         tx.commit()?;
     }
     localize_queue(s, z, root)?;
-    split_queue(s, z, workers, root)?;
-    let physical_threads = workers;
+    // 保存済みキューの分割は維持し、評価プールだけを増減できるようにする。
+    let lane_threads = state(s, &queued)?
+        .and_then(|v| v["threads"].as_u64().or_else(|| v["workers"].as_u64()))
+        .map(|v| v as usize)
+        .unwrap_or(workers);
+    split_queue(s, z, lane_threads, root)?;
+    let physical_threads = lane_threads;
     let execution_threads = rayon::current_num_threads();
     let queue = state(s, &queued)?.unwrap();
     let workers = queue["workers"].as_u64().context("並列数がありません")? as usize;
@@ -1328,6 +1385,188 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hermite_removal_bound_matches_pixel_oracle_and_profiles_cost() -> Result<()> {
+        let side = STEP * 256.;
+        let model = crate::natural_regional_surface::Fast::certified(
+            (0..17)
+                .flat_map(|y| {
+                    (0..17).map(move |x| {
+                        [
+                            x as f64 * side / 16.,
+                            y as f64 * side / 16.,
+                            100. + x as f64 * 2. + y as f64,
+                        ]
+                    })
+                })
+                .collect(),
+        )?
+        .with_fixed_slope(true);
+        let p = Patch {
+            id_index: std::sync::OnceLock::new(),
+            model,
+            ids: (1..=289).collect(),
+            epoch: 0,
+            origin: [0.; 2],
+            hint_face: 0,
+            point_limit: usize::MAX,
+            certified_bounds: [0., 0., side, side],
+        };
+        let i = Input {
+            x: 0,
+            y: 0,
+            sha: String::new(),
+        };
+        let mut raster = (0..256)
+            .flat_map(|y| {
+                (0..256).map(move |x| 100. + (x as f64 + 0.5) / 8. + (y as f64 + 0.5) / 16.)
+            })
+            .collect::<Vec<_>>();
+        for y in (0..256).step_by(17) {
+            for x in 0..256 {
+                raster[y * 256 + x] = f64::NAN;
+            }
+        }
+        let circles = [[side / 2., side / 2., side * side]];
+        let range = [32, 32, 224, 224];
+        let mut elapsed = [0.; 2];
+        for spike in [false, true] {
+            if spike {
+                raster[123 * 256 + 111] += 100.;
+            }
+            for error in [0.01, 0.5, 5., 37.5] {
+                let mut results = Vec::new();
+                for enabled in [false, true] {
+                    let start = Instant::now();
+                    let r = region_within_changed_error_policy(
+                        &p,
+                        &i,
+                        &raster,
+                        range,
+                        error,
+                        &circles,
+                        &mut Work::default(),
+                        enabled,
+                    )?;
+                    elapsed[usize::from(enabled)] += start.elapsed().as_secs_f64();
+                    results.push(r);
+                }
+                assert_eq!(results[0], results[1], "spike={spike} error={error}");
+                assert_eq!(results[1].is_some(), spike);
+            }
+        }
+        let missing = vec![f64::NAN; 256 * 256];
+        assert!(
+            region_within_changed_error_policy(
+                &p,
+                &i,
+                &missing,
+                range,
+                37.5,
+                &circles,
+                &mut Work::default(),
+                true
+            )?
+            .is_none()
+        );
+        eprintln!(
+            "固定曲面の削減誤差判定：逐点評価 {:.6}s → 区間証明 {:.6}s / 反例・合否一致",
+            elapsed[0], elapsed[1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hermite_bound_matches_rough_terrain_oracle_after_removals_at_world_coordinates() -> Result<()>
+    {
+        let side = STEP * 256.;
+        let i = Input {
+            x: 14500,
+            y: 6400,
+            sha: String::new(),
+        };
+        let origin = [i.x as f64 * side, i.y as f64 * side];
+        let height = |x: f64, y: f64| {
+            100. + 300. * (-((x - side * 0.4).powi(2) + (y - side * 0.6).powi(2)) / 180000.).exp()
+                + 25. * (x / 91.).sin() * (y / 73.).cos()
+        };
+        let mut points = Vec::new();
+        for y in 0..17 {
+            for x in 0..17 {
+                let xx = x as f64 * side / 16.;
+                let yy = y as f64 * side / 16.;
+                points.push([xx, yy, height(xx, yy)]);
+            }
+        }
+        let model =
+            crate::natural_regional_surface::Fast::certified(points)?.with_fixed_slope(true);
+        let mut p = Patch {
+            id_index: std::sync::OnceLock::new(),
+            model,
+            ids: (1..=289).collect(),
+            epoch: 0,
+            origin,
+            hint_face: 0,
+            point_limit: usize::MAX,
+            certified_bounds: [origin[0], origin[1], origin[0] + side, origin[1] + side],
+        };
+        let mut raster = vec![f64::NAN; 256 * 256];
+        for y in 0..256 {
+            for x in 0..256 {
+                if (x + 3 * y) % 29 != 0 {
+                    raster[y * 256 + x] = height(
+                        (i.x as f64 * 256. + x as f64 + 0.5) * STEP - origin[0],
+                        (i.y as f64 * 256. + y as f64 + 0.5) * STEP - origin[1],
+                    );
+                }
+            }
+        }
+        let circles = [
+            [
+                origin[0] + side * 0.4,
+                origin[1] + side * 0.5,
+                (side * 0.35).powi(2),
+            ],
+            [
+                origin[0] + side * 0.7,
+                origin[1] + side * 0.7,
+                (side * 0.15).powi(2),
+            ],
+        ];
+        for phase in 0..3 {
+            if phase > 0 {
+                let id = 8 * 17 + 8 - phase;
+                let u = p.model.remove_local(id)?;
+                p.hint_face = u.start_face;
+                p.ids[id] = 0;
+            }
+            for error in [5., 15.625, 37.5, 125.] {
+                let a = region_within_changed_error_policy(
+                    &p,
+                    &i,
+                    &raster,
+                    [32, 32, 224, 224],
+                    error,
+                    &circles,
+                    &mut Work::default(),
+                    false,
+                )?;
+                let b = region_within_changed_error_policy(
+                    &p,
+                    &i,
+                    &raster,
+                    [32, 32, 224, 224],
+                    error,
+                    &circles,
+                    &mut Work::default(),
+                    true,
+                )?;
+                assert_eq!(a, b, "phase={phase} error={error}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn blocked_lane_heads_get_refilled_without_waiting_for_other_blocks() {
         let pending = vec![(0, 1, 10, [0.; 3]), (1, 1, 20, [1.; 3])];
         assert!(needs_blocked_refill(&pending, &[Some(10), None]));
@@ -1335,6 +1574,85 @@ mod tests {
         assert!(!needs_blocked_refill(&pending, &[Some(9), Some(19)]));
         assert!(!needs_blocked_refill(&[], &[Some(10), Some(20)]));
     }
+    #[test]
+    fn restore_support_reuse_matches_per_removal_walk_after_geometry_changes() -> Result<()> {
+        let s = Store::open(Path::new(":memory:"), 8192)?;
+        for q in [
+            [-16000, -16000, 0],
+            [16000, -16000, 0],
+            [16000, 16000, 0],
+            [-16000, 16000, 0],
+        ] {
+            s.insert(12, q, true)?;
+        }
+        for y in 0..41 {
+            for x in 0..41 {
+                s.insert(12, [x * 160, y * 160, (x * 13 + y * 17) % 31], false)?;
+            }
+        }
+        s.cache_level(12)?;
+        let bounds = [180., 180., 240., 240.];
+        let make = || -> Result<Option<Patch>> {
+            let mut p = s.patch(12, [0., 0., 400., 400.])?;
+            p.certified_bounds = bounds;
+            Ok(Some(p))
+        };
+        let mut removed = s
+            .db
+            .prepare("SELECT id FROM points WHERE x>=0 AND y>=0 AND x<1600 AND y<1600 ORDER BY id")?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|id| Removal {
+                id,
+                star: BTreeSet::new(),
+            })
+            .collect::<Vec<_>>();
+        let center =
+            s.db.query_row("SELECT id FROM points WHERE x=3360 AND y=3360", [], |r| {
+                r.get(0)
+            })?;
+        removed.insert(
+            removed.len() / 2,
+            Removal {
+                id: center,
+                star: BTreeSet::new(),
+            },
+        );
+        let mut eager = make()?;
+        let start = Instant::now();
+        for r in &removed {
+            sync_epoch(99, &mut eager, std::slice::from_ref(r))?;
+        }
+        let legacy = start.elapsed().as_secs_f64();
+        let mut reused = make()?;
+        let start = Instant::now();
+        sync_epoch_iter(99, &mut reused, removed.iter())?;
+        let cached = start.elapsed().as_secs_f64();
+        let (a, b) = (
+            eager.context("従来の復元を維持")?,
+            reused.context("再利用の復元を維持")?,
+        );
+        assert_eq!(a.ids, b.ids);
+        assert_eq!(a.epoch, b.epoch);
+        assert_eq!(
+            a.model.base.topology.triangles,
+            b.model.base.topology.triangles
+        );
+        let (mut aw, mut bw) = (Work::default(), Work::default());
+        for y in 0..17 {
+            for x in 0..17 {
+                let q = [181. + x as f64 * 3.5, 181. + y as f64 * 3.5];
+                assert_eq!(a.evaluate(q, &mut aw)?, b.evaluate(q, &mut bw)?);
+            }
+        }
+        eprintln!(
+            "支持範囲再利用：削除ごとの再走査 {legacy:.6}s → 一括復元 {cached:.6}s / {}件 / 接続・全評価値一致",
+            removed.len()
+        );
+        Ok(())
+    }
+
     #[test]
     fn deferred_removal_journal_matches_eager_sync() -> Result<()> {
         let s = Store::open(Path::new(":memory:"), 4096)?;

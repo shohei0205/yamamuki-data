@@ -17,55 +17,55 @@ fn stable_edge(m: &Fast, i: usize, j: usize, r2: f64) -> bool {
 pub const FIXED_SLOPE_MODE: &str = "local-hermite-v1";
 // 共有するDelaunay一周近傍だけで傾きを決める。全域連立方程式は作らない。
 pub fn local_gradients(m: &Fast) -> Vec<[f64; 2]> {
-    m.base
-        .points
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let mut xx = 0.;
-            let mut xy = 0.;
-            let mut yy = 0.;
-            let mut xz = 0.;
-            let mut yz = 0.;
-            let mut positive = false;
-            let mut negative = false;
-            for &j in &m.base.neighbors[i] {
-                let q = m.base.points[j];
-                let x = q[0] - p[0];
-                let y = q[1] - p[1];
-                let z = q[2] - p[2];
-                let r2 = x * x + y * y;
-                if r2 <= 0. {
-                    continue;
-                }
-                // 共円四角形の対角線はVoronoi辺の長さが0で、選び方が一意でない。
-                // その辺を傾きの近傍から除き、部分集合の再三角化にも依存させない。
-                if !stable_edge(m, i, j, r2) {
-                    continue;
-                }
-                let w = 1. / r2;
-                xx += w * x * x;
-                xy += w * x * y;
-                yy += w * y * y;
-                xz += w * x * z;
-                yz += w * y * z;
-                positive |= z > 1e-8;
-                negative |= z < -1e-8;
-            }
-            // 極値の点へ斜面を与えて尖らせない。通常点では正規化した2×2最小二乗。
-            if !positive || !negative {
-                return [0., 0.];
-            }
-            let ridge = (xx + yy) * 1e-12;
-            xx += ridge;
-            yy += ridge;
-            let d = xx * yy - xy * xy;
-            if d <= 1e-20 {
-                return [0., 0.];
-            }
-            [(yy * xz - xy * yz) / d, (xx * yz - xy * xz) / d]
-        })
+    (0..m.base.points.len())
+        .map(|i| local_gradient(m, i))
         .collect()
+}
+/// 一点の一周近傍だけを使い、全点計算と同じ順序・式で勾配を復元する。
+pub fn local_gradient(m: &Fast, i: usize) -> [f64; 2] {
+    let p = &m.base.points[i];
+    let mut xx = 0.;
+    let mut xy = 0.;
+    let mut yy = 0.;
+    let mut xz = 0.;
+    let mut yz = 0.;
+    let mut positive = false;
+    let mut negative = false;
+    for &j in &m.base.neighbors[i] {
+        let q = m.base.points[j];
+        let x = q[0] - p[0];
+        let y = q[1] - p[1];
+        let z = q[2] - p[2];
+        let r2 = x * x + y * y;
+        if r2 <= 0. {
+            continue;
+        }
+        // 共円四角形の対角線はVoronoi辺の長さが0で、選び方が一意でない。
+        // その辺を傾きの近傍から除き、部分集合の再三角化にも依存させない。
+        if !stable_edge(m, i, j, r2) {
+            continue;
+        }
+        let w = 1. / r2;
+        xx += w * x * x;
+        xy += w * x * y;
+        yy += w * y * y;
+        xz += w * x * z;
+        yz += w * y * z;
+        positive |= z > 1e-8;
+        negative |= z < -1e-8;
+    }
+    // 極値の点へ斜面を与えて尖らせない。通常点では正規化した2×2最小二乗。
+    if !positive || !negative {
+        return [0., 0.];
+    }
+    let ridge = (xx + yy) * 1e-12;
+    xx += ridge;
+    yy += ridge;
+    let d = xx * yy - xy * xy;
+    if d <= 1e-20 {
+        return [0., 0.];
+    }
+    [(yy * xz - xy * yz) / d, (xx * yz - xy * xz) / d]
 }
 
 #[cfg(test)]

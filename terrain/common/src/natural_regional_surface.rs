@@ -135,6 +135,21 @@ impl Fast {
     pub fn is_fixed_slope(&self) -> bool {
         self.fixed_slope
     }
+    /// 接続が変わった頂点だけを更新し、無関係な勾配は保持する。
+    fn update_fixed_gradients(&mut self, vertices: &[usize]) {
+        if self.fixed_gradients.get().is_none() {
+            return;
+        }
+        let updates = vertices
+            .iter()
+            .map(|&i| (i, crate::natural_local_gradient::local_gradient(self, i)))
+            .collect::<Vec<_>>();
+        let gradients = self.fixed_gradients.get_mut().unwrap();
+        gradients.resize(self.base.points.len(), [0.; 2]);
+        for (i, g) in updates {
+            gradients[i] = g;
+        }
+    }
     /// 一点の接続変更は隣接頂点の最小二乗勾配にも影響する。
     /// その頂点が使われる旧外接円をすべて再監査の対象にする。
     pub fn influence_faces(&self, id: usize) -> std::collections::BTreeSet<usize> {
@@ -494,6 +509,40 @@ impl Fast {
         if self.fixed_slope {
             return Ok([f64::INFINITY; 2]);
         }
+        self.interval_error_bounds_from(rect, samples, start, false, f64::INFINITY)
+    }
+    /// H1はH0と接平面の正の重み付き平均。両方の区間で独立に囲む。
+    pub fn hermite_error_bounds_from(
+        &self,
+        rect: [f64; 4],
+        samples: impl Iterator<Item = ([f64; 2], f64)>,
+        start: usize,
+    ) -> Result<[f64; 2]> {
+        ensure!(self.fixed_slope, "固定係数曲面の区間評価です");
+        self.interval_error_bounds_from(rect, samples, start, true, f64::INFINITY)
+    }
+    /// 許容値以下と証明できないことが確定したら、残りの区間計算を省く。
+    pub fn hermite_error_bounds_until(
+        &self,
+        rect: [f64; 4],
+        samples: impl Iterator<Item = ([f64; 2], f64)>,
+        start: usize,
+        limit: f64,
+    ) -> Result<[f64; 2]> {
+        ensure!(
+            self.fixed_slope && limit >= 0.,
+            "固定係数曲面の非負許容値が必要です"
+        );
+        self.interval_error_bounds_from(rect, samples, start, true, limit)
+    }
+    fn interval_error_bounds_from(
+        &self,
+        rect: [f64; 4],
+        samples: impl Iterator<Item = ([f64; 2], f64)>,
+        start: usize,
+        tangents: bool,
+        stop_above: f64,
+    ) -> Result<[f64; 2]> {
         let center = [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5];
         let (face, _) = self.base.locate(center, start)?;
         let ids = &self.base.topology.triangles[face * 3..face * 3 + 3];
@@ -510,27 +559,80 @@ impl Fast {
         let plane = |q: [f64; 2]| a[2] + gx * (q[0] - a[0]) + gy * (q[1] - a[1]);
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
+        let gradients = tangents.then(|| {
+            self.fixed_gradients
+                .get_or_init(|| crate::natural_local_gradient::local_gradients(self))
+        });
+        let mut magnitude = a[2].abs();
         for face in self.base.faces_for_rect_walk_from(rect, face)? {
             for &i in &self.base.topology.triangles[3 * face..3 * face + 3] {
                 let p = self.base.points[i];
                 let v = p[2] - plane([p[0], p[1]]);
                 lo = lo.min(v);
                 hi = hi.max(v);
+                if let Some(gradients) = gradients {
+                    let g = gradients[i];
+                    for x in [rect[0], rect[2]] {
+                        for y in [rect[1], rect[3]] {
+                            let residual = v + (g[0] - gx) * (x - p[0]) + (g[1] - gy) * (y - p[1]);
+                            lo = lo.min(residual);
+                            hi = hi.max(residual);
+                            magnitude = magnitude.max(
+                                p[2].abs()
+                                    + plane([x, y]).abs()
+                                    + (g[0] * (x - p[0])).abs()
+                                    + (g[1] * (y - p[1])).abs(),
+                            );
+                        }
+                    }
+                }
             }
+        }
+        if tangents && hi - lo > 2. * stop_above {
+            return Ok([f64::INFINITY; 2]);
         }
         let mut raw_lo = f64::INFINITY;
         let mut raw_hi = f64::NEG_INFINITY;
         for (q, z) in samples {
+            if tangents {
+                ensure!(
+                    q[0] >= rect[0]
+                        && q[0] <= rect[2]
+                        && q[1] >= rect[1]
+                        && q[1] <= rect[3]
+                        && z.is_finite(),
+                    "区間内の有限サンプルが必要です"
+                );
+                magnitude = magnitude.max(z.abs() + plane(q).abs());
+            }
             let v = z - plane(q);
             raw_lo = raw_lo.min(v);
             raw_hi = raw_hi.max(v);
+            if tangents && (hi - raw_lo).max(raw_hi - lo) > stop_above {
+                return Ok([f64::INFINITY; 2]);
+            }
+        }
+        if tangents && raw_lo == f64::INFINITY {
+            return Ok([0.; 2]);
+        }
+        if tangents
+            && ![lo, hi, raw_lo, raw_hi, magnitude]
+                .iter()
+                .all(|v| v.is_finite())
+        {
+            return Ok([f64::INFINITY; 2]);
         }
         ensure!(
             [lo, hi, raw_lo, raw_hi].iter().all(|v| v.is_finite()),
             "区間誤差を計算できません"
         );
         let margin = 0.02f64
-            .max(128. * f64::EPSILON * (1. + lo.abs() + hi.abs() + raw_lo.abs() + raw_hi.abs()));
+            .max(128. * f64::EPSILON * (1. + lo.abs() + hi.abs() + raw_lo.abs() + raw_hi.abs()))
+            .max(if tangents {
+                512. * f64::EPSILON * magnitude
+            } else {
+                0.
+            });
         Ok([hi - raw_lo + margin, raw_hi - lo + margin])
     }
     pub fn deletion_box(&self, i: usize, margin: f64) -> [f64; 4] {
@@ -719,6 +821,100 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn hermite_interval_contains_every_sample_after_local_edits() -> Result<()> {
+        for offset in [[0., 0.], [35000000., 14000000.]] {
+            for rough in [false, true] {
+                let mut m = Fast::certified(
+                    (-4..=4)
+                        .flat_map(|y| {
+                            (-4..=4).map(move |x| {
+                                [
+                                    offset[0] + x as f64 * 25.,
+                                    offset[1] + y as f64 * 25.,
+                                    if rough {
+                                        ((x * 13 + y * 17 + 1000) % 31) as f64 * 12.
+                                    } else {
+                                        100. + x as f64 * 2. + y as f64
+                                    },
+                                ]
+                            })
+                        })
+                        .collect(),
+                )?
+                .with_fixed_slope(true);
+                for phase in 0..4 {
+                    if phase == 1 {
+                        m.insert_local([
+                            offset[0] + 7.3,
+                            offset[1] + 8.7,
+                            if rough {
+                                500.
+                            } else {
+                                100. + 7.3 * 0.08 + 8.7 * 0.04
+                            },
+                        ])?;
+                    }
+                    let undo = if phase == 2 {
+                        Some(m.remove_local(40)?)
+                    } else {
+                        None
+                    };
+                    let mut work = Work::default();
+                    for y in -3..3 {
+                        for x in -3..3 {
+                            let rect = [
+                                offset[0] + x as f64 * 14.,
+                                offset[1] + y as f64 * 14.,
+                                offset[0] + x as f64 * 14. + 10.,
+                                offset[1] + y as f64 * 14. + 10.,
+                            ];
+                            let samples = (0..=10)
+                                .flat_map(|dy| {
+                                    (0..=10).map(move |dx| {
+                                        (
+                                            [rect[0] + dx as f64, rect[1] + dy as f64],
+                                            100. + 0.08 * (rect[0] + dx as f64 - offset[0])
+                                                + 0.04 * (rect[1] + dy as f64 - offset[1]),
+                                        )
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            let [up, down] =
+                                m.hermite_error_bounds_from(rect, samples.iter().copied(), 0)?;
+                            for limit in [0.01, 1., 15.625, 37.5, 125.] {
+                                let bounded = m.hermite_error_bounds_until(
+                                    rect,
+                                    samples.iter().copied(),
+                                    0,
+                                    limit,
+                                )?;
+                                assert_eq!(
+                                    bounded[0].max(bounded[1]) <= limit,
+                                    up.max(down) <= limit
+                                );
+                            }
+                            for &(q, z) in &samples {
+                                let d = m.evaluate(q, &mut work)? - z;
+                                assert!(
+                                    d <= up && -d <= down,
+                                    "offset={offset:?} rough={rough} phase={phase} d={d} bounds={up}/{down}"
+                                );
+                            }
+                            if !rough {
+                                assert!(up.max(down) < 1., "平面の誤差上限が大きすぎます");
+                            }
+                        }
+                    }
+                    if let Some(undo) = undo {
+                        m.undo_remove_local(undo);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn direct_voronoi_removal_matches_global_rebuild() {
         let mut points = vec![
