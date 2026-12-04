@@ -23,7 +23,7 @@ if ($TargetCommit -and !$uploadDraft) { throw '-TargetCommit は -CreateDraft �
 $repo = 'shohei0205/yamamuki-data'
 $releaseRoot = "https://github.com/$repo/releases/download"
 $inputFile = Get-Item -LiteralPath $Database
-if ($inputFile.PSIsContainer) { throw '地表SQLiteのファイルを指定してください。' }
+if ($inputFile.PSIsContainer) { throw 'SQLiteのファイルを指定してください。' }
 $generationManifest = $null
 if (!$DataTimestamp) {
     $manifestPath = Join-Path $inputFile.DirectoryName ([IO.Path]::GetFileNameWithoutExtension($inputFile.Name) + '.manifest.json')
@@ -150,7 +150,7 @@ if ($uploadDraft) {
     $releaseOptions = @(
         '--repo', $repo, '--target', $TargetCommit, '--draft', '--latest=false'
         '--title', ('[draft] ' + $config.releaseId + '-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))
-        '--notes', "<!-- yamamuki-data:temporary-draft:v1 -->`nローカルで生成した地表SQLiteの受け渡し用Draftです。加工・検査Actionを実行してください。"
+        '--notes', "<!-- yamamuki-data:temporary-draft:v1 -->`nローカルで生成したSQLiteの受け渡し用Draftです。加工・検査Actionを実行してください。"
     )
     # Draftではタグ名と対象SHAだけを記録し、Gitタグの実体は作らない。
     gh release create $tag @assets @releaseOptions

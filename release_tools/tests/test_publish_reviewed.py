@@ -100,9 +100,9 @@ class PublishReviewedTests(unittest.TestCase):
                 entry.publish("osm-peaks", "osm-peaks-dev-v1", "dev", "", "確認済み")
             run.assert_not_called()
 
-    def candidate_with_manifest(self, manifest, receipt, *, preview=True, checksum=""):
+    def candidate_with_manifest(self, manifest, receipt, *, preview=True, checksum="", kind="surface"):
         release = dict(tag_name="esa-worldcover-20261112T000000Z-12345-1",
-                       body="<!-- yamamuki-data:surface-draft:v1 " + json.dumps(receipt) + " -->")
+                       body="<!-- yamamuki-data:" + kind + "-draft:v1 " + json.dumps(receipt) + " -->")
         commands = []
 
         def run(arguments, **kwargs):
@@ -117,7 +117,7 @@ class PublishReviewedTests(unittest.TestCase):
 
     def test_surface_candidates_use_the_same_preview_and_formalize_entry(self):
         manifest = dict(schemaFormat="yamamuki-manifest", schemaVersion=6,
-                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64)
+                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64, datasets=[dict(kind="surface")])
         receipt = dict(dataset="esa_worldcover", package="all", sha256="a" * 64,
                        targetCommit="1" * 40)
         for preview in (True, False):
@@ -131,7 +131,7 @@ class PublishReviewedTests(unittest.TestCase):
 
     def test_surface_named_manifest_is_used_for_preview_and_formalize(self):
         manifest = dict(schemaFormat="yamamuki-manifest", schemaVersion=6,
-                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64)
+                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64, datasets=[dict(kind="surface")])
         receipt = dict(dataset="esa_worldcover", package="all", sha256="a" * 64,
                        targetCommit="1" * 40, manifestName="esa-worldcover-z12.manifest.json")
         for preview in (True, False):
@@ -143,7 +143,7 @@ class PublishReviewedTests(unittest.TestCase):
 
     def test_surface_candidate_rejects_invalid_checksum_and_config_paths(self):
         manifest = dict(schemaFormat="yamamuki-manifest", schemaVersion=6,
-                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64)
+                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64, datasets=[dict(kind="surface")])
         receipt = dict(dataset="esa_worldcover", package="all", sha256="a" * 64,
                        targetCommit="1" * 40)
         for changes, checksum in [({}, "b" * 64), ({"dataset": "../other"}, ""),
@@ -157,3 +157,17 @@ class PublishReviewedTests(unittest.TestCase):
         with patch("release_tools.point_release.publish_candidate") as publish:
             self.candidate_with_manifest(manifest, {}, preview=False)
             self.assertEqual(publish.call_args.kwargs, {"preview": False})
+
+    def test_terrain_receipt_and_manifest_select_terrain_for_both_operations(self):
+        manifest = dict(schemaFormat="yamamuki-manifest", schemaVersion=6,
+                        dataSchemaFormat="yamamuki-sqlite", sha256="a" * 64,
+                        datasets=[dict(kind="terrain")])
+        receipt = dict(dataset="gsi_dem", package="all", sha256="a" * 64,
+                       targetCommit="1" * 40, manifestName="gsi-terrain-z13.manifest.json")
+        for preview in (True, False):
+            commands = self.candidate_with_manifest(manifest, receipt, preview=preview, kind="terrain")
+            args = commands[-1][0]
+            self.assertEqual(args[args.index("-Kind") + 1], "terrain")
+        for datasets in ([dict(kind="surface")], [], [dict(kind="terrain"), dict(kind="surface")]):
+            with self.subTest(datasets=datasets), self.assertRaisesRegex(ValueError, "データ種別"):
+                self.candidate_with_manifest({**manifest, "datasets": datasets}, receipt, kind="terrain")

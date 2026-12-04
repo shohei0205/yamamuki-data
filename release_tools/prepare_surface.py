@@ -1,4 +1,4 @@
-"""下書きReleaseの指定だけから、地表の加工・検査に必要な情報を取得する。"""
+"""下書きReleaseの指定だけから、SQLiteの加工・検査に必要な情報を取得する。"""
 
 import argparse
 import json
@@ -21,7 +21,7 @@ def resolve_config(tag, kind="surface"):
             if tag.startswith(prefix) and re.fullmatch(settings["versionPattern"], tag[len(prefix):]):
                 matches.append((path.parent.name, package, settings, config))
     if len(matches) != 1:
-        raise ValueError("下書きのタグに対応する地表の公開設定を一意に特定できません")
+        raise ValueError("下書きのタグに対応するSQLiteの公開設定を一意に特定できません")
     return matches[0]
 
 
@@ -52,7 +52,7 @@ def prepare(target, kind="surface"):
             or not isinstance(datasets, list) or len(datasets) != 1
             or datasets[0].get("id") != settings["datasetId"]
             or datasets[0].get("kind") != kind):
-        raise ValueError("添付manifestと地表の公開設定が一致しません")
+        raise ValueError("添付manifestとSQLiteの公開設定が一致しません")
     release, manifest = finalize(release, manifest, dataset, package, settings, config, kind=kind)
     tag, checksum = release["tag_name"], manifest["sha256"]
     print(f"加工対象: {dataset}/{package} / {tag}", flush=True)

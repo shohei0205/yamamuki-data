@@ -7,6 +7,10 @@ $datasetName = if ($Kind -eq 'terrain') { 'gsi_dem' } else { 'esa_worldcover' }
 $releasePrefix = if ($Kind -eq 'terrain') { 'gsi-terrain' } else { 'esa-worldcover' }
 $minZoom = if ($Kind -eq 'terrain') { 6 } else { 5 }
 $layerIds = if ($Kind -eq 'terrain') { @('terrain') } else { @('forest','hillshade','water') }
+. (Join-Path $scripts 'release_config.ps1')
+$config = Read-SurfaceReleaseConfig $datasetName 'all' $Kind
+$variants = @($config) + @($config.splitPackages)
+$assetCount = 2 * $variants.Count + 1
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('surface-publish-test-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $inputDir = Join-Path $testRoot 'input'
@@ -48,7 +52,7 @@ function gh {
         }
         if ($args[1] -eq '--method' -and $args[2] -eq 'POST') { throw 'Draft時点のタグ作成は禁止です。' }
         if ($args[1] -eq '--method') {
-            if ($args[2] -ne 'PATCH' -or $state.assets.Count -ne 9) { throw '不完全なReleaseを公開しようとしました。' }
+            if ($args[2] -ne 'PATCH' -or $state.assets.Count -ne $assetCount) { throw '不完全なReleaseを公開しようとしました。' }
             $patch = Get-Content -LiteralPath $args[5] -Raw | ConvertFrom-Json -AsHashtable
             if ($state.draft -and ($patch.tag_name -cne $tag -or $patch.target_commitish -cne $commit)) {
                 throw 'Draft更新時に予定タグ名または対象SHAを省略しました。'
@@ -129,7 +133,7 @@ try {
     if ($state.tagCommit) { throw 'Draft作成時にGitタグが作られました。' }
     if (!$state.created -or !$state.started) { throw '受け渡しDraftまたは加工Actionが作成されませんでした。' }
     Get-ChildItem -LiteralPath $inputDir -File | ForEach-Object { Add-TestAsset $_ }
-    $manifest = Get-Content -LiteralPath (Join-Path $inputDir "$releasePrefix-z12.manifest.json") -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath (Join-Path $inputDir $config.manifestName) -Raw | ConvertFrom-Json
     $suffix = if ($IsWindows) { ".exe" } else { "" }
     $tool = Join-Path (Split-Path $PSScriptRoot -Parent) "target/release/surface-tool$suffix"
     $tag = "$releasePrefix-$($manifest.version)"
@@ -154,7 +158,7 @@ try {
     $state.failUpload = $false
     $state.uploaded = @()
     & (Join-Path $scripts 'publish_release.ps1') @publish
-    if (!$state.draft -or $state.prerelease -or $state.assets.Count -ne 9 -or $state.uploaded.Count -ne 5 -or
+    if (!$state.draft -or $state.prerelease -or $state.assets.Count -ne $assetCount -or $state.uploaded.Count -ne ($assetCount - 4) -or
         $state.uploaded -notcontains "$releasePrefix-z9.manifest.json" -or
         $state.uploaded -contains "$releasePrefix-z9.sqlite3") {
         throw '再実行時の添付・公開結果が不正です。'
@@ -164,7 +168,7 @@ try {
         throw '配布向け説明に置き換わっていません。'
     }
     $previousRowPosition = -1
-    foreach ($z in 9..12) {
+    foreach ($z in @($variants | ForEach-Object { ($_.selection[$layerIds[0]] | Measure-Object -Maximum).Maximum } | Sort-Object)) {
         $rowPosition = $state.body.IndexOf("| " + [char]96 + "$releasePrefix-z$z.sqlite3", [StringComparison]::Ordinal)
         if ($rowPosition -le $previousRowPosition -or !$state.body.Contains(" | z$minZoom〜z$z | ")) {
             throw "配布順序または共通ズーム表記が不正です: z$z"
@@ -177,7 +181,7 @@ try {
             }
         }
     }
-    $descriptionManifest = Get-Content -LiteralPath (Join-Path $inputDir "$releasePrefix-z12.manifest.json") -Raw | ConvertFrom-Json -AsHashtable
+    $descriptionManifest = Get-Content -LiteralPath (Join-Path $inputDir $config.manifestName) -Raw | ConvertFrom-Json -AsHashtable
     foreach ($source in $descriptionManifest.metadata.sources) {
         $line = "- $($source.name): $($source.attribution) / $($source.license)"
         if (!$state.body.Contains($line)) { throw '配布本文の出典が共通の箇条書き形式ではありません。' }
@@ -243,7 +247,7 @@ try {
             if ($_.Exception.Message -notmatch 'Releaseの状態が指定操作に適合しません') { throw }
         }
     }
-    foreach ($z in 9..12) {
+    foreach ($z in @($variants | ForEach-Object { ($_.selection[$layerIds[0]] | Measure-Object -Maximum).Maximum } | Sort-Object)) {
         $name = "$releasePrefix-z$z"
         $manifestName = "$name.manifest.json"
         $variant = Get-Content -LiteralPath (Join-Path $inputDir $manifestName) -Raw | ConvertFrom-Json -AsHashtable

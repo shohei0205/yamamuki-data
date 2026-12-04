@@ -45,6 +45,15 @@ cargo run --locked --release --manifest-path terrain/Cargo.toml --bin terrain-to
 cargo run --locked --release --manifest-path viewer/Cargo.toml -- --check-terrain build/terrain/fixture.sqlite3
 ```
 
+地形のDraft加工・試用公開・正式公開の模擬検査も通常CIで実行する。外部データ不要の専用SQLiteを使い、GitHubへの通信・公開をモックする。手元での実行例:
+
+```powershell
+cargo run --locked --release --manifest-path terrain/Cargo.toml -p yamamuki-terrain --example release_fixture -- build/terrain/release-fixture.sqlite3
+./surface/tests/publish_release.ps1 -Kind terrain -Database build/terrain/release-fixture.sqlite3 -DataTimestamp '2026-11-12T00:00:00Z'
+```
+
+この合成SQLiteは公開テスト専用で、配布データとして利用しない。
+
 ## 地形データの公開
 
 生成・全画素監査をローカルで終えてから、[データセットの公開設定](gsi_dem/release.json) を使う。手順は [国土地理院DEM](gsi_dem/README.md#配布sqliteと公開) を参照。Release名、DraftではGitタグを作らないこと、試用公開から正式公開へ進める規則は [ルートREADME](../README.md#release名の規則) に従う。

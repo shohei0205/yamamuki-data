@@ -154,3 +154,8 @@ jobs:
           New-Item -ItemType Directory -Path build/terrain -Force | Out-Null
           cargo +stable run --locked --release --manifest-path terrain/Cargo.toml --bin terrain-tool -- fixture build/terrain/fixture.sqlite3
           cargo +stable run --locked --release --manifest-path terrain/Cargo.toml --bin terrain-tool -- validate build/terrain/fixture.sqlite3
+      - name: 地形Draftの加工・試用公開・正式公開を模擬検査
+        shell: pwsh
+        run: |
+          cargo +stable run --locked --release --manifest-path terrain/Cargo.toml -p yamamuki-terrain --example release_fixture -- build/terrain/release-fixture.sqlite3
+          ./surface/tests/publish_release.ps1 -Kind terrain -Database build/terrain/release-fixture.sqlite3 -DataTimestamp '2026-11-12T00:00:00Z'

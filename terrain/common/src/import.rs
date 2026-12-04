@@ -112,9 +112,7 @@ pub fn import_shared(destination: &mut Connection, path: &Path, identifier: &str
         metadata["generation"]["errorEvaluationMultiplier"] = json!(1);
         metadata["generation"]["fixedSlopeAdjustment"] = extra["fixedSlopeAdjustment"].clone();
         metadata["generation"]["sourceSmoothing"] = extra["sourceSmoothing"].clone();
-        metadata["sources"][0]["changes"] = json!(
-            "主要な山頂・稜線を保護して斜面の短周期起伏を平滑化し、固定係数1の局所Hermite曲面を平滑化後DEMへ適合・削減。自由配置制御点と独立・差分圧縮の地形タイルに加工"
-        );
+        metadata["sources"][0]["changes"] = json!(smoothed_changes(&extra["sourceSmoothing"])?);
     }
     let title = if national {
         "日本全国の地形（国土地理院標高）"
@@ -195,4 +193,36 @@ pub fn import_shared(destination: &mut Connection, path: &Path, identifier: &str
     let mut restored = Database::open(Path::new(path))?;
     restored.validate_all()?;
     Ok(count)
+}
+
+fn smoothed_changes(smoothing: &serde_json::Value) -> Result<String> {
+    let limit = smoothing["config"]["max_vertical_change_metres"]
+        .as_f64()
+        .context("平滑化の最大標高変化量がありません")?;
+    ensure!(
+        limit.is_finite() && limit > 0.,
+        "平滑化の最大標高変化量が不正です"
+    );
+    Ok(format!(
+        "主要な山頂・稜線を保護して斜面の短周期起伏を平滑化（最大{limit}m）し、固定係数1の局所Hermite曲面を平滑化後DEMへ適合・削減。自由配置制御点と独立・差分圧縮の地形タイルに加工"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn smoothing_attribution_uses_recorded_limit() {
+        for limit in [15., 7.5] {
+            let text =
+                smoothed_changes(&json!({"config":{"max_vertical_change_metres":limit}})).unwrap();
+            assert!(text.contains(&format!("最大{limit}m")));
+        }
+        for value in [
+            json!({}),
+            json!({"config":{"max_vertical_change_metres":-1}}),
+        ] {
+            assert!(smoothed_changes(&value).is_err());
+        }
+    }
 }

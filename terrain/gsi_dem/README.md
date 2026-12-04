@@ -88,6 +88,24 @@ $version = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 & $tool validate build/terrain/gsi-terrain.sqlite3
 ```
 
+配布準備・Draftへの添付から加工Actionの起動までは、次の1コマンドで行う。`DataTimestamp` は生成日時、`TargetCommit` は生成に使用したコミットの40桁SHAを指定する。GitHub CLIの認証が必要。元のSQLiteは変更しない。
+
+```powershell
+./terrain/scripts/prepare_release.ps1 -Dataset gsi_dem -Package all `
+  -Database build/terrain/gsi-terrain.sqlite3 `
+  -OutputDirectory build/terrain/release `
+  -DataTimestamp '2026-12-03T08:10:51Z' `
+  -TargetCommit '<生成に使用した40桁SHA>' -ProcessDraft
+```
+
+出力先は未作成のフォルダーを指定する。`-ProcessDraft` はDraft作成・添付後に `main` の「地形：下書き Release 加工・検査」を起動する。添付だけなら `-CreateDraft`、ローカル準備だけなら両方を省く。Actionが `release.json` に従ってz9〜z13を上限とする5構成と各manifestを用意する。試用公開・正式公開は[共通の公開手順](../../README.md#actions-の構成)から別途実行する。
+
+公開処理の模擬テスト（GitHubへの書き込みなし）は、完成した全国SQLiteを指定して次で実行する。
+
+```powershell
+./surface/tests/publish_release.ps1 -Kind terrain -Database build/terrain/gsi-terrain.sqlite3 -DataTimestamp '2026-12-03T08:10:51Z'
+```
+
 ## 制御点削減の実行と計測
 
 削減候補は、互いに影響しない領域を複数レーンへ分けて並列評価する。休止した領域の接続復元も領域ごとに並列実行し、同一領域内では削除履歴の順序を維持する。履歴は確定順にまとめて反映し、メッシュ形状が変わらない余剰点の判定では支持範囲を再利用する。実際に点を削除した直後は支持範囲を破棄して再走査する。各レーンの不足DEMを一括して読み込み、同じ画素配列を共有する。削除だけでは無効にならない外接円の証明を全レベルで再利用し、点の追加・復元・レベル変更では無効化する。
@@ -145,7 +163,7 @@ cargo run --locked --release --manifest-path viewer/Cargo.toml -- --terrain buil
 ## 出典とライセンス
 
 - 国土地理院の [標高タイル](https://maps.gsi.go.jp/development/demtile.html)（DEM10B）を加工して作成。
-- 利用条件は [国土地理院コンテンツ利用規約](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。利用時は「地理院タイル（標高タイル）を加工して作成」と表示し、加工内容を明記する。
+- 利用条件は [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。利用時は「地理院タイル（標高タイル）を加工して作成」と表示し、加工内容を明記する。
 - データセットの `metadata.sources` と配布 `LICENSE.txt` にも出典・利用条件・帰属表示・加工内容を収録する。
 
 ### 全国用の平滑化基準の準備

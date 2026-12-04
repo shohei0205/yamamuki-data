@@ -17,7 +17,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $config = Read-SurfaceReleaseConfig $Dataset $Package $Kind
 $repo = $env:GITHUB_REPOSITORY
 if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $env:GITHUB_REF -cne 'refs/heads/main') {
-    throw '地表Releaseの処理は対象リポジトリのmainから実行してください。'
+    throw 'SQLite Releaseの処理は対象リポジトリのmainから実行してください。'
 }
 
 $prefix = "repos/$repo"
@@ -279,13 +279,13 @@ try {
         ) -join [Environment]::NewLine
     } else {
         $matches = [regex]::Matches($release.body, $receiptPattern)
-        if ($matches.Count -ne 1) { throw '地表の加工・検査記録がありません。' }
+        if ($matches.Count -ne 1) { throw 'SQLiteの加工・検査記録がありません。' }
         $receipt = $matches[0].Groups[1].Value | ConvertFrom-Json -AsHashtable
         if ($receipt.dataset -cne $Dataset -or $receipt.package -cne $Package -or
             $receipt.targetCommit -cne $TargetCommit -or $receipt.sha256 -cne $expected.sha256 -or
             $receipt.manifestName -cne $config.manifestName -or
             $receipt.files.Count -ne $hashes.Count) {
-            throw '地表の検査記録と公開対象が一致しません。'
+            throw 'SQLiteの検査記録と公開対象が一致しません。'
         }
         foreach ($name in $hashes.Keys) {
             if ($receipt.files[$name] -cne $hashes[$name]) { throw "検査後に添付が変更されています: $name" }
@@ -323,7 +323,7 @@ try {
     }
     if ($Operation -ne 'Prepare') { Confirm-TagCommit }
     @(
-        '## 地表SQLiteの処理結果'
+        '## SQLiteの処理結果'
         ''
         "- 操作: $Operation"
         "- Release: $($result.html_url)"

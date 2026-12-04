@@ -41,7 +41,7 @@ function Read-SurfaceReleaseConfig([string]$Dataset, [string]$Package, [Validate
         $config.releaseId -cnotmatch '^[a-z][a-z0-9_-]*$' -or
         $config.fileName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite3$' -or
         [string]::IsNullOrWhiteSpace($settings.versionPattern)) {
-        throw "地表データの公開設定が不正です: $path ($Package)"
+        throw "SQLiteデータの公開設定が不正です: $path ($Package)"
     }
     $splits = @()
     if ($config.Contains('splitPackages')) {
@@ -86,7 +86,7 @@ function Read-SurfaceReleaseConfig([string]$Dataset, [string]$Package, [Validate
 function Get-SurfaceReleaseTag($Config, $Manifest, $Levels) {
     $datasets = @($Manifest.datasets)
     if ($datasets.Count -ne 1 -or $datasets[0].id -cne $Config.datasetId -or $datasets[0].kind -cne $(if ($Config.kind) { $Config.kind } else { "surface" })) {
-        throw "公開設定に対応する地表データセットだけを収録したSQLiteを指定してください: $($Config.datasetId)"
+        throw "公開設定に対応するSQLiteデータセットだけを収録したSQLiteを指定してください: $($Config.datasetId)"
     }
     if ($null -ne $Config.layers -and
         (Compare-Object -ReferenceObject @($Config.layers) -DifferenceObject @($Levels.Keys) -CaseSensitive)) {
