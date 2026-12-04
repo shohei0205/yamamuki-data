@@ -388,6 +388,7 @@ pub(super) fn certify(
 }
 
 /// 配布用の整数点から復元した曲面を同じ基準で再監査する。
+#[cfg(test)]
 pub(super) fn audit_saved(
     model: &crate::natural_regional_surface::Fast,
     origin: [f64; 2],

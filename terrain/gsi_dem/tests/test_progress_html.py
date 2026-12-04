@@ -5,6 +5,9 @@ spec=importlib.util.spec_from_file_location('progress_html',path)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 class ProgressTests(unittest.TestCase):
  def render(self,p,stamp=1795480000,previous=None):return module.current_detail(p,stamp,previous,stamp)
+ def test_saved_identity_uses_tile_counts(self):
+  text,_=self.render(dict(stage='verify-saved-identity',z=12,done=75,total=100))
+  self.assertIn('75.00%',text);self.assertIn('75 / 100 タイル',text);self.assertIn('保存曲面の同一性検証',text)
  def test_local_certification_uses_input_counts(self):
   text,_=self.render(dict(stage='certify-local',z=13,input=75,inputs=100,pass_=1))
   self.assertIn('75.00%',text);self.assertIn('75 / 100 件',text);self.assertIn('局所誤差検証・修正',text)

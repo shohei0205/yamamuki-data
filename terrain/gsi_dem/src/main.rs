@@ -45,6 +45,24 @@ enum Command {
         #[arg(long, default_value_t = usize::MAX)]
         local_point_limit: usize,
     },
+    /// 既存の生成点を別世代へ複製し、斜面支持点の粗レベル追加削減を準備する。
+    PrepareShapeReduction {
+        #[arg(long)]
+        prepared: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        resume_copy: bool,
+    },
+    /// 検証済みレベルだけを読み取り専用で参照し、比較用の配布形式へ圧縮する。
+    PackCompleted {
+        #[arg(long)]
+        prepared: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long,num_args=1..)]
+        levels: Vec<i64>,
+    },
     Prepare {
         #[arg(long)]
         dem14: PathBuf,
@@ -56,6 +74,13 @@ enum Command {
         prepared: PathBuf,
         #[arg(long, num_args = 4)]
         window: Vec<u32>,
+        #[arg(long, default_value_t = usize::MAX)]
+        local_point_limit: usize,
+    },
+    /// 圧縮済みタイルの同一性を検査し、生成時の監査を引き継いで完成版を確定する。
+    FinalizeSaved {
+        #[arg(long)]
+        prepared: PathBuf,
         #[arg(long, default_value_t = usize::MAX)]
         local_point_limit: usize,
     },
@@ -244,12 +269,34 @@ fn main() -> Result<()> {
             z,
             local_point_limit,
         } => natural_shared_pipeline::benchmark_prune(&prepared, z, local_point_limit),
+        Command::PrepareShapeReduction {
+            prepared,
+            output,
+            resume_copy,
+        } => {
+            if resume_copy {
+                natural_shared_pipeline::resume_shape_reduction_copy(&prepared, &output)
+            } else {
+                natural_shared_pipeline::prepare_shape_reduction(&prepared, &output)
+            }
+        }
+        Command::PackCompleted {
+            prepared,
+            output,
+            levels,
+        } => natural_shared_pipeline::pack_completed(&prepared, &output, &levels),
         Command::Prepare { dem14, output } => prepare(&dem14, &output),
         Command::Run {
             prepared,
             window,
             local_point_limit,
         } => natural_shared_pipeline::execute(&prepared, local_point_limit, "run", window),
+        Command::FinalizeSaved {
+            prepared,
+            local_point_limit,
+        } => {
+            natural_shared_pipeline::execute(&prepared, local_point_limit, "finalize-saved", vec![])
+        }
         Command::Verify {
             prepared,
             local_point_limit,

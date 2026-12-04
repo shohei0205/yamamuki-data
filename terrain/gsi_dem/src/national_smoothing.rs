@@ -142,14 +142,17 @@ pub fn read_tile(path: &Path, x: i32, y: i32) -> Result<(Vec<f64>, Vec<u8>)> {
                 })? == "true",
                 "全国平滑化キャッシュが未完成です"
             );
+            // 完成済み原本の読み取りスナップショットを保持し、タイルごとの
+            // 共有ロック取得・解除とスキーマ再確認を繰り返さない。
+            c.execute_batch("BEGIN DEFERRED")?;
             *reader = Some((path.to_owned(), c));
         }
         let db = &reader.as_ref().unwrap().1;
-        let (hash, bytes) = db.query_row(
-            "SELECT sha256,payload FROM tiles WHERE x=?1 AND y=?2",
-            params![x, y],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
-        )?;
+        let (hash, bytes) = db
+            .prepare_cached("SELECT sha256,payload FROM tiles WHERE x=?1 AND y=?2")?
+            .query_row(params![x, y], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
         ensure!(
             natural_inventory::hash(&bytes) == hash,
             "平滑化DEMの本文が破損しています {x}/{y}"
@@ -280,6 +283,57 @@ pub fn prepare_fixed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn persistent_reader_preserves_pixels_and_rejects_corrupt_payloads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dem.sqlite3");
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);INSERT INTO meta VALUES('complete','true');CREATE TABLE tiles(x INTEGER,y INTEGER,sha256 TEXT,payload BLOB,PRIMARY KEY(x,y));")?;
+        let mut raw = Vec::new();
+        for i in 0..65536 {
+            encode(
+                if i == 0 {
+                    f64::NAN
+                } else {
+                    i as f64 / 100. - 12.34
+                },
+                i % 2 == 0,
+                &mut raw,
+            );
+        }
+        let bytes = zstd::bulk::compress(&raw, 3)?;
+        db.execute(
+            "INSERT INTO tiles VALUES(0,0,?1,?2)",
+            params![natural_inventory::hash(&bytes), bytes],
+        )?;
+        db.execute("INSERT INTO tiles VALUES(1,0,'wrong',?1)", [&bytes])?;
+        raw[4] = 2;
+        let invalid = zstd::bulk::compress(&raw, 3)?;
+        db.execute(
+            "INSERT INTO tiles VALUES(2,0,?1,?2)",
+            params![natural_inventory::hash(&invalid), invalid],
+        )?;
+        drop(db);
+        std::thread::spawn(move || -> Result<()> {
+            let (a, p) = read_tile(&path, 0, 0)?;
+            let (b, q) = read_tile(&path, 0, 0)?;
+            assert_eq!(
+                a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(p, q);
+            assert!(a[0].is_nan());
+            assert_eq!(a[1], -12.33);
+            assert_eq!(p[0], 1);
+            assert!(read_tile(&path, 1, 0).is_err());
+            assert!(read_tile(&path, 2, 0).is_err());
+            assert!(read_tile(&path, 3, 0).is_err());
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+        Ok(())
+    }
     #[test]
     fn cache_preserves_centimetres_missing_and_protection() {
         let mut bytes = Vec::new();

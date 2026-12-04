@@ -1,3 +1,8 @@
+#[path = "natural_shared_reduction.rs"]
+mod reduction;
+#[path = "natural_saved_identity.rs"]
+mod saved_identity;
+pub use reduction::{prepare_shape_reduction, resume_shape_reduction_copy};
 #[path = "natural_shared_fit_cache.rs"]
 mod fit_cache;
 #[path = "natural_fixed_shape.rs"]
@@ -85,6 +90,32 @@ struct Dem {
     order: VecDeque<(i32, i32)>,
 }
 impl Dem {
+    // 一括要求で再利用したタイルを後ろへ移し、新規読み込み時の追い出しから守る。
+    // キュー全体を一度だけ走査するため、タイルごとの線形検索は不要。
+    fn touch_cached(&mut self, inputs: &[Input]) {
+        let mut touched = std::collections::HashSet::new();
+        let keys = inputs
+            .iter()
+            .map(|i| (i.x, i.y))
+            .filter(|key| self.cache.contains_key(key) && touched.insert(*key))
+            .collect::<Vec<_>>();
+        self.order.retain(|key| !touched.contains(key));
+        self.order.extend(keys);
+    }
+    fn insert_cached(&mut self, key: (i32, i32), a: Arc<Vec<f64>>, limit: usize) {
+        if self.cache.contains_key(&key) {
+            return;
+        }
+        while self.cache.len() >= limit {
+            if let Some(old) = self.order.pop_front() {
+                self.cache.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.cache.insert(key, a);
+        self.order.push_back(key);
+    }
     // 全レーンの不足PNGを一回の並列読み込みへ集約し、重なる画素配列は共有する。
     fn read_groups(&mut self, groups: &[Vec<Input>]) -> Result<Vec<Vec<(Input, Arc<Vec<f64>>)>>> {
         let mut unique = BTreeMap::new();
@@ -123,7 +154,10 @@ impl Dem {
                 missing.push((k, i.clone()));
             }
         }
+        self.touch_cached(inputs);
         let root = self.root.clone();
+        // 原本の種類は一括要求につき一度だけ確認する。
+        let sqlite = root.is_file();
         let loaded = missing
             .into_par_iter()
             .map(|(k, i)| -> Result<_> {
@@ -132,22 +166,14 @@ impl Dem {
                     cache: HashMap::new(),
                     order: VecDeque::new(),
                 };
-                let a = reader.read(&i)?;
+                let a = reader.read_uncached(&i, sqlite)?;
                 Ok((k, i, a))
             })
             .collect::<Result<Vec<_>>>()?;
         let limit = dem_cache_limit();
         for (k, i, a) in loaded {
             let key = (i.x, i.y);
-            if !self.cache.contains_key(&key) {
-                if self.cache.len() >= limit {
-                    if let Some(old) = self.order.pop_front() {
-                        self.cache.remove(&old);
-                    }
-                }
-                self.cache.insert(key, a.clone());
-                self.order.push_back(key);
-            }
+            self.insert_cached(key, a.clone(), limit);
             result[k] = Some(a);
         }
         Ok(result.into_iter().map(Option::unwrap).collect())
@@ -158,18 +184,15 @@ impl Dem {
             DEM_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(v.clone());
         }
+        self.read_uncached(i, self.root.is_file())
+    }
+    fn read_uncached(&mut self, i: &Input, sqlite: bool) -> Result<Arc<Vec<f64>>> {
+        let key = (i.x, i.y);
         DEM_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let read_started = Instant::now();
-        if self.root.is_file() {
+        if sqlite {
             let a = Arc::new(crate::national_smoothing::read_tile(&self.root, i.x, i.y)?.0);
-            let cache_limit = dem_cache_limit();
-            if self.cache.len() >= cache_limit {
-                if let Some(old) = self.order.pop_front() {
-                    self.cache.remove(&old);
-                }
-            }
-            self.cache.insert(key, a.clone());
-            self.order.push_back(key);
+            self.insert_cached(key, a.clone(), dem_cache_limit());
             DEM_READ_NS.fetch_add(
                 read_started.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
@@ -191,14 +214,7 @@ impl Dem {
             read_started.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let cache_limit = dem_cache_limit();
-        if self.cache.len() >= cache_limit {
-            if let Some(k) = self.order.pop_front() {
-                self.cache.remove(&k);
-            }
-        }
-        self.cache.insert(key, a.clone());
-        self.order.push_back(key);
+        self.insert_cached(key, a.clone(), dem_cache_limit());
         Ok(a)
     }
 }
@@ -428,6 +444,14 @@ fn initialize_internal(
             "固定係数1の設定が不正です"
         );
         s.db.execute("INSERT OR REPLACE INTO meta VALUES('fixed-slope','1')", [])?;
+        if config["generation"]["lod_feature_policy"]["broadShapeAnchor"]["coarseRetention"]
+            == "quality-tests-only"
+        {
+            s.db.execute(
+                "INSERT OR REPLACE INTO meta VALUES('removable-shape-anchors-v1','true')",
+                [],
+            )?;
+        }
     }
     let identity = json!({"generation":job["generation_id"],"window":window,"algorithm":if fixed_job(&job){"shared-fixed-hermite-smoothed-v1"}else{"shared-certified-symmetric-v2"}});
     if let Some(old) =
@@ -1033,7 +1057,7 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
                     (input.y as f64 * 256. + 128.5) * STEP,
                     h,
                 ])?,
-                6,
+                13,
                 "shape",
                 high - low,
             ));
@@ -1814,6 +1838,20 @@ fn prune(
     dem: &mut Dem,
     root: &Path,
 ) -> Result<()> {
+    // 完成済みレベルへの追加削減では配布仕様の許容誤差を使う。
+    // 初回削減用の余裕分まで既存完成物に要求せず、品質保証値は維持する。
+    let inherited = state(s, &format!("prune-queue-{z}"))?
+        .is_some_and(|v| v.get("additionalShapeCandidates").is_some());
+    let error = if inherited && z < 13 {
+        reduction::sync_coarse_supports(s, z, fine)?;
+        let nominal = LEVELS.iter().find(|v| v.0 == z).context("品質表なし")?.1;
+        // 精細側から消えた点を同期した場合も、削減前に誤差と突起を修復する。
+        certify(s, z, inputs, dem, root)?;
+        fixed_shape::certify(s, z, inputs, dem, root)?;
+        nominal
+    } else {
+        error
+    };
     if inputs.len() > 1 {
         parallel_prune::run(
             s,
@@ -2860,10 +2898,60 @@ fn pack_levels(
     window: &[u32],
     levels: &[(i64, f64)],
 ) -> Result<()> {
+    pack_levels_with_workers(s, job, inputs, root, window, levels, 1)
+}
+type PackedGeometry = (Vec<i64>, Vec<[i32; 3]>, String, [i32; 3]);
+fn packed_geometry(s: &Store, z: i64, x: i64, y: i64) -> Result<PackedGeometry> {
+    let side = WORLD / 2f64.powi(z as i32);
+    let b = [
+        x as f64 * side,
+        y as f64 * side,
+        (x + 1) as f64 * side,
+        (y + 1) as f64 * side,
+    ];
+    let patch = s.patch(z, b)?;
+    let selected = patch
+        .model
+        .base
+        .support_vertices(patch.local_rect(b))
+        .into_iter()
+        .flat_map(|i| std::iter::once(i).chain(patch.model.base.neighbors[i].iter().copied()))
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        u32::try_from(selected.len()).is_ok(),
+        "タイル支持点数が上限超過。支持点を省略しません"
+    );
+    let ids = selected.iter().map(|&i| patch.ids[i]).collect::<Vec<_>>();
+    let points = selected
+        .iter()
+        .map(|&i| quant(patch.point(i)))
+        .collect::<Result<Vec<_>>>()?;
+    let hash = point_digest(&points);
+    let origin = quant([b[0], b[1], 0.])?;
+    Ok((ids, points, hash, origin))
+}
+fn pack_levels_with_workers(
+    s: &Store,
+    job: &Value,
+    inputs: &[Input],
+    root: &Path,
+    window: &[u32],
+    levels: &[(i64, f64)],
+    workers: usize,
+) -> Result<()> {
     let out = root.join("terrain-shared.partial.sqlite3");
     let c = distribution(&out, &job["generation_id"])?;
-    // 親点検索用は作業DBへ置く。配布DBに冗長な点一覧を入れない。
-    s.db.execute_batch("CREATE TABLE IF NOT EXISTS packed_points(z INTEGER,x INTEGER,y INTEGER,id INTEGER,idx INTEGER,PRIMARY KEY(z,x,y,id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS packed_id ON packed_points(z,id);")?;
+    // 圧縮専用索引を分離し、生成中の作業DBを読み取り専用でも参照できるようにする。
+    let index = Connection::open(root.join("packing-index.sqlite3"))?;
+    index.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA cache_size=-65536;CREATE TABLE IF NOT EXISTS packed_points(z INTEGER,x INTEGER,y INTEGER,id INTEGER,idx INTEGER,PRIMARY KEY(z,x,y,id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS packed_id ON packed_points(z,id);CREATE TABLE IF NOT EXISTS packing_sentinels(id INTEGER PRIMARY KEY);")?;
+    {
+        let mut query = s.db.prepare("SELECT id FROM points WHERE guard=1")?;
+        let tx = index.unchecked_transaction()?;
+        for id in query.query_map([], |r| r.get::<_, i64>(0))? {
+            tx.execute("INSERT OR IGNORE INTO packing_sentinels VALUES(?)", [id?])?;
+        }
+        tx.commit()?;
+    }
     for &(z, _) in levels.iter().rev() {
         s.cache_level(z)?;
         let mut sums=s.db.prepare("SELECT (x >> ?2),(y >> ?2),sum(valid) FROM audit WHERE z=?1 GROUP BY (x >> ?2),(y >> ?2)")?;
@@ -2879,39 +2967,44 @@ fn pack_levels(
             .iter()
             .map(|i| ((i.x as i64) >> (14 - z), (i.y as i64) >> (14 - z)))
             .collect::<BTreeSet<_>>();
+        let coords = coords.into_iter().collect::<Vec<_>>();
+        let snapshot = if workers > 1 {
+            s.read_snapshot(z)?
+        } else {
+            None
+        };
+        let mut prefetched = VecDeque::new();
         for (n, (x, y)) in coords.iter().copied().enumerate() {
             let valid = valid_counts.get(&(x, y)).copied().unwrap_or(0);
             if valid == 0 {
                 continue;
             }
-            let side = WORLD / 2f64.powi(z as i32);
-            let b = [
-                x as f64 * side,
-                y as f64 * side,
-                (x + 1) as f64 * side,
-                (y + 1) as f64 * side,
-            ];
-            let patch = s.patch(z, b)?;
-            let selected = patch
-                .model
-                .base
-                .support_vertices(patch.local_rect(b))
-                .into_iter()
-                .flat_map(|i| {
-                    std::iter::once(i).chain(patch.model.base.neighbors[i].iter().copied())
-                })
-                .collect::<BTreeSet<_>>();
-            ensure!(
-                u32::try_from(selected.len()).is_ok(),
-                "タイル支持点数が上限超過。支持点を省略しません"
-            );
-            let ids = selected.iter().map(|&i| patch.ids[i]).collect::<Vec<_>>();
-            let points = selected
-                .iter()
-                .map(|&i| quant(patch.point(i)))
-                .collect::<Result<Vec<_>>>()?;
-            let hash = point_digest(&points);
-            let origin = quant([b[0], b[1], 0.])?;
+            if prefetched.is_empty() {
+                let requests = coords[n..]
+                    .iter()
+                    .copied()
+                    .filter(|p| valid_counts.get(p).copied().unwrap_or(0) > 0)
+                    .take(workers.max(1))
+                    .collect::<Vec<_>>();
+                let ready = if let Some(snapshot) = snapshot.as_ref() {
+                    requests
+                        .par_iter()
+                        .map(|&(x, y)| -> Result<_> {
+                            let reader = snapshot.open()?;
+                            Ok(((x, y), packed_geometry(&reader, z, x, y)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    requests
+                        .iter()
+                        .map(|&(x, y)| Ok(((x, y), packed_geometry(s, z, x, y)?)))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                prefetched.extend(ready);
+            }
+            let (key, (ids, points, hash, origin)) =
+                prefetched.pop_front().context("圧縮点の準備がありません")?;
+            ensure!(key == (x, y), "圧縮タイルの準備順序が異なります");
             if let Some(old) = c
                 .query_row(
                     "SELECT xyz_sha256 FROM tiles WHERE z=? AND x=? AND y=?",
@@ -2946,7 +3039,7 @@ fn pack_levels(
                     {
                         counts.insert(Key(z - 1, x / 2, y / 2), 0);
                     }
-                    let mut lookup=s.db.prepare("SELECT x,y FROM packed_points WHERE z=? AND id=? AND EXISTS(SELECT 1 FROM points p WHERE p.id=packed_points.id AND p.guard<>1) ORDER BY y,x")?;
+                    let mut lookup=index.prepare("SELECT x,y FROM packed_points WHERE z=? AND id=? AND NOT EXISTS(SELECT 1 FROM packing_sentinels p WHERE p.id=packed_points.id) ORDER BY y,x")?;
                     for &id in &ids {
                         for row in lookup.query_map(params![z - 1, id], |r| {
                             Ok(Key(z - 1, r.get(0)?, r.get(1)?))
@@ -3043,16 +3136,19 @@ fn pack_levels(
                 }
                 tx.commit()?;
             }
-            // 配布DBのcommit後に停止しても、再開時に同じハッシュから検索表を再構築する。
-            let tx = s.db.unchecked_transaction()?;
-            {
-                let mut insert =
-                    tx.prepare_cached("INSERT OR REPLACE INTO packed_points VALUES(?,?,?,?,?)")?;
-                for (idx, id) in ids.iter().enumerate() {
-                    insert.execute(params![z, x, y, id, idx])?;
+            // 次のレベルが参照しない最詳細レベルの親索引は作らない。
+            if levels.iter().any(|&(child, _)| child == z + 1) {
+                // 配布DBのcommit後に停止しても、再開時に同じハッシュから検索表を再構築する。
+                let tx = index.unchecked_transaction()?;
+                {
+                    let mut insert = tx
+                        .prepare_cached("INSERT OR REPLACE INTO packed_points VALUES(?,?,?,?,?)")?;
+                    for (idx, id) in ids.iter().enumerate() {
+                        insert.execute(params![z, x, y, id, idx])?;
+                    }
                 }
+                tx.commit()?;
             }
-            tx.commit()?;
             if n % 8 == 0 {
                 progress(
                     root,
@@ -3106,6 +3202,132 @@ fn pack_levels(
     c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     Ok(())
 }
+/// 完了・検証済みレベルだけを、全国生成を変更せず容量比較用に圧縮する。
+pub fn pack_completed(source: &Path, output: &Path, zooms: &[i64]) -> Result<()> {
+    let selected = zooms.iter().copied().collect::<BTreeSet<_>>();
+    ensure!(
+        !selected.is_empty()
+            && selected.len() == zooms.len()
+            && selected.iter().all(|z| (6..=13).contains(z)),
+        "収録レベルが空・重複・範囲外です"
+    );
+    let source = source.canonicalize()?;
+    let s = Store::open_read_only(&source.join("work.sqlite3"), usize::MAX)?;
+    let mut job: Value = serde_json::from_slice(&fs::read(source.join("job.json"))?)?;
+    ensure!(
+        job["format"] == "national-shared-prepared-v1"
+            && job["inputs_verified"] == true
+            && (job["settings"]["profile"] == PROFILE || fixed_job(&job)),
+        "未対応または未検証の入力設定です"
+    );
+    let identity: Value = serde_json::from_str(&s.db.query_row(
+        "SELECT value FROM meta WHERE key='identity'",
+        [],
+        |r| r.get::<_, String>(0),
+    )?)?;
+    ensure!(
+        identity["generation"] == job["generation_id"],
+        "作業DBと設定の世代が不一致です"
+    );
+    let window: Vec<u32> = serde_json::from_value(identity["window"].clone())?;
+    let mut checks = BTreeMap::new();
+    for &z in &selected {
+        let epoch = s.epoch(z)?;
+        let certified = state(&s, &format!("certify-{z}"))?.context("未検証のレベルです")?;
+        ensure!(
+            certified["epoch"].as_i64() == Some(epoch),
+            "検証後にレベルが変更されています: z{z}"
+        );
+        let shape = if fixed_job(&job) {
+            let v = state(&s, &format!("shape-{z}"))?.context("形状監査が未完了です")?;
+            ensure!(
+                v["epoch"].as_i64() == Some(epoch) && v["newSharpPeaks"] == 0,
+                "形状監査後にレベルが変更されています: z{z}"
+            );
+            v
+        } else {
+            Value::Null
+        };
+        checks.insert(
+            z,
+            json!({"epoch":epoch,"certified":certified,"shape":shape}),
+        );
+    }
+    let stamp = json!({"source":source,"generationId":job["generation_id"],"levels":zooms,"sourceChecks":checks,"purpose":"capacity-comparison","postPackFullPixelAudit":false});
+    let stamp_path = output.join("completed-level-export.json");
+    if output.exists() {
+        let old: Value = serde_json::from_slice(
+            &fs::read(&stamp_path).context("既存の無関係な出力先は使いません")?,
+        )?;
+        ensure!(old == stamp, "出力先の世代・レベル・検証結果が異なります");
+    } else {
+        fs::create_dir_all(output)?;
+        fs::write(&stamp_path, serde_json::to_vec_pretty(&stamp)?)?;
+    }
+    let inputs_db = Connection::open_with_flags(
+        source.join("inputs.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut q = inputs_db.prepare(
+        "SELECT x,y,sha256 FROM inputs WHERE state='cached' AND verified=1 ORDER BY y,x",
+    )?;
+    let inputs = q
+        .query_map([], |r| {
+            Ok(Input {
+                x: r.get(0)?,
+                y: r.get(1)?,
+                sha: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|i| {
+            window.is_empty()
+                || i.x >= window[0] as i32
+                    && i.x < window[2] as i32
+                    && i.y >= window[1] as i32
+                    && i.y < window[3] as i32
+        })
+        .collect::<Vec<_>>();
+    ensure!(!inputs.is_empty(), "入力範囲が空です");
+    job["settings"]["levels"]
+        .as_array_mut()
+        .context("品質表がありません")?
+        .retain(|l| l["z"].as_i64().is_some_and(|z| selected.contains(&z)));
+    let levels = LEVELS
+        .iter()
+        .copied()
+        .filter(|(z, _)| selected.contains(z))
+        .collect::<Vec<_>>();
+    ensure!(levels.len() == selected.len(), "品質表にないレベルです");
+    if !output.join("terrain-shared.sqlite3").exists() {
+        let workers = std::env::var("TERRAIN_PACK_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        pack_levels_with_workers(&s, &job, &inputs, output, &window, &levels, workers)?;
+        for (&z, v) in &checks {
+            ensure!(
+                s.epoch(z)? == v["epoch"].as_i64().unwrap(),
+                "圧縮中に元レベルが変更されました: z{z}"
+            );
+        }
+        let roundtrip = verify_distribution(output)?;
+        let report = json!({"integer_roundtrip":roundtrip,"completedLevelExport":stamp});
+        finalize(output, &window, &report)?;
+        fs::write(
+            output.join("verify.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+    }
+    progress(
+        output,
+        json!({"stage":"complete","complete":true,"scope":"completed-level-comparison","levels":zooms}),
+    )?;
+    Ok(())
+}
+
 fn distribution_path(root: &Path) -> PathBuf {
     let partial = root.join("terrain-shared.partial.sqlite3");
     if partial.exists() {
@@ -3172,9 +3394,11 @@ fn verify_distribution(root: &Path) -> Result<Value> {
     }
     Ok(json!({"tiles":count,"maximum_dependency_tiles":max_deps,"integer_roundtrip":true}))
 }
+#[cfg(test)]
 fn audit_saved(root: &Path, inputs: &[Input], dem: &mut Dem) -> Result<Value> {
     audit_saved_levels(root, inputs, dem, &LEVELS)
 }
+#[cfg(test)]
 fn audit_saved_levels(
     root: &Path,
     inputs: &[Input],
@@ -3573,6 +3797,44 @@ pub fn benchmark_prune(root: &Path, z: i64, limit: usize) -> Result<()> {
         rayon::current_num_threads().min(inputs.len()),
     )
 }
+fn finalize_saved_checkpoint(
+    s: &Store,
+    job: &Value,
+    inputs: &[Input],
+    root: &Path,
+    window: &[u32],
+) -> Result<()> {
+    ensure!(
+        !root.join("terrain-shared.sqlite3").exists(),
+        "完成SQLiteを上書きしません"
+    );
+    let started = Instant::now();
+    let seams = verify_seams(root)?;
+    fs::write(root.join("seams.json"), serde_json::to_vec_pretty(&seams)?)?;
+    progress(
+        root,
+        json!({"stage":"verify-saved-identity","phase":"integer-roundtrip","complete":false,"note":"整数XYZ・SHA-256・親参照を照合中"}),
+    )?;
+    let report = verify_distribution(root)?;
+    let saved_audit = timed(root, "verify-saved-identity", || {
+        saved_identity::verify(s, job, inputs, root)
+    })?;
+    fs::write(
+        root.join("saved-audit.json"),
+        serde_json::to_vec_pretty(&saved_audit)?,
+    )?;
+    fs::write(
+        root.join("verify.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    let verification = json!({"engine_sha256":natural_inventory::hash_file(&std::env::current_exe()?)?,"generation_id":job["generation_id"],"window":window,"integer_roundtrip":report,"saved_dem":saved_audit,"same_quality_seams":seams,"minimum_angle_degrees":10,"support_certified":true});
+    finalize(root, &window, &verification)?;
+    progress(
+        root,
+        json!({"stage":"complete","scope":if window.is_empty(){"national"}else{"window-test"},"seconds":started.elapsed().as_secs_f64(),"complete":true,"national_complete":window.is_empty(),"distributable":true,"verification":verification}),
+    )?;
+    Ok(())
+}
 pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Result<()> {
     let workers = std::thread::available_parallelism()
         .map(|v| (v.get() / 2).max(1))
@@ -3580,7 +3842,7 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(configured_threads(workers))
         .build_global();
-    if mode == "run" && window.is_empty() {
+    if (mode == "run" || mode == "finalize-saved") && window.is_empty() {
         let proof: Value = serde_json::from_slice(
             &fs::read(root.join("ready.json"))
                 .context("全国実行の事前検証が必要です: terrain-gsi-dem qualify")?,
@@ -3601,7 +3863,7 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
     let lock = Connection::open(root.join("engine-lock.sqlite3"))?;
     lock.busy_timeout(std::time::Duration::ZERO)?;
     lock.execute_batch("CREATE TABLE IF NOT EXISTS lock(id INTEGER);BEGIN EXCLUSIVE")?;
-    let window = if mode == "verify" && window.is_empty() {
+    let window = if (mode == "verify" || mode == "finalize-saved") && window.is_empty() {
         let c = Connection::open_with_flags(
             root.join("work.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -3614,9 +3876,11 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
     } else {
         window
     };
-    let started = Instant::now();
     let result = (|| -> Result<()> {
         let (s, job, inputs) = initialize(root, limit, &window)?;
+        if mode == "finalize-saved" {
+            return finalize_saved_checkpoint(&s, &job, &inputs, root, &window);
+        }
         if mode == "init" {
             progress(
                 root,
@@ -3690,7 +3954,7 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
         }
         if mode == "verify" || root.join("terrain-shared.sqlite3").exists() {
             let report = verify_distribution(root)?;
-            let audit = audit_saved(root, &inputs, &mut dem)?;
+            let audit = saved_identity::verify(&s, &job, &inputs, root)?;
             let seams = verify_seams(root)?;
             let result = json!({"integers":report,"saved_dem":audit,"seams":seams});
             fs::write(
@@ -3748,27 +4012,7 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
             ensure!(missing == 0, "粗品質の点が細品質に含まれていません: z{z}");
         }
         timed(root, "pack", || pack(&s, &job, &inputs, root, &window))?;
-        let seams = verify_seams(root)?;
-        fs::write(root.join("seams.json"), serde_json::to_vec_pretty(&seams)?)?;
-        let saved_audit = timed(root, "verify-saved", || {
-            audit_saved(root, &inputs, &mut dem)
-        })?;
-        fs::write(
-            root.join("saved-audit.json"),
-            serde_json::to_vec_pretty(&saved_audit)?,
-        )?;
-        let report = verify_distribution(root)?;
-        fs::write(
-            root.join("verify.json"),
-            serde_json::to_vec_pretty(&report)?,
-        )?;
-        let verification = json!({"engine_sha256":natural_inventory::hash_file(&std::env::current_exe()?)?,"generation_id":job["generation_id"],"window":window,"integer_roundtrip":report,"saved_dem":saved_audit,"same_quality_seams":seams,"minimum_angle_degrees":10,"support_certified":true});
-        finalize(root, &window, &verification)?;
-        progress(
-            root,
-            json!({"stage":"complete","scope":if window.is_empty(){"national"}else{"window-test"},"seconds":started.elapsed().as_secs_f64(),"complete":true,"national_complete":window.is_empty(),"distributable":true,"verification":verification}),
-        )?;
-        Ok(())
+        finalize_saved_checkpoint(&s, &job, &inputs, root, &window)
     })();
     if let Err(e) = &result {
         let _ = natural_inventory::progress(
@@ -4164,6 +4408,29 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn batched_dem_hits_survive_new_tile_admission() {
+        let mut dem = Dem {
+            root: PathBuf::new(),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        for x in 0..3 {
+            dem.insert_cached((x, 0), Arc::new(vec![x as f64]), 3);
+        }
+        let input = |x| Input {
+            x,
+            y: 0,
+            sha: String::new(),
+        };
+        let oldest = dem.cache[&(0, 0)].clone();
+        dem.touch_cached(&[input(0), input(0), input(2)]);
+        dem.insert_cached((3, 0), Arc::new(vec![3.]), 3);
+        assert!(Arc::ptr_eq(&oldest, &dem.cache[&(0, 0)]));
+        assert!(!dem.cache.contains_key(&(1, 0)));
+        assert_eq!(dem.order.len(), 3);
+        assert_eq!(dem.cache.len(), 3);
+    }
+    #[test]
     fn grouped_dem_requests_keep_order_share_pixels_and_check_hashes() -> Result<()> {
         let root = temporary();
         fixture(&root)?;
@@ -4253,6 +4520,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn completed_level_export_is_read_only_resumable_and_matches_normal_packing() -> Result<()> {
+        let root = temporary();
+        fixture(&root)?;
+        let output = root.join("selected");
+        assert!(pack_completed(&root, &output, &[12, 13]).is_err());
+        assert!(!output.exists());
+        execute(&root, 4096, "run", vec![14500, 6400, 14503, 6401])?;
+        let source = Store::open_read_only(&root.join("work.sqlite3"), 4096)?;
+        assert!(source.db.execute("CREATE TABLE forbidden(x)", []).is_err());
+        let epochs = [source.epoch(12)?, source.epoch(13)?];
+        pack_completed(&root, &output, &[12, 13])?;
+        let read = |path: PathBuf| -> Result<Vec<(i64, i64, i64, String, Vec<u8>)>> {
+            let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Ok(c.prepare(
+                "SELECT z,x,y,xyz_sha256,payload FROM tiles WHERE z IN(12,13) ORDER BY z,y,x",
+            )?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        assert_eq!(
+            read(distribution_path(&root))?,
+            read(distribution_path(&output))?
+        );
+        assert_eq!(epochs, [source.epoch(12)?, source.epoch(13)?]);
+        pack_completed(&root, &output, &[12, 13])?;
+        assert!(pack_completed(&root, &output, &[13]).is_err());
+        assert!(!output.join("work.sqlite3").exists());
+        let raw: String = Connection::open(distribution_path(&output))?.query_row(
+            "SELECT value FROM metadata WHERE key='levels'",
+            [],
+            |r| r.get(0),
+        )?;
+        let levels: Value = serde_json::from_str(&raw)?;
+        assert_eq!(levels.as_array().unwrap().len(), 2);
+        drop(source);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn all_levels_roundtrip_and_resume() -> Result<()> {
         let root = temporary();
         fixture(&root)?;
@@ -4262,8 +4571,72 @@ mod tests {
         assert_eq!(first["tiles"], 9);
         assert!(verify_seams(&root)?["samples"].as_u64().unwrap() > 0);
         assert!(first["maximum_dependency_tiles"].as_u64().unwrap() <= 3);
+        let (s, job, inputs) = initialize(&root, 4096, &w)?;
+        let mut dem = Dem {
+            root: job["identity"]["cache"].as_str().unwrap().into(),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        // 小さいfixtureでは従来の全画素監査とも照合する。
+        assert_eq!(
+            audit_saved(&root, &inputs, &mut dem)?["all_valid_pixels"],
+            true
+        );
+        let inherited = saved_identity::verify(&s, &job, &inputs, &root)?;
+        assert_eq!(inherited["newly_tested_pixels"], 0);
+        assert!(inherited["reused_tiles"].as_u64().unwrap() > 0);
+        s.db.execute_batch("SAVEPOINT stale_test")?;
+        s.bump(12)?;
+        assert!(saved_identity::verify(&s, &job, &inputs, &root).is_err());
+        s.db.execute_batch("ROLLBACK TO stale_test;RELEASE stale_test")?;
+        let mut wrong_job = job.clone();
+        wrong_job["generation_id"] = json!("wrong-generation");
+        assert!(saved_identity::verify(&s, &wrong_job, &inputs, &root).is_err());
+        let c = Connection::open(distribution_path(&root))?;
+        let key: Key = c.query_row("SELECT z,x,y FROM tiles WHERE z=13 LIMIT 1", [], |r| {
+            Ok(Key(r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let mut wrong = restore(&c, key, &mut BTreeMap::new(), &mut BTreeSet::new())?;
+        wrong[0][2] += 1;
+        let local = wrong.clone();
+        c.execute_batch("BEGIN")?;
+        c.execute("UPDATE tiles SET origin_x=0,origin_y=0,payload=?1,xyz_sha256=?2,kind='NQC1',depth=0 WHERE z=?3 AND x=?4 AND y=?5",params![natural_codec::independent(&local)?,point_digest(&wrong),key.0,key.1,key.2])?;
+        c.execute(
+            "DELETE FROM parents WHERE z=? AND x=? AND y=?",
+            params![key.0, key.1, key.2],
+        )?;
+        // 自己整合した別の点集合を作っても生成監査の継承は拒否する。
+        c.execute_batch("COMMIT")?;
+        assert!(verify_distribution(&root).is_ok());
+        assert!(saved_identity::verify(&s, &job, &inputs, &root).is_err());
+        drop(c);
+        drop(s);
+        // この後の再開試験では正しいパックを復元する。
+        fs::remove_file(distribution_path(&root))?;
+        let (s, job, inputs) = initialize(&root, 4096, &w)?;
+        pack(&s, &job, &inputs, &root, &w)?;
+        drop(s);
+
         execute(&root, 4096, "run", w)?;
         assert_eq!(first, verify_distribution(&root)?);
+        fs::rename(
+            root.join("terrain-shared.sqlite3"),
+            root.join("terrain-shared.partial.sqlite3"),
+        )?;
+        fs::rename(root.join("cache"), root.join("cache-offline"))?;
+        execute(
+            &root,
+            4096,
+            "finalize-saved",
+            vec![14500, 6400, 14503, 6401],
+        )?;
+        fs::rename(root.join("cache-offline"), root.join("cache"))?;
+        let finalized: Value = serde_json::from_slice(&fs::read(root.join("saved-audit.json"))?)?;
+        assert_eq!(
+            finalized["method"],
+            "generation-audits-and-saved-field-identity-v1"
+        );
+        assert_eq!(finalized["dem_retested_after_packing"], false);
         let path = root.join("cache/14/14500/6400.png");
         let original = fs::read(&path)?;
         let mut changed = original.clone();
@@ -4985,6 +5358,88 @@ mod tests {
         s.set_active(13, id, false)?;
         proof.refresh_shared(&s)?;
         assert_eq!(proof.count(), 0);
+        drop(s);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn shape_reduction_forks_generation_keeps_finest_and_extends_existing_queue() -> Result<()> {
+        let root = temporary();
+        fixture(&root)?;
+        let (s, mut job, inputs) = initialize(&root, 8192, &[14500, 6400, 14503, 6401])?;
+        let b = rect(&inputs[0]);
+        let q = quant([b[0] + STEP * 50., b[1] + STEP * 50., 0.])?;
+        s.insert(13, q, false)?;
+        let id: i64 = s.db.query_row(
+            "SELECT id FROM points WHERE x=? AND y=?",
+            params![q[0], q[1]],
+            |r| r.get(0),
+        )?;
+        s.db.execute("UPDATE points SET guard=2 WHERE id=?", [id])?;
+        s.db.execute(
+            "INSERT INTO feature_min_levels VALUES(?,6,'shape',100.)",
+            [id],
+        )?;
+        s.copy_level(13, 12)?;
+        done(&s, "seed-12", json!({}))?;
+        done(&s, "prune-queue-12", json!({"candidates":0,"workers":1}))?;
+        done(&s, "prune-12", json!({}))?;
+        s.db.execute_batch("CREATE TABLE prune_queue_before_locality_z12(x INTEGER)")?;
+        done(&s, "certify-13", json!({"epoch":s.epoch(13)?}))?;
+        done(
+            &s,
+            "shape-13",
+            json!({"epoch":s.epoch(13)?,"newSharpPeaks":0}),
+        )?;
+        job["settings"]["profile"] = json!(FIXED_PROFILE);
+        job["settings"]["generation"]["lod_feature_policy"] =
+            json!({"id":"level-extrema-and-peak-guard-v2"});
+        fs::write(root.join("job.json"), serde_json::to_vec(&job)?)?;
+        let output = root.join("reduced");
+        reduction::prepare_shape_reduction(&root, &output)?;
+        assert!(reduction::prepare_shape_reduction(&root, &output).is_err());
+        let next: Value = serde_json::from_slice(&fs::read(output.join("job.json"))?)?;
+        assert_ne!(next["generation_id"], job["generation_id"]);
+        assert_eq!(next["ready_to_generate"], false);
+        let n = Store::open(&output.join("work.sqlite3"), 8192)?;
+        assert_eq!(s.epoch(13)?, n.epoch(13)?);
+        assert_eq!(
+            s.db.query_row(
+                "SELECT min_z FROM feature_min_levels WHERE id=?",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            6
+        );
+        assert_eq!(
+            n.db.query_row(
+                "SELECT min_z FROM feature_min_levels WHERE id=?",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            13
+        );
+        assert!(state(&n, "prune-12")?.is_none());
+        assert_eq!(
+            n.db.query_row(
+                "SELECT count(*) FROM prune_queue WHERE z=12 AND id=?",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        n.set_active(13, id, false)?;
+        reduction::sync_coarse_supports(&n, 12, 13)?;
+        assert_eq!(
+            n.db.query_row(
+                "SELECT count(*) FROM active WHERE z=12 AND id=?",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        reduction::sync_coarse_supports(&n, 12, 13)?;
+        drop(n);
         drop(s);
         fs::remove_dir_all(root)?;
         Ok(())

@@ -13,7 +13,7 @@ STAGE_NAMES = {
  'certify-repair':'誤差検証の修復', 'certify-pages':'領域別の誤差検証',
  'pack':'タイルの格納', 'seed-fixed-features':'固定特徴点の準備',
  'seed-fixed-reference':'参照点の準備', 'seed-global':'初期制御点の準備',
- 'fit-verify-seed':'初期制御点の検証', 'verify-saved-dem':'保存済み標高の検証',
+ 'fit-verify-seed':'初期制御点の検証', 'verify-saved-dem':'保存済み標高の検証', 'verify-saved-identity':'保存曲面の同一性検証',
  'initialized':'初期化', 'prepared':'準備完了', 'paused-error':'停止・エラー',
 }
 
@@ -70,9 +70,10 @@ def duration(seconds):
 
 def current_detail(progress, stamp, previous, now):
  pruning=progress.get('stage')=='prune-parallel'
- unit='候補/秒' if pruning else '領域/秒'
- noun='候補' if pruning else '領域'
- count_unit='点' if pruning else '件'
+ tiles=progress.get('stage')=='verify-saved-identity'
+ unit='候補/秒' if pruning else ('タイル/秒' if tiles else '領域/秒')
+ noun='候補' if pruning else ('タイル' if tiles else '領域')
+ count_unit='点' if pruning else ('タイル' if tiles else '件')
  done=progress.get('done',progress.get('input'))
  total=progress.get('total',progress.get('inputs'))
  known=isinstance(done,(int,float)) and isinstance(total,(int,float)) and total>0

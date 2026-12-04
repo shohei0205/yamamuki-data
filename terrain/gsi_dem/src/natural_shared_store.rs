@@ -188,6 +188,18 @@ impl Store {
     pub fn certificate_stats(&self) -> serde_json::Value {
         self.certificates.stats()
     }
+    /// 完了したレベルの参照用。作業中DBのスキーマ・本文は変更しない。
+    pub fn open_read_only(path: &Path, limit: usize) -> Result<Self> {
+        ensure!(limit >= 16, "診断用の局所点数予算は16以上です");
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(30))?;
+        Ok(Self {
+            db,
+            limit,
+            point_cache: RefCell::new(None),
+            certificates: Arc::new(certificates::Certificates::new()),
+        })
+    }
     pub fn open(path: &Path, limit: usize) -> Result<Self> {
         ensure!(limit >= 16, "診断用の局所点数予算は16以上です");
         let db = Connection::open(path)?;

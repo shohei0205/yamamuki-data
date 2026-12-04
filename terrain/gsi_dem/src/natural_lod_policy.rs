@@ -30,8 +30,8 @@ pub fn policy(z: i64) -> Policy {
 }
 pub fn descriptor() -> Value {
     json!({
-        "id":"level-extrema-and-peak-guard-v2",
-        "broadShapeAnchor":{"cellPixels":256,"minimumReliefMetres":78.125,"minimumLevel":6},
+        "id":"level-extrema-and-peak-guard-v3",
+        "broadShapeAnchor":{"cellPixels":256,"minimumReliefMetres":78.125,"minimumLevel":13,"coarseRetention":"quality-tests-only"},
         "levels":(6..=13).map(|z| {
             let p=policy(z);
             let nominal=yamamuki_terrain::sqlite::LEVELS.iter().find(|v|v.0 as i64==z).unwrap().1;
