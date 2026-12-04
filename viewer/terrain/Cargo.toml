@@ -1,0 +1,34 @@
+[package]
+name = "yamamuki-terrain-view"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# 実機GPUによる描画検査はローカルで明示実行する。通常CIはCPU検査のみ。
+gpu-tests = []
+
+[dependencies]
+anyhow = "1"
+eframe = { version="0.31.1", default-features=false, features=["wgpu","default_fonts","x11","wayland"] }
+wgpu = { version="24", default-features=false }
+glam = "0.30"
+bytemuck = {version="1",features=["derive"]}
+serde_json = {version="1",features=["float_roundtrip"]}
+serde = {version="1",features=["derive"]}
+png = "0.18"
+rusqlite = { version="0.37", features=["bundled"] }
+zstd = "0.13"
+yamamuki-terrain = {path="../../terrain/common"}
+yamamuki-data-sqlite = {path="../../surface/common"}
+
+[dev-dependencies]
+sha2 = "0.10"
+naga = {version="24",features=["wgsl-in"]}
+pollster = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+wgpu = {version="24",default-features=false,features=["dx12"]}
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = {version="24",default-features=false,features=["metal"]}

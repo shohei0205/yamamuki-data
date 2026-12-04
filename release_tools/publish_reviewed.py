@@ -117,16 +117,17 @@ def publish_candidate(target, sha256="", reason="", *, preview=False):
         return
     repo = os.environ["GH_REPO"]
     manifest_name = "manifest.json"
-    receipts = re.findall(r"<!-- yamamuki-data:surface-draft:v1 (.+?) -->", release.get("body") or "")
+    receipts = re.findall(r"<!-- yamamuki-data:(surface|terrain)-draft:v1 (.+?) -->", release.get("body") or "")
     if receipts:
         if len(receipts) != 1:
-            raise ValueError("地表の加工・検査記録を一意に特定できません")
-        receipt_info = json.loads(receipts[0])
+            raise ValueError("SQLiteの加工・検査記録を一意に特定できません")
+        receipt_kind, receipt_json = receipts[0]
+        receipt_info = json.loads(receipt_json)
         if not isinstance(receipt_info, dict):
-            raise ValueError("地表の加工・検査記録が不正です")
+            raise ValueError("SQLiteの加工・検査記録が不正です")
         manifest_name = receipt_info.get("manifestName", "manifest.json")
         if not isinstance(manifest_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json", manifest_name):
-            raise ValueError("地表のmanifestファイル名が不正です")
+            raise ValueError("SQLiteのmanifestファイル名が不正です")
     with tempfile.TemporaryDirectory() as temporary:
         subprocess.run(["gh", "release", "download", release["tag_name"], "--repo", repo,
                         "--pattern", manifest_name, "--dir", temporary], check=True)
@@ -139,26 +140,32 @@ def publish_candidate(target, sha256="", reason="", *, preview=False):
         return
     if manifest.get("dataSchemaFormat") != "yamamuki-sqlite" or manifest.get("schemaVersion") != 6:
         raise ValueError("未対応のデータ形式です")
-    matches = re.findall(r"<!-- yamamuki-data:surface-draft:v1 (.+?) -->", release.get("body") or "")
+    matches = re.findall(r"<!-- yamamuki-data:(surface|terrain)-draft:v1 (.+?) -->", release.get("body") or "")
     if len(matches) != 1:
-        raise ValueError("地表の加工・検査記録がありません")
-    receipt = json.loads(matches[0])
+        raise ValueError("SQLiteの加工・検査記録がありません")
+    kind, receipt_json = matches[0]
+    receipt = json.loads(receipt_json)
+    datasets = manifest.get("datasets")
+    if (not isinstance(datasets, list) or len(datasets) != 1
+            or not isinstance(datasets[0], dict) or datasets[0].get("kind") != kind):
+        raise ValueError("SQLiteの検査記録とmanifestのデータ種別が一致しません")
     if not isinstance(receipt, dict):
-        raise ValueError("地表の加工・検査記録が不正です")
+        raise ValueError("SQLiteの加工・検査記録が不正です")
     dataset, package = receipt.get("dataset"), receipt.get("package")
     if (not isinstance(dataset, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", dataset)
             or not isinstance(package, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", package)):
-        raise ValueError("地表の配布設定の名前が不正です")
+        raise ValueError("SQLiteの配布設定の名前が不正です")
     checksum = sha256.strip() or receipt.get("sha256")
     commit = receipt.get("targetCommit")
     if (not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum)
             or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit)
             or checksum != manifest.get("sha256")):
-        raise ValueError("地表のSHA-256またはコミットが一致しません")
+        raise ValueError("SQLiteのSHA-256またはコミットが一致しません")
     environment = os.environ.copy()
     environment["GITHUB_REPOSITORY"] = repo
     subprocess.run([
         "pwsh", "-NoProfile", "-File", str(ROOT / "surface/scripts/publish_release.ps1"),
+        "-Kind", kind,
         "-Dataset", dataset, "-Package", package,
         "-Operation", "Preview" if preview else "Formalize",
         "-Tag", release["tag_name"], "-Sha256", checksum, "-TargetCommit", commit,
