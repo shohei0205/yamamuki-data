@@ -120,6 +120,10 @@ try {
     if ($Kind -eq 'terrain') {
         # 加工Actionによる識別子確定後の状態をRustで用意する。元の全国SQLiteは変更しない。
         $suffix = if ($IsWindows) { '.exe' } else { '' }
+        # クリーンなCIでも、識別子の変更より先に共通CLIを用意する。
+        $surfaceManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'Cargo.toml'
+        $surfaceTarget = Join-Path (Split-Path $PSScriptRoot -Parent) 'target'
+        & cargo build --locked --release --manifest-path $surfaceManifest --target-dir $surfaceTarget --bin surface-tool
         $identityTool = Join-Path (Split-Path $PSScriptRoot -Parent) "target/release/surface-tool$suffix"
         $testSource = Join-Path $testRoot 'source-with-release-identifier.sqlite3'
         & $identityTool set-data-version $Database $testSource '20261112T000000Z-12345-1'
