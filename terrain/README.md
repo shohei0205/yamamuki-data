@@ -80,3 +80,7 @@ cargo run --release --locked --manifest-path terrain/Cargo.toml -p terrain-tool 
 通常生成も、小さくなるタイルに大きなRiceブロック＋Zstandardを採用する。本文が増える場合はNQC1・NDC1を維持する。形式の詳細は[地形SQLite形式](formats/sqlite.md#nqz1ndz1大きなriceブロックzstandard)を参照する。
 
 圧縮候補の比較は `cargo run --release --locked --manifest-path terrain/Cargo.toml -p yamamuki-terrain --example codec_probe -- <SQLite> 1000` で実行できる。入力にはNQC1・NDC1を収録したSQLiteを指定する。全域から一定間隔で約1,000タイルを抽出し、全XYZを照合して容量・復号時間を比較する。
+
+## 提供範囲と言語
+
+共通の [metadata](../formats/metadata.md) に従い、実際の収録タイルから `coverage.geometry` と `coverage.finest.geometry` を生成する。全体は全 LOD の和集合、最も精細な範囲は収録タイルがある最大の `z` の範囲とする。分割後も各ファイルのタイルから再計算し、国・地域や言語の指定は保持する。GSI 地形の対象地域は `JP` とし、文字列を含まないため `language` は省略する。

@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+from points.json_format import pretty_json
 import os
 from pathlib import Path
 import re
@@ -38,7 +39,7 @@ def run_tool(tool, *args):
 
 
 def write_json(path, document):
-    path.write_text(json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    path.write_text(pretty_json(document, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def patch_release(release, fields, repo, directory):

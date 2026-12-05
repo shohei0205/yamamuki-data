@@ -65,6 +65,7 @@ pub fn copy_levels(destination: &mut Connection, input: &Path, zooms: &[u32]) ->
         }
     }
     ensure!(count > 0, "選択範囲に地形タイルがありません");
+    yamamuki_data_sqlite::recompute_terrain_coverage(&tx, dataset)?;
     tx.commit()?;
     let path = destination.path().context("出力先のパスがありません")?;
     Database::open(Path::new(path))?.validate_all()?;

@@ -6,6 +6,7 @@
 use yamamuki_terrain_view::direct_material::Interpolation;
 mod appearance;
 mod boundaries;
+mod coverage;
 mod diagnostics;
 mod graphics_settings;
 mod lod_fade;
@@ -202,6 +203,8 @@ struct Viewer {
     show_online_map: bool,
     points: Option<Arc<Points>>,
     show_point_markers: bool,
+    point_coverage_visibility: coverage::Visibility,
+    coverage_fit: Option<[[f64; 2]; 2]>,
     client: reqwest::blocking::Client,
     boundaries: Arc<boundaries::BoundaryCache>,
     location_job: Option<mpsc::Receiver<Result<Vec<boundaries::Location>>>>,
@@ -252,15 +255,20 @@ impl Viewer {
                 self.surface_palette = surface_palette::Palette::default();
                 for surface in &mut self.surfaces {
                     surface.palette = self.surface_palette;
+                    surface.reset_coverage_visibility();
                 }
             }
             SettingsSection::Terrain => {
+                if let Some(info) = &mut self.terrain_info {
+                    info.reset_coverage_visibility();
+                }
                 if let Some(terrain) = &mut self.terrain {
                     terrain.reset_display_settings();
                 }
             }
             SettingsSection::Points => {
                 self.show_point_names = false;
+                self.point_coverage_visibility = Default::default();
                 self.mark_view = None;
             }
             SettingsSection::Observer => {
@@ -269,6 +277,53 @@ impl Viewer {
                     observer.fov = 45f64.to_radians();
                 }
             }
+        }
+    }
+
+    fn coverage_settings(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.strong("提供範囲");
+        match self.settings_section {
+            SettingsSection::Surface => {
+                if self.surfaces.is_empty() {
+                    ui.label("地表SQLiteを開くと範囲を確認できます。");
+                }
+                for surface in &mut self.surfaces {
+                    if let Some(bounds) = surface.coverage_menu(ui) {
+                        self.coverage_fit = Some(bounds);
+                    }
+                }
+            }
+            SettingsSection::Terrain => {
+                if let Some(terrain) = &mut self.terrain_info {
+                    if let Some(bounds) = terrain.coverage_menu(ui) {
+                        self.coverage_fit = Some(bounds);
+                    }
+                } else {
+                    ui.label("地形SQLiteを開くと範囲を確認できます。");
+                }
+            }
+            SettingsSection::Points => {
+                if let Some(points) = &self.points {
+                    let name = self
+                        .source
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_else(|| "地点".into());
+                    if let Some(bounds) =
+                        points
+                            .info
+                            .coverage
+                            .menu(ui, &mut self.point_coverage_visibility, &name)
+                    {
+                        self.coverage_fit = Some(bounds);
+                    }
+                } else {
+                    ui.label("地点ファイルを開くと範囲を確認できます。");
+                }
+            }
+            _ => {}
         }
     }
 
@@ -409,6 +464,9 @@ impl Viewer {
                         }
                     }
                 }
+                if matches!(self.settings_section, SettingsSection::Surface | SettingsSection::Terrain | SettingsSection::Points) {
+                    self.coverage_settings(ui);
+                }
             });
         self.settings_open = open;
     }
@@ -481,6 +539,8 @@ impl Viewer {
             detail: point_detail::Detail::default(),
             points: None,
             show_point_markers: true,
+            point_coverage_visibility: coverage::Visibility::default(),
+            coverage_fit: None,
             list: point_list::PointList::default(),
             layer_list_height: None,
             selected: None,
@@ -711,6 +771,7 @@ impl Viewer {
             Ok(OpenedFile::Points(points)) => {
                 self.source = Some(path);
                 self.show_point_markers = true;
+                self.point_coverage_visibility = coverage::Visibility::default();
                 self.show_point_file_info = false;
                 self.list.reset(&points);
                 let points = Arc::new(points);
@@ -2123,6 +2184,10 @@ impl eframe::App for Viewer {
                 for surface in &mut self.surfaces {
                     surface.fit_view(&mut self.view, rect);
                 }
+                if let Some(bounds) = self.coverage_fit.take() {
+                    self.leave_observer();
+                    self.view.fit(rect, bounds);
+                }
                 if (!self.show_terrain || self.terrain.is_none())
                     && self.flat_terrain.is_none()
                     && self.flat_loading.is_none()
@@ -2391,6 +2456,21 @@ impl eframe::App for Viewer {
                 } else {
                     self.paint_base(ui, &painter, rect, self.view, dragging, frame.wgpu_render_state(), 0, None)
                 };
+                let coverage_projection = self.active_terrain().map(|terrain| terrain.projection());
+                if let Some(terrain) = &self.terrain_info { terrain.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref()); }
+                // 範囲はデータの描画と独立して切り替えられる。
+                for surface in &self.surfaces {
+                    surface.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref());
+                }
+                if let Some(points) = &self.points {
+                    points.info.coverage.paint_on_map(
+                        &painter,
+                        rect,
+                        &self.view,
+                        &self.point_coverage_visibility,
+                        coverage_projection.as_ref(),
+                    );
+                }
                 let click_position = response.interact_pointer_pos().filter(|pos| {
                     !self.snapshot_frozen
                         && response.clicked()

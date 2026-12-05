@@ -300,3 +300,7 @@ $env:TERRAIN_IDENTITY_TEST_PREPARED = 'build/terrain/national/run'
 $env:TERRAIN_IDENTITY_TEST_TILE = '12,3658,1547'
 cargo test --locked --release --manifest-path terrain/gsi_dem/Cargo.toml --lib saved_tile_from_local_prepared_database -- --ignored --nocapture
 ```
+
+## 提供範囲と言語
+
+共通の [metadata](../../formats/metadata.md) に従い、実際の収録タイルから `coverage.geometry` と `coverage.finest.geometry` を生成する。全体は全 LOD の和集合、最も精細な範囲は収録タイルがある最大の `z` の範囲とする。分割後も各ファイルのタイルから再計算し、国・地域や言語の指定は保持する。GSI 地形の対象地域は `JP` とし、文字列を含まないため `language` は省略する。

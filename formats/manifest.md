@@ -10,6 +10,12 @@
 
 `format` の検査を有効にした検証ツールを使う。日時の前後関係・本体のサイズ・ハッシュ・件数・取得 URL と Release の一致は JSON Schema では照合できないため、公開処理で別途検証する。
 
+### JSON の整形
+
+配布 JSON は、定義済みのフィールドを各仕様書の項目表の順に、未定義の追加フィールドをその末尾の辞書順に並べる。配列の要素順は変えず、座標の組 `[経度, 緯度]` は1行にまとめる。フィールドの順序や空白に意味はなく、読み手はキー名で参照する。
+
+生成処理とビューワーは [共通の項目順](json-field-order.json) を使う。項目表の順を変える場合はこの定義も更新する。metadata・地点・補足の内部は、それぞれの仕様書の項目表に従う。
+
 ## 版について
 
 manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。データ本体の形式は `dataSchemaFormat`、版は `dataSchemaVersion` に記載し、manifest の版とは独立して管理する。
@@ -42,6 +48,7 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 | `uncompressedSizeBytes` | integer | 必須 | 展開後のデータ本体のバイト数。正の整数。SQLiteは `sizeBytes` と同じ値 | [版1] 追加 |
 | `dataTimestamp` | string | 必須 | manifest が指す配布データを生成した日時。UTC の ISO 8601（例: `2026-10-14T03:00:00Z`）。元データの編集日時・取得日時・Release の公開日時ではない | [版6] 追加 |
 | `metadata` | object | 必須 | データ本体の共通メタデータ。JSONは `metadata` をそのままコピーする。SQLiteはコンテナ仕様に従う。型・構造・制約は [metadata フォーマット](metadata.md) を参照。 | [版6] 追加 |
+| `coverageSource` | object | 任意 | 提供範囲を作成した根拠の記録。`kind` により構造が異なり、読み手は解釈する必要がない。範囲の判定には `metadata.coverage` を使う | [版6.3] 追加（Issue #99） |
 | `pointCount` | integer | 廃止 | 版5の地点件数（必須）。版6では `metadata.pointCount` に移動する | [版1] 元の項目を追加<br>[版5] `mountainCount` から改名<br>[版6] 直下の項目を廃止 |
 | `latestPointTimestamp` | string または null | 廃止 | 版5の収録地点の最終編集日時の最大値（任意）。版6では `metadata.sources[].latestTimestamp` に移動する | [版3] 元の項目を追加<br>[版5] `latestMountainTimestamp` から改名し任意化<br>[版6] 直下の項目を廃止 |
 | `sourceTimestamp` | string | 廃止 | 版5以前の元データ全体の基準日時。版6では廃止。配布データの生成日時は `dataTimestamp` に記載する | [版1] 追加<br>[版5] 必須から任意に変更<br>[版6] 直下の項目を廃止 |
@@ -51,6 +58,15 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 | `supplementSources` | object | 廃止 | 版5の補足の出典一覧（任意）。版6では元データの出典とともに `metadata.sources` に統合する | [版5] 追加<br>[版6] 廃止 |
 
 地点データ版6では、地点 JSON の `metadata` を manifest の `metadata` にそのままコピーする。出典・タグ・件数・更新日時もこの object 内で保持する。地点用スキーマ `#/$defs/pointManifest` は `metadata.pointCount` を必須とし、その型と最小値は [共通 metadata スキーマ](../schemas/metadata-v1.schema.json) の正の整数の定義を使う。地点文書の構造は [地点データフォーマット](../points/formats/data.md) を参照する。
+
+### 提供範囲の作成根拠
+
+`coverageSource` は manifest 最上位の任意の補助情報で、取得元・ハッシュ・加工方法などを記録する。必須の共通構造は定めず、記録する項目は `kind` ごとに異なる。読み手はこの object や未知の `kind` を解釈せずに読み飛ばせる。国・地域と提供範囲の図形は、[共通 metadata](metadata.md#対象地域と提供範囲) の `metadata.coverage` を参照する。
+
+| `kind` | 現在記録している内容 |
+|---|---|
+| `geofabrik-poly` | Geofabrik の境界ファイルの URL・SHA-256・サイズ・取得日時と、追加抽出範囲 |
+| `jcg-concept-map-trace` | 海上保安庁の概念図の取得元・画像のハッシュ、保存したトレースと図形のハッシュ、位置合わせの係数・加工方法・出典 |
 
 ### 補足ファイル単体の配布
 
@@ -282,6 +298,10 @@ SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを�
 ```
 
 ## 変更履歴
+
+### 版6.3（2026-12-06）
+
+- 任意の `coverageSource` を文書化し、提供範囲の作成根拠をデータ種別ごとに記録する。範囲の判定には `metadata.coverage` を使い、読み手は `coverageSource` を解釈する必要がない。既存の版6スキーマで許可される追加項目のため、JSON の版は上げない（Issue #99）。
 
 ### 版6.2（2026-11-12）
 

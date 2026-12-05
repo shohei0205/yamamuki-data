@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+from points.json_format import pretty_json
 import logging
 import os
 from pathlib import Path
@@ -252,19 +253,19 @@ def write_site(catalog, histories):
     for target, contents in catalog.items():
         file = destination / target
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(json.dumps(contents, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        file.write_text(pretty_json(contents, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     for target, entries in histories.items():
         file = destination / target
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(json.dumps({"schemaVersion": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        file.write_text(pretty_json({"schemaVersion": 1, "entries": entries}, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     (destination / "catalog.json").write_text(
-        json.dumps({"schemaVersion": 1, "manifests": catalog, "histories": histories}, ensure_ascii=False, indent=2) + "\n",
+        pretty_json({"schemaVersion": 1, "manifests": catalog, "histories": histories}, ensure_ascii=False) + "\n",
         encoding="utf-8", newline="\n")
     points_directory = destination / "points"
     points_directory.mkdir(exist_ok=True)
     for channel, filename in (("stable", "catalog.json"), ("dev", "catalog-dev.json")):
         (points_directory / filename).write_text(
-            json.dumps(points_catalog(catalog, channel), ensure_ascii=False, indent=2) + "\n",
+            pretty_json(points_catalog(catalog, channel), ensure_ascii=False) + "\n",
             encoding="utf-8", newline="\n")
     (destination / ".nojekyll").write_text("", encoding="utf-8")
 

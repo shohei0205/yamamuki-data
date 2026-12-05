@@ -1,0 +1,119 @@
+{
+  "input": {
+    "aExtra": 1,
+    "dataSchemaFormat": "yamamuki-sqlite",
+    "dataSchemaVersion": 1,
+    "datasets": [
+      {
+        "dataVersion": "1",
+        "formatVersion": 1,
+        "id": "sample",
+        "kind": "surface",
+        "metadata": {
+          "coverage": {
+            "regions": [
+              "JP"
+            ]
+          }
+        },
+        "title": "地表"
+      }
+    ],
+    "downloadUrl": "https://example.com/data",
+    "fileName": "data.sqlite3",
+    "metadata": {
+      "aUnknown": {
+        "a": 2,
+        "z": 1
+      },
+      "authors": [
+        {
+          "name": "作者",
+          "role": "加工",
+          "url": "https://example.com"
+        }
+      ],
+      "coverage": {
+        "finest": {
+          "geometry": {
+            "coordinates": [
+              [
+                [
+                  122,
+                  24
+                ],
+                [
+                  123,
+                  24
+                ],
+                [
+                  123,
+                  25
+                ],
+                [
+                  122,
+                  24
+                ]
+              ]
+            ],
+            "type": "Polygon"
+          }
+        },
+        "geometry": {
+          "coordinates": [
+            [
+              [
+                122,
+                24
+              ],
+              [
+                123,
+                24
+              ],
+              [
+                123,
+                25
+              ],
+              [
+                122,
+                24
+              ]
+            ]
+          ],
+          "type": "Polygon"
+        },
+        "regions": [
+          "JP",
+          "KR"
+        ]
+      },
+      "language": "ja",
+      "pointCount": 1,
+      "sources": [
+        {
+          "aExtra": 1,
+          "attribution": "表示",
+          "changes": "加工",
+          "latestTimestamp": null,
+          "license": "ODbL",
+          "name": "出典",
+          "source": "https://example.com",
+          "zExtra": 2
+        }
+      ],
+      "tags": [
+        {
+          "name": "タグ",
+          "nameReading": "たぐ"
+        }
+      ],
+      "zUnknown": 3
+    },
+    "name": "地表",
+    "schemaFormat": "yamamuki-manifest",
+    "schemaVersion": 6,
+    "version": "1",
+    "zExtra": 2
+  },
+  "expected": "{\n  \"schemaFormat\": \"yamamuki-manifest\",\n  \"schemaVersion\": 6,\n  \"dataSchemaFormat\": \"yamamuki-sqlite\",\n  \"dataSchemaVersion\": 1,\n  \"name\": \"地表\",\n  \"version\": \"1\",\n  \"downloadUrl\": \"https://example.com/data\",\n  \"fileName\": \"data.sqlite3\",\n  \"metadata\": {\n    \"sources\": [\n      {\n        \"name\": \"出典\",\n        \"source\": \"https://example.com\",\n        \"license\": \"ODbL\",\n        \"attribution\": \"表示\",\n        \"changes\": \"加工\",\n        \"latestTimestamp\": null,\n        \"aExtra\": 1,\n        \"zExtra\": 2\n      }\n    ],\n    \"tags\": [\n      {\n        \"name\": \"タグ\",\n        \"nameReading\": \"たぐ\"\n      }\n    ],\n    \"pointCount\": 1,\n    \"coverage\": {\n      \"regions\": [\n        \"JP\",\n        \"KR\"\n      ],\n      \"geometry\": {\n        \"type\": \"Polygon\",\n        \"coordinates\": [\n          [\n            [122, 24],\n            [123, 24],\n            [123, 25],\n            [122, 24]\n          ]\n        ]\n      },\n      \"finest\": {\n        \"geometry\": {\n          \"type\": \"Polygon\",\n          \"coordinates\": [\n            [\n              [122, 24],\n              [123, 24],\n              [123, 25],\n              [122, 24]\n            ]\n          ]\n        }\n      }\n    },\n    \"language\": \"ja\",\n    \"authors\": [\n      {\n        \"name\": \"作者\",\n        \"role\": \"加工\",\n        \"url\": \"https://example.com\"\n      }\n    ],\n    \"aUnknown\": {\n      \"a\": 2,\n      \"z\": 1\n    },\n    \"zUnknown\": 3\n  },\n  \"aExtra\": 1,\n  \"datasets\": [\n    {\n      \"id\": \"sample\",\n      \"kind\": \"surface\",\n      \"title\": \"地表\",\n      \"dataVersion\": \"1\",\n      \"formatVersion\": 1,\n      \"metadata\": {\n        \"coverage\": {\n          \"regions\": [\n            \"JP\"\n          ]\n        }\n      }\n    }\n  ],\n  \"zExtra\": 2\n}"
+}
