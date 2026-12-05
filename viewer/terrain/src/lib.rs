@@ -1786,6 +1786,70 @@ impl Projection {
             rect.center().y - (d.dot(up) * scale) as f32,
         ))
     }
+    /// 地理的な境界を球面と透視投影に沿う短い線分へ分ける。
+    pub fn boundary_segments(&self, rect: egui::Rect, edge: [[f64; 2]; 2]) -> Vec<[egui::Pos2; 2]> {
+        fn split(
+            projection: &Projection,
+            rect: egui::Rect,
+            [a, b]: [[f64; 2]; 2],
+            depth: u32,
+            output: &mut Vec<[egui::Pos2; 2]>,
+        ) {
+            let middle = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let samples = [a, middle, b].map(|p| projection.screen(rect, p, 0.));
+            let span = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+            if let [Some(start), Some(mid), Some(end)] = samples {
+                // 中点の位置だけでなく、長い地理的な辺も先に分ける。
+                let delta = end - start;
+                let t = if delta.length_sq() > 0. {
+                    ((mid - start).dot(delta) / delta.length_sq()).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let error = mid.distance(start + delta * t);
+                if depth >= 20 || (span <= 1. / 128. && error <= 0.25) {
+                    output.push([start, end]);
+                    return;
+                }
+            } else {
+                if depth >= 20 {
+                    return;
+                }
+                if samples.iter().all(Option::is_none) && span <= 1. / 128. {
+                    if projection.camera.globe {
+                        let camera = &projection.camera;
+                        let eye = camera.back() * camera.distance + glam::DVec3::Y * camera.height;
+                        let hidden = [a, middle, b].into_iter().all(|world| {
+                            let point = globe::local(
+                                camera.center,
+                                world.map(|v| v * shared_data::WORLD),
+                                0.,
+                            );
+                            (point + glam::DVec3::Y * globe::RADIUS).dot(eye - point) < 0.
+                        });
+                        if hidden {
+                            return;
+                        }
+                    }
+                    let bounds = [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                    ];
+                    if !projection.tile_visible(bounds) {
+                        return;
+                    }
+                }
+            }
+            split(projection, rect, [a, middle], depth + 1, output);
+            split(projection, rect, [middle, b], depth + 1, output);
+        }
+        let mut output = Vec::new();
+        split(self, rect, edge, 0, &mut output);
+        output
+    }
+
     /// 詳細画像は、供給元の最大画素密度より狭い領域へ縮めない。
     pub fn near_material_bounds(&self, minimum_span: f64) -> [f64; 4] {
         let c = &self.camera;
@@ -3055,6 +3119,91 @@ mod notification_tests {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+    #[test]
+    fn coverage_boundary_follows_globe_instead_of_endpoint_chord() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 900.));
+        let mut camera = selection::Camera {
+            globe: true,
+            ..Default::default()
+        };
+        let world = |lon, lat| selection::lonlat(lon, lat).map(|v| v / shared_data::WORLD);
+        camera.set_map_view(world(130., 39.), 6., 0.4, 0.8, [1600., 900.]);
+        let projection = Projection { camera };
+        // ESA の全体範囲にある、朝鮮半島付近の長い緯線。
+        let edge = [
+            world(123.75, 40.97989806962013),
+            world(135., 40.97989806962013),
+        ];
+        let segments = projection.boundary_segments(rect, edge);
+        assert!(segments.len() > 1);
+        let distance = |p: egui::Pos2, [a, b]: [egui::Pos2; 2]| {
+            let d = b - a;
+            let t = if d.length_sq() > 0. {
+                ((p - a).dot(d) / d.length_sq()).clamp(0., 1.)
+            } else {
+                0.
+            };
+            p.distance(a + d * t)
+        };
+        let chord = edge.map(|p| projection.screen(rect, p, 0.).unwrap());
+        let mut maximum_old_error = 0_f32;
+        for step in 0..=256 {
+            let t = step as f64 / 256.;
+            let world = [edge[0][0] * (1. - t) + edge[1][0] * t, edge[0][1]];
+            let point = projection.screen(rect, world, 0.).unwrap();
+            maximum_old_error = maximum_old_error.max(distance(point, chord));
+            let error = segments
+                .iter()
+                .map(|&segment| distance(point, segment))
+                .fold(f32::INFINITY, f32::min);
+            assert!(error < 0.5, "境界が地理座標から {error}px ずれた");
+        }
+        assert!(
+            maximum_old_error > 1.,
+            "旧描画でずれる境界を検証する: {maximum_old_error}px"
+        );
+    }
+
+    #[test]
+    fn coverage_finds_short_visible_part_of_long_edge_at_high_zoom() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.));
+        let mut camera = selection::Camera {
+            globe: true,
+            ..Default::default()
+        };
+        let world = |lon| selection::lonlat(lon, 40.97989806962013).map(|v| v / shared_data::WORLD);
+        camera.height = 0.;
+        camera.set_map_view(world(125.75), 18., 0.4, 0.8, [1200., 800.]);
+        let projection = Projection { camera };
+        let segments = projection.boundary_segments(rect, [world(123.75), world(135.)]);
+        assert!(segments.iter().flatten().any(|&point| rect.contains(point)));
+        assert!(segments.len() < 4096, "画面外の長い辺を無制限に細分しない");
+    }
+
+    #[test]
+    fn coverage_keeps_visible_middle_when_endpoints_are_behind_globe() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.));
+        let mut camera = selection::Camera {
+            globe: true,
+            ..Default::default()
+        };
+        let world = |lon| selection::lonlat(lon, 0.).map(|v| v / shared_data::WORLD);
+        camera.set_map_view(world(0.), 3., 0., 0., [1200., 800.]);
+        let projection = Projection { camera };
+        assert!(projection.screen(rect, world(-90.), 0.).is_none());
+        assert!(projection.screen(rect, world(90.), 0.).is_none());
+        assert!(
+            !projection
+                .boundary_segments(rect, [world(-90.), world(90.)])
+                .is_empty()
+        );
+        assert!(
+            projection
+                .boundary_segments(rect, [world(170.), world(180.)])
+                .is_empty()
+        );
+    }
+
     #[test]
     fn observer_grab_keeps_ground_under_pointer_on_globe() {
         let origin = selection::lonlat(140.1, 36.2);

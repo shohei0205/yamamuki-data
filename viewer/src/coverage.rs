@@ -126,31 +126,31 @@ impl Coverage {
             }
             for ring in rings {
                 for edge in ring.windows(2) {
-                    let projected = |world| match projection {
-                        Some(projection) => projection.screen(rect, world, 0.),
-                        None => Some(view.screen(rect, world)),
+                    let segments = match projection {
+                        Some(projection) => projection.boundary_segments(rect, [edge[0], edge[1]]),
+                        None => vec![[view.screen(rect, edge[0]), view.screen(rect, edge[1])]],
                     };
-                    let (Some(a), Some(b)) = (projected(edge[0]), projected(edge[1])) else {
-                        continue;
-                    };
-                    if let Some(segment) = clip_segment(rect.expand(width + 2.), [a, b]) {
-                        // 背後に隠れた点を飛び越えて結ばず、画面内の線分だけを描く。
-                        if color == FINEST {
-                            painter.extend(egui::Shape::dashed_line(
-                                &segment,
-                                Stroke::new(width + 2., Color32::WHITE),
-                                8.,
-                                5.,
-                            ));
-                            painter.extend(egui::Shape::dashed_line(
-                                &segment,
-                                Stroke::new(width, color),
-                                8.,
-                                5.,
-                            ));
-                        } else {
-                            painter.line_segment(segment, Stroke::new(width + 2., Color32::WHITE));
-                            painter.line_segment(segment, Stroke::new(width, color));
+                    for [a, b] in segments {
+                        if let Some(segment) = clip_segment(rect.expand(width + 2.), [a, b]) {
+                            // 背後に隠れた点を飛び越えて結ばず、画面内の線分だけを描く。
+                            if color == FINEST {
+                                painter.extend(egui::Shape::dashed_line(
+                                    &segment,
+                                    Stroke::new(width + 2., Color32::WHITE),
+                                    8.,
+                                    5.,
+                                ));
+                                painter.extend(egui::Shape::dashed_line(
+                                    &segment,
+                                    Stroke::new(width, color),
+                                    8.,
+                                    5.,
+                                ));
+                            } else {
+                                painter
+                                    .line_segment(segment, Stroke::new(width + 2., Color32::WHITE));
+                                painter.line_segment(segment, Stroke::new(width, color));
+                            }
                         }
                     }
                 }
