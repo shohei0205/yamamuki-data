@@ -140,7 +140,6 @@ enum SettingsSection {
     Terrain,
     Points,
     Observer,
-    Coverage,
 }
 
 struct Viewer {
@@ -230,15 +229,6 @@ struct Viewer {
 impl Viewer {
     fn reset_settings_section(&mut self) {
         match self.settings_section {
-            SettingsSection::Coverage => {
-                self.point_coverage_visibility = Default::default();
-                for surface in &mut self.surfaces {
-                    surface.reset_coverage_visibility();
-                }
-                if let Some(terrain) = &mut self.terrain_info {
-                    terrain.reset_coverage_visibility();
-                }
-            }
             SettingsSection::Graphics => {
                 self.vsync = false;
                 self.haze = graphics_settings::Haze::default();
@@ -265,15 +255,20 @@ impl Viewer {
                 self.surface_palette = surface_palette::Palette::default();
                 for surface in &mut self.surfaces {
                     surface.palette = self.surface_palette;
+                    surface.reset_coverage_visibility();
                 }
             }
             SettingsSection::Terrain => {
+                if let Some(info) = &mut self.terrain_info {
+                    info.reset_coverage_visibility();
+                }
                 if let Some(terrain) = &mut self.terrain {
                     terrain.reset_display_settings();
                 }
             }
             SettingsSection::Points => {
                 self.show_point_names = false;
+                self.point_coverage_visibility = Default::default();
                 self.mark_view = None;
             }
             SettingsSection::Observer => {
@@ -286,38 +281,49 @@ impl Viewer {
     }
 
     fn coverage_settings(&mut self, ui: &mut egui::Ui) {
-        if let Some(points) = &self.points {
-            let name = self
-                .source
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_else(|| "地点".into());
-            if let Some(bounds) =
-                points
-                    .info
-                    .coverage
-                    .menu(ui, &mut self.point_coverage_visibility, &name)
-            {
-                self.coverage_fit = Some(bounds);
+        ui.separator();
+        ui.strong("提供範囲");
+        match self.settings_section {
+            SettingsSection::Surface => {
+                if self.surfaces.is_empty() {
+                    ui.label("地表SQLiteを開くと範囲を確認できます。");
+                }
+                for surface in &mut self.surfaces {
+                    if let Some(bounds) = surface.coverage_menu(ui) {
+                        self.coverage_fit = Some(bounds);
+                    }
+                }
             }
-        }
-        for surface in &mut self.surfaces {
-            if self.points.is_some() {
-                ui.separator();
+            SettingsSection::Terrain => {
+                if let Some(terrain) = &mut self.terrain_info {
+                    if let Some(bounds) = terrain.coverage_menu(ui) {
+                        self.coverage_fit = Some(bounds);
+                    }
+                } else {
+                    ui.label("地形SQLiteを開くと範囲を確認できます。");
+                }
             }
-            if let Some(bounds) = surface.coverage_menu(ui) {
-                self.coverage_fit = Some(bounds);
+            SettingsSection::Points => {
+                if let Some(points) = &self.points {
+                    let name = self
+                        .source
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_else(|| "地点".into());
+                    if let Some(bounds) =
+                        points
+                            .info
+                            .coverage
+                            .menu(ui, &mut self.point_coverage_visibility, &name)
+                    {
+                        self.coverage_fit = Some(bounds);
+                    }
+                } else {
+                    ui.label("地点ファイルを開くと範囲を確認できます。");
+                }
             }
-        }
-        if let Some(terrain) = &mut self.terrain_info {
-            ui.separator();
-            if let Some(bounds) = terrain.coverage_menu(ui) {
-                self.coverage_fit = Some(bounds);
-            }
-        }
-        if self.points.is_none() && self.surfaces.is_empty() && self.terrain_info.is_none() {
-            ui.label("地点・地表・地形ファイルを開くと範囲を確認できます");
+            _ => {}
         }
     }
 
@@ -339,7 +345,6 @@ impl Viewer {
                         (SettingsSection::Terrain, "地形"),
                         (SettingsSection::Points, "地点"),
                         (SettingsSection::Observer, "地点視点"),
-                        (SettingsSection::Coverage, "提供範囲"),
                     ] {
                         ui.selectable_value(&mut self.settings_section, section, label);
                     }
@@ -350,7 +355,6 @@ impl Viewer {
                 }
                 ui.add_space(6.);
                 match self.settings_section {
-                    SettingsSection::Coverage => self.coverage_settings(ui),
                     SettingsSection::Graphics => {
                         let changed = ui.checkbox(&mut self.haze.enabled, "霞を表示").changed();
                         let strength_changed = ui.add_enabled(self.haze.enabled,
@@ -459,6 +463,9 @@ impl Viewer {
                             ui.label("「選択地点から見る」または「選択座標から見る」で地点視点にすると設定できます。");
                         }
                     }
+                }
+                if matches!(self.settings_section, SettingsSection::Surface | SettingsSection::Terrain | SettingsSection::Points) {
+                    self.coverage_settings(ui);
                 }
             });
         self.settings_open = open;
