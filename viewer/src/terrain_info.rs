@@ -135,6 +135,10 @@ impl Info {
             data: None,
         }
     }
+    pub fn reset_coverage_visibility(&mut self) {
+        self.coverage_visibility = Default::default();
+    }
+
     pub fn coverage_menu(&mut self, ui: &mut egui::Ui) -> Option<[[f64; 2]; 2]> {
         match &self.coverage {
             Ok(coverage) => coverage.menu(

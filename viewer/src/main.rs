@@ -140,6 +140,7 @@ enum SettingsSection {
     Terrain,
     Points,
     Observer,
+    Coverage,
 }
 
 struct Viewer {
@@ -229,6 +230,15 @@ struct Viewer {
 impl Viewer {
     fn reset_settings_section(&mut self) {
         match self.settings_section {
+            SettingsSection::Coverage => {
+                self.point_coverage_visibility = Default::default();
+                for surface in &mut self.surfaces {
+                    surface.reset_coverage_visibility();
+                }
+                if let Some(terrain) = &mut self.terrain_info {
+                    terrain.reset_coverage_visibility();
+                }
+            }
             SettingsSection::Graphics => {
                 self.vsync = false;
                 self.haze = graphics_settings::Haze::default();
@@ -275,6 +285,42 @@ impl Viewer {
         }
     }
 
+    fn coverage_settings(&mut self, ui: &mut egui::Ui) {
+        if let Some(points) = &self.points {
+            let name = self
+                .source
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| "地点".into());
+            if let Some(bounds) =
+                points
+                    .info
+                    .coverage
+                    .menu(ui, &mut self.point_coverage_visibility, &name)
+            {
+                self.coverage_fit = Some(bounds);
+            }
+        }
+        for surface in &mut self.surfaces {
+            if self.points.is_some() {
+                ui.separator();
+            }
+            if let Some(bounds) = surface.coverage_menu(ui) {
+                self.coverage_fit = Some(bounds);
+            }
+        }
+        if let Some(terrain) = &mut self.terrain_info {
+            ui.separator();
+            if let Some(bounds) = terrain.coverage_menu(ui) {
+                self.coverage_fit = Some(bounds);
+            }
+        }
+        if self.points.is_none() && self.surfaces.is_empty() && self.terrain_info.is_none() {
+            ui.label("地点・地表・地形ファイルを開くと範囲を確認できます");
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("設定")
@@ -293,6 +339,7 @@ impl Viewer {
                         (SettingsSection::Terrain, "地形"),
                         (SettingsSection::Points, "地点"),
                         (SettingsSection::Observer, "地点視点"),
+                        (SettingsSection::Coverage, "提供範囲"),
                     ] {
                         ui.selectable_value(&mut self.settings_section, section, label);
                     }
@@ -303,6 +350,7 @@ impl Viewer {
                 }
                 ui.add_space(6.);
                 match self.settings_section {
+                    SettingsSection::Coverage => self.coverage_settings(ui),
                     SettingsSection::Graphics => {
                         let changed = ui.checkbox(&mut self.haze.enabled, "霞を表示").changed();
                         let strength_changed = ui.add_enabled(self.haze.enabled,
@@ -1774,43 +1822,6 @@ impl eframe::App for Viewer {
                     if ui.button("設定").clicked() {
                         self.settings_open = !self.settings_open;
                     }
-                    ui.menu_button("提供範囲", |ui| {
-                        if let Some(points) = &self.points {
-                            let name = self
-                                .source
-                                .as_ref()
-                                .and_then(|path| path.file_name())
-                                .map(|name| name.to_string_lossy())
-                                .unwrap_or_else(|| "地点".into());
-                            if let Some(bounds) = points.info.coverage.menu(
-                                ui,
-                                &mut self.point_coverage_visibility,
-                                &name,
-                            ) {
-                                self.coverage_fit = Some(bounds);
-                            }
-                        }
-                        for surface in &mut self.surfaces {
-                            if self.points.is_some() {
-                                ui.separator();
-                            }
-                            if let Some(bounds) = surface.coverage_menu(ui) {
-                                self.coverage_fit = Some(bounds);
-                            }
-                        }
-                        if let Some(terrain) = &mut self.terrain_info {
-                            ui.separator();
-                            if let Some(bounds) = terrain.coverage_menu(ui) {
-                                self.coverage_fit = Some(bounds);
-                            }
-                        }
-                        if self.points.is_none()
-                            && self.surfaces.is_empty()
-                            && self.terrain_info.is_none()
-                        {
-                            ui.label("地点・地表・地形ファイルを開くと範囲を確認できます");
-                        }
-                    });
                     ui.menu_button("スナップショット", |ui| {
                         if let Some(summary) = self.operation_menu_summary() {
                             ui.label(summary);
