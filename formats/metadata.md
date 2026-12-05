@@ -41,7 +41,7 @@ metadata の現行版は `1`。`metadata` 自体に `schemaFormat`・`schemaVers
 | `sources` | object の配列 | 任意 | 出典名を `name` に持つ出典情報の配列。元データと補足の出典を同じ一覧に保持する。各出典の構造は下表を参照 | [版1] 追加 |
 | `tags` | object の配列 | 任意 | タグ名を `name` に持つタグ情報の配列。各地点の `tags` 配列とは別の、文書全体で共有する情報 | [版1] 追加 |
 | `pointCount` | integer | 任意 | 収録地点の件数。1 以上の整数。地点 JSON の `points` の要素数と一致させる | [版1] 追加 |
-| `coverage` | object | 任意 | 対象の国・地域と提供範囲。地点・地表で共通の構造を使う | [版1.2] 追加（Issue #99） |
+| `coverage` | object | 任意 | 対象の国・地域と提供範囲。地点・地表・地形で共通の構造を使う | [版1.2] 追加（Issue #99） |
 | `language` | string | 任意 | 含まれる文字列の主な言語。BCP 47 の言語タグ（例: `ja`）。国・地域とは独立 | [版1.2] 追加（Issue #99） |
 | `authors` | object の配列 | 任意 | 配布データを編集・加工した主体の配列。元データの作者は `sources` に記載する。各要素の構造は下表を参照 | [版1.1] 追加（#91） |
 
@@ -53,7 +53,7 @@ metadata の現行版は `1`。`metadata` 自体に `schemaFormat`・`schemaVers
 |---|---|---|---|---|
 | `coverage.regions` | string の配列 | 任意 | 対象の国・地域の ISO 3166-1 alpha-2 コード。大文字2文字、1件以上、重複なし。複数国も指定できる | [版1.2] 追加（Issue #99） |
 | `coverage.geometry` | object | 任意 | 全体の提供範囲を表す GeoJSON Polygon / MultiPolygon | [版1.2] 追加（Issue #99） |
-| `coverage.finest` | object | 地表のみ任意 | 最も精細な LOD の範囲。指定する場合は全体の `geometry` も必要 | [版1.2] 追加（Issue #99） |
+| `coverage.finest` | object | 地表・地形で任意 | 最も精細な LOD の範囲。指定する場合は全体の `geometry` も必要 | [版1.2] 追加（Issue #99） |
 | `coverage.finest.geometry` | object | `finest` 内で必須 | 最も精細な LOD の提供範囲を表す GeoJSON Polygon / MultiPolygon。全体の提供範囲に含まれる | [版1.2] 追加（Issue #99） |
 
 図形は [GeoJSON（RFC 7946）](https://www.rfc-editor.org/rfc/rfc7946) の Geometry object を使い、`type` と `coordinates` を記載する。Feature / FeatureCollection では包まない。`coverage` 自体は独自の metadata object であり、GeoJSON object ではない。
@@ -66,6 +66,8 @@ metadata の現行版は `1`。`metadata` 自体に `schemaFormat`・`schemaVers
 - 図形の省略は範囲不明。`null`・空の図形は認めない。国・地域だけが分かる場合は `regions` だけを記載できる。未知の項目は許可する。
 
 地表では `coverage.geometry` を、実際に収録された全レイヤー・全 LOD のタイル領域の和集合とする。`coverage.finest.geometry` は最も精細な LOD の範囲で、LOD の値は記載しない。全体の範囲内でも精細範囲の外で利用できる精細さは、この情報だけでは分からない。最も精細な LOD は、収録タイルの `tilePixels × 2^z` が最大になる解像度で決める。空のレベルは使わない。分割後の各ファイルで両方の範囲を再計算し、単一解像度のファイルでは両者が等しくなる。透明な画像もタイルが収録されていれば範囲に含め、画素ごとの有効・無効までは表さない。中間の LOD ごとの範囲は扱わない。地点・地点補足には `finest` を指定しない。
+
+地形でも、全体の範囲は実際に収録された全 LOD のタイル領域の和集合とする。最も精細な範囲は、収録タイルがある最大の `z` の範囲とし、空のレベルは使わない。生成時と分割後の各ファイルで両方を再計算する。地形の言語は、文字列を含まない場合は省略する。
 
 共通スキーマは図形の型・配列の形・座標の範囲を確認する。リングの閉鎖・交差・穴の位置と、精細範囲の包含は生成・公開処理で別途検証する。`regions` はコードの形式と重複を検証し、登録済みコードの一覧には問い合わせない。
 
@@ -172,7 +174,7 @@ metadata の現行版は `1`。`metadata` 自体に `schemaFormat`・`schemaVers
 
 ### 対象範囲と言語
 
-座標は説明用の仮の値。実際の提供範囲ではない。地点は `finest` を省略し、地表は必要に応じて追加する。
+座標は説明用の仮の値。実際の提供範囲ではない。地点は `finest` を省略し、地表・地形は必要に応じて追加する。
 
 ```json
 {
@@ -205,7 +207,7 @@ metadata の現行版は `1`。`metadata` 自体に `schemaFormat`・`schemaVers
 ### 版1.2（2026-11-13）
 
 - 対象地域と GeoJSON の提供範囲を示す任意の `coverage`、文字列の主な言語を示す任意の `language` を追加する（Issue #99）。未知の項目を許可する既存の読み手とスキーマで扱えるため、JSON の形式の版は上げない。
-- 地表の最も精細な範囲は `coverage.finest.geometry` に記載する。地点には指定しない。
+- 地表・地形の最も精細な範囲は `coverage.finest.geometry` に記載する。地点には指定しない。
 
 ### 版1.1（2026-11-04）
 

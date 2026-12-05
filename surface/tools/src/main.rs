@@ -167,10 +167,23 @@ fn main() -> Result<()> {
             for dataset in db::datasets(&tx)? {
                 if dataset.kind == "surface" {
                     db::recompute_surface_coverage(&tx, dataset.key)?;
+                } else if dataset.kind == "terrain" {
+                    db::recompute_terrain_coverage(&tx, dataset.key)?;
                 }
             }
             db::validate(&tx)?;
             tx.commit()?;
+            Ok(())
+        }
+        ("terrain-levels", [path]) => {
+            let connection = db::open(Path::new(path))?;
+            let datasets = db::datasets(&connection)?;
+            ensure!(
+                datasets.len() == 1 && datasets[0].kind == "terrain",
+                "地形データセットを1件指定してください"
+            );
+            let levels = db::terrain_zooms(&connection, datasets[0].key)?;
+            println!("{}", serde_json::json!({"terrain":levels}));
             Ok(())
         }
         ("surface-levels", [path]) => {

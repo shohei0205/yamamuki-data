@@ -40,7 +40,7 @@ pub fn validate_metadata(metadata: &Value, surface: bool) -> Result<()> {
     if let Some(finest) = coverage.get("finest") {
         ensure!(
             surface && finest.is_object(),
-            "finest は地表の object にしてください"
+            "finest は地表・地形の object にしてください"
         );
         let outer = outer.context("finest には全体の geometry が必要です")?;
         let inner = polygons(

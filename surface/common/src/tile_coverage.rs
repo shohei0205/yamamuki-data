@@ -1,4 +1,4 @@
-//! 収録済み画像タイルの領域を結合し、配布ファイルごとの提供範囲を作る。
+//! 収録済み地表・地形タイルの領域を結合し、配布ファイルごとの提供範囲を作る。
 
 use anyhow::{Context, Result};
 use geo::{Coord, LineString, MultiPolygon, Polygon, Rect, algorithm::unary_union};
@@ -9,13 +9,19 @@ fn tile_union(
     db: &Connection,
     dataset: i64,
     density: Option<i64>,
+    kind: &str,
 ) -> Result<Option<MultiPolygon<f64>>> {
-    let mut query = db.prepare(
+    let sql = if kind == "terrain" {
+        "SELECT DISTINCT l.z,t.y,t.x FROM terrain_tiles t
+         JOIN terrain_levels l USING(dataset_key,level_key)
+         WHERE t.dataset_key=?1 AND (?2 IS NULL OR l.z=?2) ORDER BY l.z,t.y,t.x"
+    } else {
         "SELECT DISTINCT t.z,t.y,t.x FROM surface_tiles t
          JOIN surface_levels l USING(dataset_key,layer_key,z)
          WHERE t.dataset_key=?1 AND (?2 IS NULL OR l.tile_pixels*(1 << t.z)=?2)
-         ORDER BY t.z,t.y,t.x",
-    )?;
+         ORDER BY t.z,t.y,t.x"
+    };
+    let mut query = db.prepare(sql)?;
     let mut rows = query.query(params![dataset, density])?;
     let mut previous: Option<(u32, u32, u32, u32)> = None;
     let mut rectangles = Vec::new();
@@ -131,11 +137,20 @@ fn geometry_json(geometry: MultiPolygon<f64>) -> Value {
 }
 
 /// 元ファイルの図形をコピーせず、このファイルにあるタイルから計算し直す。
-pub fn recompute(db: &Connection, dataset: i64) -> Result<()> {
+pub fn recompute_surface(db: &Connection, dataset: i64) -> Result<()> {
+    recompute(db, dataset, "surface")
+}
+
+/// 分割先に実在する地形タイルの全体と最高ズームの範囲を記録する。
+pub fn recompute_terrain(db: &Connection, dataset: i64) -> Result<()> {
+    recompute(db, dataset, "terrain")
+}
+
+fn recompute(db: &Connection, dataset: i64, kind: &str) -> Result<()> {
     let saved: Option<String> = db
         .query_row(
-            "SELECT metadata_json FROM datasets WHERE dataset_key=?1 AND kind='surface'",
-            [dataset],
+            "SELECT metadata_json FROM datasets WHERE dataset_key=?1 AND kind=?2",
+            params![dataset, kind],
             |row| row.get(0),
         )
         .optional()?;
@@ -149,10 +164,15 @@ pub fn recompute(db: &Connection, dataset: i64) -> Result<()> {
         .context("coverage は object にしてください")?;
     coverage.remove("geometry");
     coverage.remove("finest");
-    if let Some(whole) = tile_union(db, dataset, None)? {
-        let density: i64=db.query_row("SELECT max(l.tile_pixels*(1 << t.z)) FROM surface_tiles t JOIN surface_levels l USING(dataset_key,layer_key,z) WHERE t.dataset_key=?1",[dataset],|row| row.get(0))?;
-        let finest =
-            tile_union(db, dataset, Some(density))?.context("最も精細なタイルがありません")?;
+    if let Some(whole) = tile_union(db, dataset, None, kind)? {
+        let query = if kind == "terrain" {
+            "SELECT max(l.z) FROM terrain_tiles t JOIN terrain_levels l USING(dataset_key,level_key) WHERE t.dataset_key=?1"
+        } else {
+            "SELECT max(l.tile_pixels*(1 << t.z)) FROM surface_tiles t JOIN surface_levels l USING(dataset_key,layer_key,z) WHERE t.dataset_key=?1"
+        };
+        let density: i64 = db.query_row(query, [dataset], |row| row.get(0))?;
+        let finest = tile_union(db, dataset, Some(density), kind)?
+            .context("最も精細なタイルがありません")?;
         coverage.insert("geometry".into(), geometry_json(whole));
         coverage.insert("finest".into(), json!({"geometry":geometry_json(finest)}));
     }

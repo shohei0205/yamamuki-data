@@ -105,6 +105,17 @@ impl Coverage {
     }
 
     pub fn paint(&self, painter: &egui::Painter, rect: Rect, view: &View, visibility: &Visibility) {
+        self.paint_on_map(painter, rect, view, visibility, None);
+    }
+
+    pub fn paint_on_map(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        view: &View,
+        visibility: &Visibility,
+        projection: Option<&yamamuki_terrain_view::Projection>,
+    ) {
         let painter = painter.with_clip_rect(rect);
         for (shown, rings, color, width) in [
             (visibility.overall, &self.overall, OVERALL, 2.0),
@@ -114,36 +125,33 @@ impl Coverage {
                 continue;
             }
             for ring in rings {
-                let positions: Vec<_> =
-                    ring.iter().map(|&world| view.screen(rect, world)).collect();
-                if Rect::from_points(&positions).intersects(rect) {
-                    // 同じ範囲でも判別できるよう、精細範囲を破線にする。
-                    if color == FINEST {
-                        // 拡大時に画面外まで破線を生成しない。
-                        for edge in positions.windows(2) {
-                            if let Some(segment) =
-                                clip_segment(rect.expand(width + 2.), [edge[0], edge[1]])
-                            {
-                                painter.extend(egui::Shape::dashed_line(
-                                    &segment,
-                                    Stroke::new(width + 2.0, Color32::WHITE),
-                                    8.,
-                                    5.,
-                                ));
-                                painter.extend(egui::Shape::dashed_line(
-                                    &segment,
-                                    Stroke::new(width, color),
-                                    8.,
-                                    5.,
-                                ));
-                            }
+                for edge in ring.windows(2) {
+                    let projected = |world| match projection {
+                        Some(projection) => projection.screen(rect, world, 0.),
+                        None => Some(view.screen(rect, world)),
+                    };
+                    let (Some(a), Some(b)) = (projected(edge[0]), projected(edge[1])) else {
+                        continue;
+                    };
+                    if let Some(segment) = clip_segment(rect.expand(width + 2.), [a, b]) {
+                        // 背後に隠れた点を飛び越えて結ばず、画面内の線分だけを描く。
+                        if color == FINEST {
+                            painter.extend(egui::Shape::dashed_line(
+                                &segment,
+                                Stroke::new(width + 2., Color32::WHITE),
+                                8.,
+                                5.,
+                            ));
+                            painter.extend(egui::Shape::dashed_line(
+                                &segment,
+                                Stroke::new(width, color),
+                                8.,
+                                5.,
+                            ));
+                        } else {
+                            painter.line_segment(segment, Stroke::new(width + 2., Color32::WHITE));
+                            painter.line_segment(segment, Stroke::new(width, color));
                         }
-                    } else {
-                        painter.add(egui::Shape::line(
-                            positions.clone(),
-                            Stroke::new(width + 2.0, Color32::WHITE),
-                        ));
-                        painter.add(egui::Shape::line(positions, Stroke::new(width, color)));
                     }
                 }
             }
@@ -337,7 +345,7 @@ mod tests {
             counts.push(output.shapes.len());
         }
         assert_eq!(counts[0], 0);
-        assert_eq!(counts[1], 6);
+        assert_eq!(counts[1], 24);
         assert!(counts[2] > 0);
         assert_eq!(counts[3], counts[1] + counts[2]);
     }
