@@ -3,7 +3,7 @@
   "experimental": true,
   "coordinatePolicy": "山名・座標は最適化ベクトルタイルを優先し、一意に照合できた山岳一覧の最高地点を優先する。未収録の山は山岳一覧・取得済み自然地名から追加する。注記・代表点は最高地点とは限らない。",
   "elevationPolicy": "山岳一覧の公称標高、25 m 以内で双方に一意な三角点・標高点、DEM1A・DEM5A・DEM5B・DEM5C・DEM10B の順に採用。DEM は指定座標の地表標高であり、最高地点の標高とは限らない。",
-  "inputSha256": "ba64c2335e792400a19179ee9ba951abbdb92191602d48d4830917c9ce920419",
+  "inputSha256": "d89a532dcd06b201eddcbe751d4cad7eb550516fd1a8a4bedf893a97882255c3",
   "pointCount": 17248,
   "sourceSnapshot": {
     "dem1a_png": {
@@ -105,14 +105,14 @@
       "name": "海上保安庁（日本の領海等概念図）",
       "source": "https://www1.kaiho.mlit.go.jp/ryokai/gainenzu.html",
       "license": "海洋情報部ホームページ利用ルール（政府標準利用規約第2.0版準拠） https://www1.kaiho.mlit.go.jp/copyright.html",
-      "attribution": "出典：日本の領海等概念図（海上保安庁海洋情報部）を加工して作成",
+      "attribution": "出典：日本の領海等概念図（海上保安庁海洋情報部）を加工して作成（提供範囲の作成に使用）",
       "changes": "陸域・内水・領海・EEZ を含む概略範囲を手動トレースし、延長大陸棚だけの海域を除外。法的境界・航海用の情報ではない。未画定海域は元図の便宜上の図示に従う。"
     },
     {
       "name": "国土地理院（地球地図日本・提供範囲の位置合わせ）",
       "source": "https://www.gsi.go.jp/kankyochiri/gm_jpn.html",
-      "license": "国土地理院コンテンツ利用規約 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
-      "attribution": "出典：地球地図日本 第2.1版（国土地理院）を加工して作成",
+      "license": "PDL-1.0 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
+      "attribution": "出典：地球地図日本 第2.1版（国土地理院）を加工して作成（提供範囲の位置合わせに使用）",
       "changes": "6島の陸域ポリゴンの重心（ITRF94 経緯度）を概念図の概略位置合わせに使用。境界そのものの合成には使用しない。"
     }
   ],
@@ -159,14 +159,14 @@
         "name": "海上保安庁（日本の領海等概念図）",
         "source": "https://www1.kaiho.mlit.go.jp/ryokai/gainenzu.html",
         "license": "海洋情報部ホームページ利用ルール（政府標準利用規約第2.0版準拠） https://www1.kaiho.mlit.go.jp/copyright.html",
-        "attribution": "出典：日本の領海等概念図（海上保安庁海洋情報部）を加工して作成",
+        "attribution": "出典：日本の領海等概念図（海上保安庁海洋情報部）を加工して作成（提供範囲の作成に使用）",
         "changes": "陸域・内水・領海・EEZ を含む概略範囲を手動トレースし、延長大陸棚だけの海域を除外。法的境界・航海用の情報ではない。未画定海域は元図の便宜上の図示に従う。"
       },
       {
         "name": "国土地理院（地球地図日本・提供範囲の位置合わせ）",
         "source": "https://www.gsi.go.jp/kankyochiri/gm_jpn.html",
-        "license": "国土地理院コンテンツ利用規約 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
-        "attribution": "出典：地球地図日本 第2.1版（国土地理院）を加工して作成",
+        "license": "PDL-1.0 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
+        "attribution": "出典：地球地図日本 第2.1版（国土地理院）を加工して作成（提供範囲の位置合わせに使用）",
         "changes": "6島の陸域ポリゴンの重心（ITRF94 経緯度）を概念図の概略位置合わせに使用。境界そのものの合成には使用しない。"
       }
     ]
