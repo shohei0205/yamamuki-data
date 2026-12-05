@@ -90,7 +90,7 @@ fn manifest(
         "metadata": dataset.metadata,
         "datasets": datasets,
     });
-    println!("{}", serde_json::to_string_pretty(&manifest)?);
+    println!("{}", db::pretty_json(&manifest)?);
     Ok(())
 }
 
@@ -100,6 +100,12 @@ fn main() -> Result<()> {
         return usage();
     };
     match (command, &args[1..]) {
+        ("format-json", [input]) => {
+            let value: serde_json::Value = serde_json::from_reader(File::open(input)?)?;
+            println!("{}", db::pretty_json(&value)?);
+            Ok(())
+        }
+
         ("merge", [output, inputs @ ..]) if !inputs.is_empty() => {
             write_database(Path::new(output), true, |destination| {
                 for input in inputs.iter().map(PathBuf::from) {
@@ -230,6 +236,6 @@ fn main() -> Result<()> {
 
 fn usage() -> Result<()> {
     anyhow::bail!(
-        "使い方: surface-tool merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
+        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
     );
 }

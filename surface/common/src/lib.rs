@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, io::Cursor, path::Path};
 pub use rusqlite;
 
 mod coverage;
+mod json_format;
+pub use json_format::{compact_json_pairs, pretty_json};
 mod tile_coverage;
 pub use coverage::validate_metadata as validate_coverage_metadata;
 pub use tile_coverage::{

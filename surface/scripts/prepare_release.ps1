@@ -114,6 +114,8 @@ try {
     )
     $license | Set-Content -LiteralPath $stagedLicense -Encoding utf8NoBOM
     $manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $stagedManifest -Encoding utf8NoBOM
+    $formattedManifest = & $tool format-json $stagedManifest
+    $formattedManifest | Set-Content -LiteralPath $stagedManifest -Encoding utf8NoBOM
     [IO.Directory]::Move($stage, $output)
 } finally {
     if (Test-Path -LiteralPath $stage) {

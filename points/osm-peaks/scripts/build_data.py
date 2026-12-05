@@ -37,6 +37,8 @@ else:
     from supplements import DEFAULT_SUPPLEMENTS, read_supplements, apply_supplements, validate_supplement_sources
 
 
+from json_format import pretty_json
+
 SOURCE_URL = "https://download.geofabrik.de/asia/japan-latest.osm.pbf"
 FILE_NAME = "osm-peaks.json.gz"
 MAX_SIZE_BYTES = 5_000_000
@@ -214,7 +216,7 @@ def write_distribution(mountains, output_dir, version, source_timestamp, latest_
         from document_metadata import copy_manifest_metadata
         copy_manifest_metadata(manifest, json.loads(raw)["metadata"])
         manifest_path = Path(temporary) / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        manifest_path.write_text(pretty_json(manifest, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         license_names = write_license_files(temporary, manifest, odbl=True)
         archive.replace(output_dir / FILE_NAME)
         for name in license_names:
@@ -322,7 +324,7 @@ def build(pbf, output_dir, version, *, channel="stable", additional_pbfs=None, t
         if boundary_record is not None:
             manifest["coverageSource"] = {"kind":"geofabrik-poly", **boundary_record,
                 "additionalRegions":REGIONS if additional_pbfs is not None else []}
-            (Path(output_dir) / "manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+"\n",encoding="utf-8",newline="\n")
+            (Path(output_dir) / "manifest.json").write_text(pretty_json(manifest, ensure_ascii=False)+"\n",encoding="utf-8",newline="\n")
     logging.info("全国データの生成完了（経過 %.1f 秒）", time.monotonic() - started)
     return manifest
 
@@ -343,7 +345,7 @@ def main():
         from coverage_metadata import validate_coverage
         validate_coverage(coverage)
     manifest = build(args.pbf, args.output_dir, args.version, channel=args.channel, supplements_path=args.supplements, additional_pbfs={"far-eastern-fed-district": args.far_eastern_pbf}, coverage=coverage)
-    print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    print(pretty_json(manifest, ensure_ascii=False))
 
 
 if __name__ == "__main__":

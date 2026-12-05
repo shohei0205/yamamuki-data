@@ -1,0 +1,194 @@
+{
+  "orders": {
+    "manifest": [
+      "schemaFormat",
+      "schemaVersion",
+      "dataSchemaFormat",
+      "dataSchemaVersion",
+      "name",
+      "version",
+      "downloadUrl",
+      "licenseUrl",
+      "fileName",
+      "sha256",
+      "sizeBytes",
+      "uncompressedSizeBytes",
+      "dataTimestamp",
+      "metadata",
+      "coverageSource",
+      "pointCount",
+      "latestPointTimestamp",
+      "sourceTimestamp",
+      "sourceUrl",
+      "license",
+      "attribution",
+      "supplementSources"
+    ],
+    "document": [
+      "schemaFormat",
+      "schemaVersion",
+      "metadata",
+      "points"
+    ],
+    "metadata": [
+      "sources",
+      "tags",
+      "pointCount",
+      "coverage",
+      "language",
+      "authors"
+    ],
+    "source": [
+      "name",
+      "source",
+      "license",
+      "attribution",
+      "changes",
+      "latestTimestamp"
+    ],
+    "author": [
+      "name",
+      "role",
+      "url"
+    ],
+    "tag": [
+      "name",
+      "nameReading"
+    ],
+    "coverage": [
+      "regions",
+      "geometry",
+      "finest"
+    ],
+    "finest": [
+      "geometry"
+    ],
+    "geometry": [
+      "type",
+      "coordinates"
+    ],
+    "dataset": [
+      "id",
+      "kind",
+      "title",
+      "dataVersion",
+      "formatVersion",
+      "metadata"
+    ],
+    "point": [
+      "id",
+      "type",
+      "osmId",
+      "relatedIds",
+      "name",
+      "nameReading",
+      "latitude",
+      "longitude",
+      "elevationM",
+      "aliases",
+      "wikipediaUrl",
+      "wikidataUrl",
+      "tags",
+      "provenance",
+      "graphic"
+    ],
+    "alias": [
+      "name",
+      "nameReading"
+    ],
+    "provenance": [
+      "dataSource",
+      "classification",
+      "elevationSource"
+    ],
+    "graphic": [
+      "svg",
+      "scale"
+    ],
+    "supplement": [
+      "id",
+      "add",
+      "latitude",
+      "longitude",
+      "provenance",
+      "type",
+      "osmId",
+      "relatedIds",
+      "tags",
+      "tagsRemove",
+      "name",
+      "nameReading",
+      "graphic",
+      "elevationM",
+      "aliases",
+      "aliasesRemove",
+      "exclude",
+      "reason",
+      "note",
+      "expected"
+    ],
+    "supplements": [
+      "schemaFormat",
+      "schemaVersion",
+      "metadata",
+      "points"
+    ],
+    "pointCatalog": [
+      "schemaVersion",
+      "datasets"
+    ],
+    "catalogDataset": [
+      "id",
+      "name",
+      "manifestUrl",
+      "manifest"
+    ],
+    "siteCatalog": [
+      "schemaVersion",
+      "manifests",
+      "histories"
+    ],
+    "history": [
+      "schemaVersion",
+      "entries"
+    ],
+    "historyEntry": [
+      "kind",
+      "publishedAt",
+      "version",
+      "releaseUrl",
+      "downloadUrl",
+      "actionsRunUrl"
+    ]
+  },
+  "children": {
+    "manifest.metadata": "metadata",
+    "document.metadata": "metadata",
+    "dataset.metadata": "metadata",
+    "manifest.datasets": "dataset",
+    "document.points": "point",
+    "supplements.metadata": "metadata",
+    "supplements.points": "supplement",
+    "metadata.sources": "source",
+    "metadata.tags": "tag",
+    "metadata.coverage": "coverage",
+    "metadata.authors": "author",
+    "coverage.geometry": "geometry",
+    "coverage.finest": "finest",
+    "finest.geometry": "geometry",
+    "point.aliases": "alias",
+    "point.provenance": "provenance",
+    "point.graphic": "graphic",
+    "supplement.aliases": "alias",
+    "supplement.provenance": "provenance",
+    "supplement.graphic": "graphic",
+    "supplement.expected": "point",
+    "pointCatalog.datasets": "catalogDataset",
+    "catalogDataset.manifest": "manifest",
+    "siteCatalog.manifests": "manifestMap",
+    "manifestMap.*": "manifest",
+    "siteCatalog.histories": "historyMap",
+    "historyMap.*": "historyEntry",
+    "history.entries": "historyEntry"
+  }
+}

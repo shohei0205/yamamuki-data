@@ -14,7 +14,7 @@ import sys
 import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from document_metadata import point_document_json, distributed_point, metadata_arrays, validate_metadata, ordered_point, source_entries
+from document_metadata import pretty_json, point_document_json, distributed_point, metadata_arrays, validate_metadata, ordered_point, source_entries
 
 from download import Cache
 
@@ -294,12 +294,12 @@ def write(points, report, output, version, tags=None, metadata=None):
     if tags:
         manifest["tags"]=tags
     manifest["dataTimestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    from document_metadata import copy_manifest_metadata
+    from document_metadata import copy_manifest_metadata, pretty_json
     copy_manifest_metadata(manifest, {k:v for k,v in info.items() if k != "schemaVersion"})
     (output / "gsi-peaks.json.gz").write_bytes(payload)
     (output / "gsi-peaks.json").write_bytes(raw)
     for name, data in (("manifest.json", manifest), ("report.json", report)):
-        (output / name).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        (output / name).write_text(pretty_json(data, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     return manifest
 
 
