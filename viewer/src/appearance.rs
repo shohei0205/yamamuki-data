@@ -63,7 +63,12 @@ pub fn panel(fill: Color32, x: i8, y: i8) -> egui::Frame {
         .stroke(Stroke::new(1_f32, LINE))
 }
 
-pub fn json_view(ui: &mut egui::Ui, mut json: &str) {
+pub fn json_view(ui: &mut egui::Ui, json: &str) {
+    let formatted = serde_json::from_str(json)
+        .ok()
+        .and_then(|value| yamamuki_data_sqlite::pretty_json(&value).ok())
+        .unwrap_or_else(|| json.to_owned());
+    let mut json = formatted.as_str();
     ui.add(
         egui::TextEdit::multiline(&mut json)
             .font(TextStyle::Monospace)

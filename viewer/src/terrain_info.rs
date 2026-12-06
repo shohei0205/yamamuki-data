@@ -100,19 +100,67 @@ fn read(path: &Path) -> Result<Data> {
         preview: false,
     })
 }
+fn read_coverage(path: &Path) -> Result<crate::coverage::Coverage> {
+    use std::io::Read;
+    let mut magic = [0; 16];
+    let mut file = std::fs::File::open(path)?;
+    if file.read(&mut magic)? != 16 || &magic != b"SQLite format 3\0" {
+        return Ok(crate::coverage::Coverage::default());
+    }
+    let connection = db::open(path)?;
+    let dataset = db::datasets(&connection)?
+        .into_iter()
+        .find(|d| d.kind == "terrain")
+        .context("地形がありません")?;
+    crate::coverage::Coverage::from_metadata(&dataset.metadata, true)
+}
+
 pub struct Info {
     path: PathBuf,
     pub open: bool,
     incoming: Option<mpsc::Receiver<Result<Data>>>,
     data: Option<Result<Data>>,
+    coverage: Result<crate::coverage::Coverage>,
+    coverage_visibility: crate::coverage::Visibility,
 }
 impl Info {
     pub fn new(_ctx: &egui::Context, path: PathBuf) -> Self {
+        let coverage = read_coverage(&path);
         Self {
+            coverage,
+            coverage_visibility: Default::default(),
             path,
             open: false,
             incoming: None,
             data: None,
+        }
+    }
+    pub fn reset_coverage_visibility(&mut self) {
+        self.coverage_visibility = Default::default();
+    }
+
+    pub fn coverage_menu(&mut self, ui: &mut egui::Ui) -> Option<[[f64; 2]; 2]> {
+        match &self.coverage {
+            Ok(coverage) => coverage.menu(
+                ui,
+                &mut self.coverage_visibility,
+                &self.path.file_name().unwrap_or_default().to_string_lossy(),
+            ),
+            Err(error) => {
+                ui.label(format!("提供範囲を読み込めません: {error:#}"));
+                None
+            }
+        }
+    }
+    pub fn paint_coverage(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        view: &crate::map::View,
+        projection: Option<&yamamuki_terrain_view::Projection>,
+    ) {
+        if let Ok(coverage) = &self.coverage {
+            coverage.paint_on_map(painter, rect, view, &self.coverage_visibility, projection);
         }
     }
     pub fn show(&mut self, ctx: &egui::Context) {
@@ -243,6 +291,10 @@ mod tests {
         drop(conn);
         let data = read(&path)?;
         assert_eq!(data.levels.len(), 8);
+        assert!(read_coverage(&path)?.bounds().is_some());
+        let info = Info::new(&egui::Context::default(), path.clone());
+        assert!(!info.coverage_visibility.overall);
+        assert!(!info.coverage_visibility.finest);
         assert!(
             data.levels
                 .iter()

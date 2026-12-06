@@ -7,6 +7,16 @@ use std::{collections::BTreeMap, io::Cursor, path::Path};
 
 pub use rusqlite;
 
+mod coverage;
+mod json_format;
+pub use json_format::{compact_json_pairs, pretty_json};
+mod tile_coverage;
+pub use coverage::validate_metadata as validate_coverage_metadata;
+pub use tile_coverage::{
+    recompute_surface as recompute_surface_coverage,
+    recompute_terrain as recompute_terrain_coverage,
+};
+
 const APPLICATION_ID: i64 = 1498235970;
 const CONTAINER_VERSION: i64 = 1;
 
@@ -193,6 +203,10 @@ pub fn validate(db: &Connection) -> Result<()> {
     let datasets = datasets(db)?;
     ensure!(!datasets.is_empty(), "データセットがありません");
     for dataset in datasets {
+        validate_coverage_metadata(
+            &dataset.metadata,
+            matches!(dataset.kind.as_str(), "surface" | "terrain"),
+        )?;
         if dataset.kind == "terrain" {
             terrain_zooms(db, dataset.key)
                 .with_context(|| format!("地形データセット {}", dataset.id))?;
@@ -455,6 +469,9 @@ fn copy_from(
                 }
                 write.execute(rusqlite::params_from_iter(values))?;
             }
+        }
+        if dataset.kind == "surface" && selection.is_some() {
+            recompute_surface_coverage(&tx, key)?;
         }
     }
     tx.commit()?;

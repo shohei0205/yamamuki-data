@@ -129,11 +129,13 @@ try {
         & $identityTool set-data-version $Database $testSource '20261112T000000Z-12345-1'
         $Database = $testSource
     }
+    $sourceHash = (Get-FileHash -LiteralPath $Database).Hash
     $timestamp = @{}
     if ($DataTimestamp) { $timestamp.DataTimestamp = $DataTimestamp }
     $env:GITHUB_RUN_ID = '12345'
     $env:GITHUB_RUN_ATTEMPT = '1'
     & (Join-Path $scripts 'prepare_release.ps1') -Kind $Kind -Dataset $datasetName -Database $Database -OutputDirectory $inputDir -TargetCommit $commit -ProcessDraft @timestamp
+    if ((Get-FileHash -LiteralPath $Database).Hash -cne $sourceHash) { throw '入力原本が変更されました。' }
     if ($state.tagCommit) { throw 'Draft作成時にGitタグが作られました。' }
     if (!$state.created -or !$state.started) { throw '受け渡しDraftまたは加工Actionが作成されませんでした。' }
     Get-ChildItem -LiteralPath $inputDir -File | ForEach-Object { Add-TestAsset $_ }
@@ -251,10 +253,21 @@ try {
             if ($_.Exception.Message -notmatch 'Releaseの状態が指定操作に適合しません') { throw }
         }
     }
+    $previousFinest = $null
+    $wholeCoverage = $null
     foreach ($z in @($variants | ForEach-Object { ($_.selection[$layerIds[0]] | Measure-Object -Maximum).Maximum } | Sort-Object)) {
         $name = "$releasePrefix-z$z"
         $manifestName = "$name.manifest.json"
         $variant = Get-Content -LiteralPath (Join-Path $inputDir $manifestName) -Raw | ConvertFrom-Json -AsHashtable
+        $coverage = $variant.datasets[0].metadata.coverage
+        if ($variant.metadata.coverage.geometry.type -cne $coverage.geometry.type) { throw "提供範囲が本体と一致しません: $name" }
+        if (!$coverage.geometry -or !$coverage.finest.geometry) { throw "提供範囲がありません: $name" }
+        $whole = $coverage.geometry | ConvertTo-Json -Depth 100 -Compress
+        $finest = $coverage.finest.geometry | ConvertTo-Json -Depth 100 -Compress
+        if ($wholeCoverage -and $whole -cne $wholeCoverage) { throw "全体の提供範囲が変わりました: $name" }
+        if ($previousFinest -and $finest -ceq $previousFinest) { throw "分割後の精細範囲が再計算されていません: $name" }
+        $wholeCoverage = $whole
+        $previousFinest = $finest
         $database = Join-Path $inputDir "$name.sqlite3"
         $hash = (Get-FileHash -LiteralPath $database).Hash
         $levels = & $tool ("$Kind-levels") $database | ConvertFrom-Json -AsHashtable

@@ -65,6 +65,7 @@ fn create_levels(db: &mut Connection, levels: &[(u32, f64)]) -> Result<()> {
             params![dataset, z, x, y, ENCODING, tile.encode()?],
         )?;
     }
+    yamamuki_data_sqlite::recompute_terrain_coverage(&tx, dataset)?;
     tx.commit()?;
     Ok(())
 }

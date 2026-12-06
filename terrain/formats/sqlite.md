@@ -157,3 +157,7 @@ ZigZag逆変換は `(v>>1) ^ -(v&1)`。bit本文はbyte内も整数内も最下�
 全レベルの `slopeMode="local-hermite-v1"`・`errorReference="smoothed-dem"` と `generation.errorEvaluationMultiplier=1` に従って描画する。`generation.fixedSlopeAdjustment.peakGuardMetres=0.5` は、最終曲面の画素中心における周囲8画素への突出量が平滑化DEMの突出量を超えて増える許容値であり、タイルの上下許容誤差とは別の検査である。
 
 制御点数には262,144点という固定上限を設けない。NTS1および制御点本文の点数欄はu32として検証し、復元配列のサイズはオーバーフローを確認して確保する。バイト長・列の個数・親参照・SHA-256・非退化な接続の検査は省かない。ビューワーは実機GPUのバッファ上限を検査し、点数を減らして読み替えない。
+
+## 提供範囲と言語
+
+共通の [metadata](../../formats/metadata.md) に従い、実際の収録タイルから `coverage.geometry` と `coverage.finest.geometry` を生成する。全体は全 LOD の和集合、最も精細な範囲は収録タイルがある最大の `z` の範囲とする。分割後も各ファイルのタイルから再計算し、国・地域や言語の指定は保持する。GSI 地形の対象地域は `JP` とし、文字列を含まないため `language` は省略する。

@@ -241,6 +241,13 @@ fn imports_completed_work_without_reencoding_and_normalizes_identity() {
     );
     let info = common::datasets(&conn).unwrap();
     assert_eq!(info[0].metadata["generation"]["id"], "NS1-fixture");
+    assert_eq!(
+        info[0].metadata["coverage"]["regions"],
+        serde_json::json!(["JP"])
+    );
+    assert!(info[0].metadata["coverage"]["geometry"].is_object());
+    assert!(info[0].metadata["coverage"]["finest"]["geometry"].is_object());
+    assert!(info[0].metadata.get("language").is_none());
     assert_eq!(info[0].metadata["generation"]["scope"], "national");
     assert_eq!(info[0].metadata["generation"]["errorUpRatio"], 1.);
     for (z, error) in yamamuki_terrain::sqlite::LEVELS {
@@ -444,4 +451,62 @@ fn cached_parent_summaries_still_enforce_combined_dependency_limit() {
     assert!(error.to_string().contains("依存数"), "{error:#}");
     db.clear_decoded_cache();
     assert!(db.points(child).unwrap_err().to_string().contains("依存数"));
+}
+
+#[test]
+fn selected_files_recompute_coverage_and_preserve_metadata_and_payloads() {
+    let (file, source) = database();
+    common::rusqlite::Connection::open(file.path()).unwrap().execute("UPDATE datasets SET metadata_json=json_set(metadata_json,'$.coverage.regions',json(?1),'$.language','ja')",[r#"["JP","KR"]"#]).unwrap();
+    let original = common::datasets(&source.connection).unwrap()[0]
+        .metadata
+        .clone();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let mut destination = common::rusqlite::Connection::open(output.path()).unwrap();
+    common::initialize(&destination).unwrap();
+    yamamuki_terrain::select::copy_levels(&mut destination, file.path(), &[6, 7]).unwrap();
+    let selected = common::datasets(&destination).unwrap()[0].metadata.clone();
+    assert_eq!(
+        selected["coverage"]["regions"],
+        serde_json::json!(["JP", "KR"])
+    );
+    assert_eq!(selected["language"], "ja");
+    assert_eq!(
+        selected["coverage"]["geometry"],
+        original["coverage"]["geometry"]
+    );
+    assert_ne!(
+        selected["coverage"]["finest"],
+        original["coverage"]["finest"]
+    );
+    for connection in [&source.connection, &destination] {
+        common::validate(connection).unwrap();
+    }
+    for (level, x, y, payload) in destination
+        .prepare("SELECT level_key,x,y,payload FROM terrain_tiles")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+    {
+        let original_payload: Vec<u8> = source
+            .connection
+            .query_row(
+                "SELECT payload FROM terrain_tiles WHERE level_key=?1 AND x=?2 AND y=?3",
+                common::rusqlite::params![level, x, y],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload, original_payload);
+    }
+    assert_eq!(
+        common::datasets(&source.connection).unwrap()[0].metadata,
+        original
+    );
 }

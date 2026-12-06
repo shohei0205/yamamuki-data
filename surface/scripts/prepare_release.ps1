@@ -73,10 +73,12 @@ try {
     } else { Copy-Item -LiteralPath $inputFile.FullName -Destination $stagedDatabase }
     & $tool validate $stagedDatabase
     if ($terrainTool) { & $terrainTool validate $stagedDatabase }
-    $manifest = & $tool manifest $stagedDatabase $releaseRoot $DataTimestamp $config.releaseId | ConvertFrom-Json -AsHashtable
     if ($generationManifest -and $generationManifest.sha256 -cne (Get-FileHash -LiteralPath $inputFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) {
         throw '生成時のmanifestとSQLiteのSHA-256が一致しません。'
     }
+    # 入力原本を保ち、配布用の複製に提供範囲を記録する。
+    & $tool update-coverage $stagedDatabase
+    $manifest = & $tool manifest $stagedDatabase $releaseRoot $DataTimestamp $config.releaseId | ConvertFrom-Json -AsHashtable
     $levels = & $tool ("$Kind-levels") $stagedDatabase | ConvertFrom-Json -AsHashtable
     $tag = Get-SurfaceReleaseTag $config $manifest $levels
     $entry = $manifest.datasets[0]
@@ -112,6 +114,8 @@ try {
     )
     $license | Set-Content -LiteralPath $stagedLicense -Encoding utf8NoBOM
     $manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $stagedManifest -Encoding utf8NoBOM
+    $formattedManifest = & $tool format-json $stagedManifest
+    $formattedManifest | Set-Content -LiteralPath $stagedManifest -Encoding utf8NoBOM
     [IO.Directory]::Move($stage, $output)
 } finally {
     if (Test-Path -LiteralPath $stage) {

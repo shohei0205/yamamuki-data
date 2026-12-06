@@ -1,9 +1,11 @@
 """地点文書の共通情報を、通常読み込み・逐次処理で同じ規則で検証する。"""
 
+from json_format import ordered_json, pretty_json
+from coverage_metadata import validate_coverage, validate_language
 from datetime import datetime
 import re
 
-FIELDS = {"schemaVersion","sources", "pointCount", "tags"}
+FIELDS = {"schemaVersion", "sources", "pointCount", "tags", "authors", "coverage", "language"}
 
 
 def text(value):
@@ -106,7 +108,7 @@ def metadata_arrays(info):
     for field, key in (("sources", "name"), ("tags", "name")):
         if field in result:
             result[field] = [{key: identifier, **value} for identifier, value in result[field].items()]
-    return result
+    return ordered_json(result, "metadata")
 
 
 def validate_metadata(data, point_count=None):
@@ -115,6 +117,10 @@ def validate_metadata(data, point_count=None):
         raise ValueError("地点文書の共通情報が不正です")
     if "schemaVersion" in data and (type(data["schemaVersion"]) is not int or data["schemaVersion"] != 6):
         raise ValueError("地点 JSON の schemaVersion は6にしてください")
+    if "coverage" in data:
+        validate_coverage(data["coverage"])
+    if "language" in data:
+        validate_language(data["language"])
     if "tags" in data:
         tags = data["tags"]
         if not isinstance(tags, dict) or any(not text(k) or not isinstance(v, dict)
@@ -199,20 +205,11 @@ def alias_objects(aliases, readings=None, legacy=True):
     return result
 
 def ordered_point(point):
-    """表示名と読みを隣に並べ、ほかの項目の順序と値は保つ。"""
+    """別名を現行の構造にそろえ、地点の項目を仕様書順にする。"""
     point = dict(point)
     if point.get("aliases") is not None or "aliasReadings" in point:
         point["aliases"] = alias_objects(point.get("aliases"), point.pop("aliasReadings", None))
-    if "name" not in point or "nameReading" not in point:
-        return dict(point)
-    result = {}
-    for key, value in point.items():
-        if key == "nameReading":
-            continue
-        result[key] = value
-        if key == "name":
-            result["nameReading"] = point["nameReading"]
-    return result
+    return ordered_json(point, "point")
 
 
 def manifest_metadata(manifest):
@@ -231,7 +228,7 @@ def copy_manifest_metadata(manifest, metadata):
     manifest["schemaFormat"] = "yamamuki-manifest"
     manifest["dataSchemaFormat"] = "yamamuki-points"
     manifest["metadata"] = metadata_arrays(metadata)
-    ordered = {"schemaFormat": manifest["schemaFormat"], "schemaVersion": manifest["schemaVersion"], **manifest}
+    ordered = ordered_json(manifest, "manifest")
     manifest.clear()
     manifest.update(ordered)
     return manifest
@@ -240,8 +237,10 @@ def copy_manifest_metadata(manifest, metadata):
 def point_document_json(data):
     """通常の JSON を保ち、points の各要素を1行ずつ出力する。"""
     import json
+    context = "supplement" if data.get("schemaFormat") == "yamamuki-point-supplements" else "point"
     def encode(value):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    header = json.dumps({key:value for key,value in data.items() if key != "points"}, ensure_ascii=False, indent=2, allow_nan=False)
-    lines = ["  " + encode(point) for point in data["points"]]
-    return header[:-2] + ',\n  "points": [\n' + ",\n".join(lines) + '\n  ]\n}\n'
+        return json.dumps(ordered_json(value, context), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    header = pretty_json({**data, "points": None}, ensure_ascii=False, allow_nan=False)
+    lines = ["    " + encode(point) for point in data["points"]]
+    points = '"points": [\n' + ",\n".join(lines) + '\n  ]'
+    return header.replace('\n  "points": null', '\n  ' + points, 1) + '\n'
