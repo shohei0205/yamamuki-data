@@ -62,3 +62,11 @@ class JsonFormatTests(unittest.TestCase):
         history = ordered_json({"entries":[{"version":"1","publishedAt":None,"kind":"snapshot"}],"schemaVersion":1})
         self.assertEqual(list(history), ["schemaVersion","entries"])
         self.assertEqual(list(history["entries"][0]), ["kind","publishedAt","version"])
+
+    def test_supplement_document_writer_uses_supplement_order(self):
+        from document_metadata import point_document_json
+        value = {"schemaFormat":"yamamuki-point-supplements","schemaVersion":3,
+                 "points":[{"name":"山","add":True,"longitude":139,"id":"extra:1","latitude":35}]}
+        saved = json.loads(point_document_json(value))
+        self.assertEqual(list(saved["points"][0]), ["id","add","latitude","longitude","name"])
+        self.assertEqual(saved, value)

@@ -237,8 +237,9 @@ def copy_manifest_metadata(manifest, metadata):
 def point_document_json(data):
     """通常の JSON を保ち、points の各要素を1行ずつ出力する。"""
     import json
+    context = "supplement" if data.get("schemaFormat") == "yamamuki-point-supplements" else "point"
     def encode(value):
-        return json.dumps(ordered_json(value, "point"), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        return json.dumps(ordered_json(value, context), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     header = pretty_json({**data, "points": None}, ensure_ascii=False, allow_nan=False)
     lines = ["    " + encode(point) for point in data["points"]]
     points = '"points": [\n' + ",\n".join(lines) + '\n  ]'
