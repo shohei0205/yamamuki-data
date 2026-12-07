@@ -22,6 +22,17 @@ import refill_forest_from_water as forest
 from water_ocean_geometry import OCEAN_NAME, OCEAN_SOURCE, WORLD, ocean_at, polygons, source_ocean
 
 
+WATER_SOURCES = (
+    {**SOURCE, "changes": "z14 の水域面 WA を z12 で描画し、粗いレベルの水域と森林の穴埋めに使用"},
+    {
+        "name": OCEAN_NAME, "source": OCEAN_SOURCE,
+        "attribution": "© OpenStreetMap contributors",
+        "license": "ODbL 1.0 https://opendatacommons.org/licenses/odbl/1-0/",
+        "changes": "ESA WorldCover の収録範囲内で海域を描画し、森林の穴埋め対象から海を除外",
+    },
+)
+
+
 def ocean_pixels(geometry, left, top, extent):
     resolution = WORK_PIXELS * 2
     scale = resolution / extent
@@ -84,13 +95,10 @@ def build(esa, reader, ocean_archive, output, workers):
         with closing(sqlite3.connect(intermediate)) as db, db:
             metadata, = db.execute("SELECT metadata_json FROM datasets WHERE dataset_key=?", (dataset,)).fetchone()
             metadata = json.loads(metadata)
-            ocean = {
-                "name": OCEAN_NAME, "source": OCEAN_SOURCE,
-                "attribution": "© OpenStreetMap contributors", "license": "ODbL 1.0",
-                "changes": "ESA WorldCover の収録範囲内で海域マスクに変換",
-            }
-            metadata["sources"] = [s for s in metadata["sources"] if s["name"] not in (SOURCE["name"], OCEAN_NAME)]
-            metadata["sources"].extend([{**SOURCE, "changes": "最詳細段の内陸・沿岸水域をラスタライズ"}, ocean])
+            source_names = {source["name"] for source in WATER_SOURCES}
+            metadata["sources"] = [source for source in metadata["sources"]
+                                   if source["name"] not in source_names]
+            metadata["sources"].extend(WATER_SOURCES)
             metadata["marineWater"] = {"coverage": "ESA WorldCover z12", "source": OCEAN_NAME}
             names, = db.execute(
                 "SELECT source_names_json FROM surface_layers WHERE dataset_key=? AND layer_key=?", (dataset, layer)

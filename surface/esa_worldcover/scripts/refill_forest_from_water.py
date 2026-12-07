@@ -117,6 +117,37 @@ def at_level(db, dataset, layer, z):
     )}
 
 
+def record_provenance(db, new, dataset, forest_key, water_key, new_keys, pixels):
+    new_meta, version = new.execute(
+        "SELECT metadata_json,data_version FROM datasets WHERE dataset_key=?", (new_keys[0],)).fetchone()
+    new_meta = json.loads(new_meta)
+    old_meta, = db.execute("SELECT metadata_json FROM datasets WHERE dataset_key=?", (dataset,)).fetchone()
+    old_meta = json.loads(old_meta)
+    sources = {source["name"]: source for source in old_meta["sources"]}
+    sources.update((source["name"], source) for source in new_meta["sources"])
+    old_meta["sources"] = list(sources.values())
+    for key in ("waterRaster", "marineWater"):
+        old_meta[key] = new_meta[key]
+    old_meta["forestUnderlay"] = {
+        "sourceZoom": 12, "baseline": "ESA forest mask",
+        "water": "vector-derived water mask", "bankVoteRadius": VOTE_RADIUS,
+        "maximumBankReach": BANK_REACH, "recomputedPixels": pixels,
+    }
+    water_sources, = new.execute(
+        "SELECT source_names_json FROM surface_layers WHERE dataset_key=? AND layer_key=?", new_keys).fetchone()
+    water_sources = json.loads(water_sources)
+    for layer_key in (water_key, forest_key):
+        old_names, = db.execute(
+            "SELECT source_names_json FROM surface_layers WHERE dataset_key=? AND layer_key=?",
+            (dataset, layer_key),
+        ).fetchone()
+        names = list(dict.fromkeys([*json.loads(old_names), *water_sources]))
+        db.execute("UPDATE surface_layers SET source_names_json=? WHERE dataset_key=? AND layer_key=?",
+                   (json.dumps(names, ensure_ascii=False), dataset, layer_key))
+    db.execute("UPDATE datasets SET metadata_json=?,data_version=? WHERE dataset_key=?",
+               (json.dumps(old_meta, ensure_ascii=False),version,dataset))
+
+
 def build(reference, water, ocean, output, workers):
     if output.exists():
         raise FileExistsError(output)
@@ -200,29 +231,7 @@ def build(reference, water, ocean, output, workers):
                     "UPDATE surface_tiles SET payload=?,encoding=2 WHERE dataset_key=? AND layer_key=? AND z=? AND x=? AND y=?",
                     ((body, dataset, water_key, z, x, y) for (x,y), body in replacement.items()),
                 )
-            new_meta, version = new.execute(
-                "SELECT metadata_json,data_version FROM datasets WHERE dataset_key=?", (new_keys[0],)).fetchone()
-            new_meta = json.loads(new_meta)
-            old_meta, = db.execute("SELECT metadata_json FROM datasets WHERE dataset_key=?", (dataset,)).fetchone()
-            old_meta = json.loads(old_meta)
-            names = {item["name"] for item in old_meta["sources"]}
-            old_meta["sources"].extend(s for s in new_meta["sources"] if s["name"] not in names)
-            for key in ("waterRaster", "marineWater"):
-                old_meta[key] = new_meta[key]
-            old_meta["forestUnderlay"] = {
-                "sourceZoom": 12, "baseline": "ESA forest mask",
-                "water": "vector-derived water mask", "bankVoteRadius": VOTE_RADIUS,
-                "maximumBankReach": BANK_REACH, "recomputedPixels": pixels,
-            }
-            water_sources, = new.execute(
-                "SELECT source_names_json FROM surface_layers WHERE dataset_key=? AND layer_key=?", new_keys).fetchone()
-            old_names, = db.execute(
-                "SELECT source_names_json FROM surface_layers WHERE dataset_key=? AND layer_key=?", (dataset,water_key)).fetchone()
-            water_sources = list(dict.fromkeys([*json.loads(old_names), *json.loads(water_sources)]))
-            db.execute("UPDATE surface_layers SET source_names_json=? WHERE dataset_key=? AND layer_key=?",
-                       (json.dumps(water_sources, ensure_ascii=False),dataset,water_key))
-            db.execute("UPDATE datasets SET metadata_json=?,data_version=? WHERE dataset_key=?",
-                       (json.dumps(old_meta, ensure_ascii=False),version,dataset))
+            record_provenance(db, new, dataset, forest_key, water_key, new_keys, pixels)
         with closing(sqlite3.connect(work)) as db:
             db.execute("VACUUM")
         work.rename(output.resolve())
