@@ -24,6 +24,7 @@ mod terrain_info;
 mod terrain_material;
 mod tile_atlas;
 mod tile_cache;
+mod vector_water;
 #[cfg(windows)]
 mod window_move;
 
@@ -1086,6 +1087,7 @@ impl Viewer {
             surface.animate_lod = self.surface_lod_animation;
             surface.edge_filter = self.surface_edge_filter;
             surface.select_material_pass(material_pass);
+            surface.set_vector_material(self.show_terrain && self.terrain.is_some());
             surface.paint(
                 ui,
                 painter,
@@ -2385,6 +2387,14 @@ impl eframe::App for Viewer {
                     self.frame_timings.materials_ms = material_started.elapsed().as_secs_f64()*1000.;
                     let terrain_started = std::time::Instant::now();
                     self.active_terrain_mut().unwrap().show(ui, frame, rect);
+                    if !self.show_terrain || self.terrain.is_none() {
+                        let projection = self.active_terrain().unwrap().projection();
+                        for surface in self.surfaces.iter_mut().filter(|surface| surface.enabled) {
+                            surface.paint_vectors(
+                                &painter, rect, &self.view, Some(&projection), self.surface_lod, self.view.zoom,
+                            );
+                        }
+                    }
                     self.frame_timings.terrain_ms = terrain_started.elapsed().as_secs_f64()*1000.;
                     self.mark_view = None;
                     failed

@@ -27,6 +27,9 @@ yamamuki-data-sqlite = { path = "../surface/common" }
 
 yamamuki-terrain-view = { path = "terrain" }
 yamamuki-terrain = { path = "../terrain/common" }
+prost = "0.13"
+earcutr = "0.4"
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 pollster = "0.4"

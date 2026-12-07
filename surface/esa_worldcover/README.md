@@ -88,6 +88,19 @@ pwsh -NoProfile -File surface/esa_worldcover/scripts/build_esa_worldcover.ps1 `
 
 比較だけを行う場合は、生成済み SQLite のコピーに対し `python surface/esa_worldcover/scripts/add_gsi_water.py <SQLite のコピー> <PMTiles> --tile 12/3634/1610` を実行できる。選んだ最詳細タイルと、縮小結果が届く粗いレベルが更新される。比較用の SQLite は、そのまま配布すると manifest のハッシュやデータ版が合わなくなるため、配布用は上の生成手順で作る。
 
+### 水域ベクトルを SQLite にまとめる
+
+水域面を `water` レイヤーのみにまとめた gzip 圧縮 MVT の PMTiles を用意する。
+`pack_water_vectors.py` で SQLite に格納し、`local_water_width.py` で z5〜z11 の水域を局所的な幅に応じて絞り込む。z12 は入力の水域を引き継ぐ。Python には `pmtiles`、`mapbox-vector-tile`、`numpy`、`shapely` が必要。
+
+```powershell
+python surface/esa_worldcover/scripts/pack_water_vectors.py water.pmtiles water.sqlite3
+python surface/esa_worldcover/scripts/local_water_width.py water.sqlite3 water-lod.sqlite3
+```
+
+海岸線も調整する場合は、2 つ目のコマンドに `--coast-pmtiles` で国土地理院最適化ベクトルタイルの PMTiles を指定する。生成した SQLite は [Viewer](../../viewer/README.md#水域ベクトルを開く) で開ける。
+
+
 ## 配布準備
 
 [地表データの共通公開手順](../README.md#地表データの公開)に従い、`-Dataset esa_worldcover` を指定する。`-Package all`（既定）に、森林・陰影・水域のz5〜z12を収録したSQLiteを渡す。

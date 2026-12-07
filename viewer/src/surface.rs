@@ -1,6 +1,6 @@
 //! 共通SQLiteの地表を読み、可視タイルだけを背景で合成する。
 use crate::map::{Lod, Source as MapSource, TILE_SIZE, Tile, View};
-use crate::{lod_fade, surface_palette::Palette, surface_shade};
+use crate::{lod_fade, surface_palette::Palette, surface_shade, vector_water};
 use anyhow::{Result, bail, ensure};
 use eframe::{
     egui::{self, ColorImage, Pos2, Rect},
@@ -27,6 +27,7 @@ struct Settings {
     neutral: Option<u8>,
     strength: Option<f32>,
     complete_tile_extent: Option<bool>,
+    vector_encoding: Option<String>,
 }
 
 enum Role {
@@ -43,6 +44,21 @@ struct Layer {
     settings: Settings,
     levels: Vec<SurfaceLevel>,
     credits: Vec<String>,
+    vector_tiles: HashMap<u32, Vec<Tile>>,
+}
+
+impl Layer {
+    fn is_vector(&self) -> bool {
+        self.settings.vector_encoding.is_some()
+    }
+
+    fn tile_table(&self) -> &'static str {
+        if self.is_vector() {
+            vector_water::TABLE
+        } else {
+            "surface_tiles"
+        }
+    }
 }
 
 struct Dataset {
@@ -76,6 +92,7 @@ impl Source {
                 let (role, name) = match (layer.id.as_str(), layer.role.as_str()) {
                     ("forest", "mask") => (Role::Mask, "森林"),
                     ("water", "mask") => (Role::Mask, "水域"),
+                    ("water-vector", "mask") => (Role::Mask, "水域（ベクトル）"),
                     ("hillshade", "hillshade") => (Role::Hillshade, "陰影"),
                     // 予約IDとroleが食い違う行と、旧版の補助レイヤーは読み飛ばす。
                     ("forest" | "water" | "hillshade", _) | (_, "coverage") => continue,
@@ -85,6 +102,14 @@ impl Source {
                     (_, other) => bail!("未対応の地表レイヤー: {other}"),
                 };
                 let settings: Settings = serde_json::from_value(layer.settings)?;
+                if let Some(encoding) = &settings.vector_encoding {
+                    ensure!(
+                        layer.id == "water-vector"
+                            && matches!(role, Role::Mask)
+                            && encoding == "mvt-gzip",
+                        "未対応の地表ベクトル形式です"
+                    );
+                }
                 if matches!(role, Role::Mask) {
                     ensure!(settings.color.is_some(), "地表の着色設定がありません");
                 }
@@ -111,6 +136,26 @@ impl Source {
                     })
                     .map(str::to_owned)
                     .collect();
+                let mut vector_tiles = HashMap::<u32, Vec<Tile>>::new();
+                if settings.vector_encoding.is_some() {
+                    let mut rows = conn.prepare(
+                        "SELECT z,x,y FROM surface_vector_tiles WHERE dataset_key=?1 AND layer_key=?2 ORDER BY z,x,y",
+                    )?;
+                    for tile in rows.query_map((dataset.key, layer.key), |row| {
+                        Ok(Tile {
+                            z: row.get(0)?,
+                            x: row.get(1)?,
+                            y: row.get(2)?,
+                        })
+                    })? {
+                        let tile = tile?;
+                        ensure!(
+                            tile.z <= 30 && tile.x < 1 << tile.z && tile.y < 1 << tile.z,
+                            "水域タイルの座標が不正です"
+                        );
+                        vector_tiles.entry(tile.z).or_default().push(tile);
+                    }
+                }
                 layers.push(Layer {
                     key: layer.key,
                     name: name.to_owned(),
@@ -119,14 +164,18 @@ impl Source {
                     settings,
                     levels: db::surface_levels(&conn, dataset.key, layer.key)?,
                     credits,
+                    vector_tiles,
                 });
             }
             let mut bounds = [[1.0f64; 2], [0.; 2]];
             for layer in &layers {
                 for level in &layer.levels {
                     let extent = conn.query_row(
-                        "SELECT min(x),min(y),max(x),max(y) FROM surface_tiles
+                        &format!(
+                            "SELECT min(x),min(y),max(x),max(y) FROM {}
                          WHERE dataset_key=?1 AND layer_key=?2 AND z=?3",
+                            layer.tile_table()
+                        ),
                         (dataset.key, layer.key, level.z),
                         |row| {
                             Ok([
@@ -279,13 +328,19 @@ impl DecodedTiles {
         dataset: i64,
         layer: i64,
         tile: Tile,
+        vector: bool,
     ) -> Result<Option<Arc<image::RgbaImage>>> {
         let key = (dataset, layer, tile);
         if let Some(image) = self.images.get(&key) {
             return Ok(image.clone());
         }
-        let image = db::surface_tile(conn, dataset, layer, tile.z, tile.x, tile.y)?
-            .map(|image| Arc::new(image.into_rgba8()));
+        let image = if vector {
+            vector_water::rasterize(conn, dataset, layer, tile)?
+        } else {
+            db::surface_tile(conn, dataset, layer, tile.z, tile.x, tile.y)?
+                .map(|image| image.into_rgba8())
+        }
+        .map(Arc::new);
         // 大きな汎用タイルの復号結果は作業キャッシュに保持しない。
         if image.as_ref().is_none_or(|image| image.width() <= 512) {
             if self.order.len() == 32 {
@@ -362,9 +417,15 @@ fn composite_cached(
     let mut has_base = false;
     for (index, (layer, &z)) in set.layers.iter().zip(levels).enumerate() {
         let Some(z) = z else { continue };
-        let fallback = set.complete_tile_extent && auto_levels.get(index) == Some(&true);
+        let fallback =
+            layer.is_vector() || set.complete_tile_extent && auto_levels.get(index) == Some(&true);
         let is_shade = matches!(layer.role, Role::Hillshade);
-        let mask_color = decoded.palette.mask(&layer.id).or(layer.settings.color);
+        let color_id = if layer.is_vector() {
+            "water"
+        } else {
+            &layer.id
+        };
+        let mask_color = decoded.palette.mask(color_id).or(layer.settings.color);
         // オンライン地図に掛ける陰影と、ローカルの地表画像を分けておく。
         let shade_online = overlay && is_shade;
         let apply_shade = has_base && is_shade;
@@ -388,7 +449,13 @@ fn composite_cached(
                 let x = xs[0].tile;
                 let y = ys[0].tile;
                 let mut source_z = z;
-                let mut image = decoded.get(conn, set.key, layer.key, Tile { z, x, y })?;
+                let mut image = decoded.get(
+                    conn,
+                    set.key,
+                    layer.key,
+                    Tile { z, x, y },
+                    layer.is_vector(),
+                )?;
                 if fallback && image.is_none() {
                     for level in layer.levels.iter().rev().filter(|level| level.z < z) {
                         let shift = z - level.z;
@@ -401,6 +468,7 @@ fn composite_cached(
                                 x: x >> shift,
                                 y: y >> shift,
                             },
+                            layer.is_vector(),
                         )?;
                         if image.is_some() {
                             source_z = level.z;
@@ -485,6 +553,7 @@ fn composite_cached(
                                             x: nx,
                                             y: ny,
                                         },
+                                        layer.is_vector(),
                                     )?;
                                 }
                             }
@@ -833,16 +902,16 @@ struct LevelStats {
     bytes: u64,
 }
 
-fn read_layer_stats(path: &Path, dataset: i64, layer: i64) -> Result<Vec<LevelStats>> {
+fn read_layer_stats(path: &Path, dataset: i64, layer: i64, table: &str) -> Result<Vec<LevelStats>> {
     let conn = db::open(path)?;
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare(&format!(
         "SELECT l.z, l.tile_pixels, COUNT(t.z), COALESCE(SUM(length(t.payload)), 0)
          FROM surface_levels AS l
-         LEFT JOIN surface_tiles AS t USING (dataset_key, layer_key, z)
+         LEFT JOIN {table} AS t USING (dataset_key, layer_key, z)
          WHERE l.dataset_key=?1 AND l.layer_key=?2
          GROUP BY l.z, l.tile_pixels
-         ORDER BY l.z DESC",
-    )?;
+         ORDER BY l.z DESC"
+    ))?;
     let rows = statement.query_map([dataset, layer], |row| {
         Ok(LevelStats {
             z: row.get(0)?,
@@ -861,10 +930,16 @@ enum LayerStats {
 }
 
 impl LayerStats {
-    fn load(ctx: egui::Context, path: PathBuf, dataset: i64, layer: i64) -> Self {
+    fn load(
+        ctx: egui::Context,
+        path: PathBuf,
+        dataset: i64,
+        layer: i64,
+        table: &'static str,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(read_layer_stats(&path, dataset, layer));
+            let _ = sender.send(read_layer_stats(&path, dataset, layer, table));
             ctx.request_repaint();
         });
         Self::Loading(receiver)
@@ -963,7 +1038,9 @@ pub struct Surface {
     cache_bytes: usize,
     frame: u64,
     material_pass: usize,
+    vector_material: bool,
     shade_renderer: Option<surface_shade::Renderer>,
+    vector_overlay: Option<vector_water::Overlay>,
     error: Option<String>,
 }
 
@@ -1053,7 +1130,9 @@ impl Surface {
             cache_bytes: 0,
             frame: 0,
             material_pass: 0,
+            vector_material: true,
             shade_renderer: None,
+            vector_overlay: None,
             error: None,
         }
     }
@@ -1262,6 +1341,9 @@ impl Surface {
     pub fn select_material_pass(&mut self, pass: usize) {
         self.material_pass = pass;
     }
+    pub fn set_vector_material(&mut self, enabled: bool) {
+        self.vector_material = enabled;
+    }
     pub fn paint(
         &mut self,
         ui: &egui::Ui,
@@ -1365,7 +1447,7 @@ impl Surface {
             .iter()
             .zip(&self.options)
             .map(|(l, &(show, z))| {
-                if show {
+                if show && (!l.is_vector() || self.material_pass != 0 && self.vector_material) {
                     z.or_else(|| auto_level(&l.levels, lod_zoom, lod))
                 } else {
                     None
@@ -1734,7 +1816,52 @@ impl Surface {
             }
         }
         if self.material_pass == 0 {
+            self.paint_vectors(painter, rect, view, None, lod, lod_zoom);
             self.finish_material_frame();
+        }
+    }
+    pub fn paint_vectors(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        view: &View,
+        projection: Option<&yamamuki_terrain_view::Projection>,
+        lod: Lod,
+        lod_zoom: f64,
+    ) {
+        let set = &self.source.datasets[self.dataset];
+        for (layer, &(show, fixed)) in set.layers.iter().zip(&self.options) {
+            if !show || !layer.is_vector() {
+                continue;
+            }
+            let Some(z) = fixed.or_else(|| auto_level(&layer.levels, lod_zoom, lod)) else {
+                continue;
+            };
+            // 詳細側へ切り替わる少し前から、表示範囲のタイルを読み込む。
+            let prefetch = fixed
+                .is_none()
+                .then(|| auto_level(&layer.levels, lod_zoom + 0.35, lod))
+                .flatten()
+                .filter(|&next| next > z);
+            let [r, g, b, a] = self.palette.mask("water").or(layer.settings.color).unwrap();
+            let overlay = self.vector_overlay.get_or_insert_with(|| {
+                vector_water::Overlay::new(painter.ctx().clone(), self.source.path.clone())
+            });
+            overlay.paint(
+                painter,
+                rect,
+                view,
+                projection,
+                set.key,
+                layer.key,
+                z,
+                prefetch,
+                &layer.vector_tiles,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+            );
+            if let Some(error) = overlay.error.take() {
+                self.error = Some(error);
+            }
         }
     }
 }
@@ -2027,6 +2154,7 @@ pub fn layer_list(
                                             surface.source.path.clone(),
                                             set.key,
                                             layer.key,
+                                            layer.tile_table(),
                                         )
                                     })
                                     .show(ui);
@@ -2115,9 +2243,16 @@ pub fn check(path: &Path) -> Result<()> {
     let conn = db::open(path)?;
     for set in source.datasets {
         let mut rendered = 0;
-        let mut statement = conn.prepare(
-            "SELECT z,x,y FROM surface_tiles WHERE dataset_key=?1 GROUP BY z ORDER BY z",
-        )?;
+        let query = if set.layers.iter().any(Layer::is_vector) {
+            "SELECT z,x,y FROM (
+                SELECT z,x,y FROM surface_tiles WHERE dataset_key=?1
+                UNION ALL
+                SELECT z,x,y FROM surface_vector_tiles WHERE dataset_key=?1
+            ) GROUP BY z ORDER BY z"
+        } else {
+            "SELECT z,x,y FROM surface_tiles WHERE dataset_key=?1 GROUP BY z ORDER BY z"
+        };
+        let mut statement = conn.prepare(query)?;
         for tile in statement.query_map([set.key], |row| {
             Ok(Tile {
                 z: row.get(0)?,
@@ -3155,6 +3290,45 @@ mod tests {
     }
 
     #[test]
+    fn vector_surface_uses_parent_for_a_missing_fixed_level_tile() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("water.sqlite3");
+        let conn = Connection::open(&path)?;
+        db::initialize(&conn)?;
+        conn.execute_batch(r#"
+            CREATE TABLE surface_vector_tiles (
+                dataset_key INTEGER, layer_key INTEGER, z INTEGER, x INTEGER, y INTEGER, payload BLOB,
+                PRIMARY KEY (dataset_key, layer_key, z, x, y)
+            );
+            INSERT INTO datasets VALUES (1,'test','surface','水域','1',1,'{}');
+            INSERT INTO surface_layers VALUES
+                (1,1,'water-vector','mask',0,'[]','{"color":[30,90,150,255],"vectorEncoding":"mvt-gzip"}');
+            INSERT INTO surface_levels VALUES (1,1,5,'z5',256),(1,1,8,'z8',256);
+        "#)?;
+        conn.execute(
+            "INSERT INTO surface_vector_tiles VALUES (1,1,5,26,13,?1)",
+            [crate::vector_water::tests::fixture()?],
+        )?;
+        let source = Source::open(path)?;
+        let result = composite(
+            &conn,
+            &source.datasets[0],
+            Tile {
+                z: 8,
+                x: 208,
+                y: 104,
+            },
+            8,
+            &[Some(8)],
+            false,
+            &[false],
+        )?;
+        assert_eq!(result.source_tiles, [Tile { z: 5, x: 26, y: 13 }]);
+        assert!(result.image.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn composites_mixed_lods_and_ignores_legacy_coverage() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("ground.sqlite3");
@@ -3191,7 +3365,7 @@ mod tests {
             )?;
         }
         drop(conn);
-        let stats = read_layer_stats(&path, 1, 3)?;
+        let stats = read_layer_stats(&path, 1, 3, "surface_tiles")?;
         assert_eq!(
             stats
                 .iter()
@@ -3555,7 +3729,7 @@ mod palette_checks {
         let set = &source.datasets[0];
         let tile = Tile { z: 0, x: 0, y: 0 };
         let mut decoded = DecodedTiles::default();
-        let original = decoded.get(&conn, 1, 1, tile)?.unwrap();
+        let original = decoded.get(&conn, 1, 1, tile, false)?.unwrap();
         for palette in Palette::ALL {
             decoded.palette = palette;
             for overlay in [false, true] {
@@ -3589,7 +3763,7 @@ mod palette_checks {
             }
             assert!(Arc::ptr_eq(
                 &original,
-                &decoded.get(&conn, 1, 1, tile)?.unwrap()
+                &decoded.get(&conn, 1, 1, tile, false)?.unwrap()
             ));
         }
         Ok(())
