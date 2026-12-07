@@ -71,6 +71,22 @@ z5〜z7では、収録タイル全域を森林・水域・陰影の共通範囲�
 
 完了すると、作業ディレクトリに `esa-worldcover.sqlite3` と `manifest.json` ができる。全国データと作業ファイルはGit管理外の `build/` に置く。配布ファイルは次の手順でそろえる。
 
+### ベクトルの水域面から WebP 版を作る
+
+既存の ESA WorldCover SQLite、国土地理院の最適化ベクトルタイルの PMTiles、[OpenStreetMap の海域ポリゴン（Web Mercator、詳細版）](https://osmdata.openstreetmap.de/data/water-polygons.html) の ZIP を使う。Python 3 に WebP 対応の Pillow、NumPy、Shapely、PyShp、pmtiles、mapbox-vector-tile を入れる。
+
+```powershell
+python surface/esa_worldcover/scripts/build_vector_water_webp.py `
+  'build/surface/esa-worldcover.sqlite3' `
+  'build/surface/source/optimal_bvmap-v1.pmtiles' `
+  'build/surface/source/water-polygons-split-3857.zip' `
+  'build/surface/esa-worldcover-vector-water.webp.sqlite3' --jobs 8
+```
+
+ESA の z12 の収録範囲で地理院の水域面と海域ポリゴンを描画する。粗いレベルは従来と同じ 6 タップで縮小し、4 ビットの被覆率を可逆 WebP にする。z12 の収録外は、元の ESA 水域を使う。森林は z12 の既存マスクから、水域に接する森林を使って穴を埋め、面積平均で粗いレベルに反映する。
+
+単体テストは `python -m unittest discover -s surface/esa_worldcover/scripts -p "test_*.py"` で実行する。生成後は `surface-tool validate` と、Viewer の `--check-surface` に出力 SQLite を渡して確認する。
+
 ### 国土地理院の水域面を使う
 
 `-GsiWaterPmtiles` に、[国土地理院最適化ベクトルタイル](https://github.com/gsi-cyberjapan/optimal_bvmap) のローカル PMTiles ファイルを指定する。Python 3 と WebP 対応の Pillow、`numpy`、`pmtiles`、`mapbox-vector-tile` が必要。別の Python 環境を使う場合は `-Python` に実行ファイルのパスを指定する。
