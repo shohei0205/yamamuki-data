@@ -73,17 +73,16 @@ z5〜z7では、収録タイル全域を森林・水域・陰影の共通範囲�
 
 ### ベクトルの水域面から WebP 版を作る
 
-既存の ESA WorldCover SQLite、国土地理院の最適化ベクトルタイルの PMTiles、[OpenStreetMap の海域ポリゴン（Web Mercator、詳細版）](https://osmdata.openstreetmap.de/data/water-polygons.html) の ZIP を使う。Python 3 に WebP 対応の Pillow、NumPy、Shapely、PyShp、pmtiles、mapbox-vector-tile を入れる。
+水域を置き換える前の ESA WorldCover SQLite と、国土地理院の最適化ベクトルタイルの PMTiles を使う。Python 3 に WebP 対応の Pillow、NumPy、pmtiles、mapbox-vector-tile を入れる。
 
 ```powershell
 python surface/esa_worldcover/scripts/build_vector_water_webp.py `
   'build/surface/esa-worldcover.sqlite3' `
   'build/surface/source/optimal_bvmap-v1.pmtiles' `
-  'build/surface/source/water-polygons-split-3857.zip' `
   'build/surface/esa-worldcover-vector-water.webp.sqlite3' --jobs 8
 ```
 
-ESA の z12 の収録範囲で地理院の水域面と海域ポリゴンを描画する。粗いレベルは従来と同じ 6 タップで縮小し、4 ビットの被覆率を可逆 WebP にする。z12 の収録外は、元の ESA 水域を使う。森林は z12 の既存マスクから、水域に接する森林を使って穴を埋め、面積平均で粗いレベルに反映する。
+z12 で地理院の水域面を描き、従来の ESA ベースの水域マスクと画素ごとに濃い方を採用する。従来のマスクには、ESA の未分類画素と標高データから補った海域が含まれる。粗いレベルは従来と同じ 6 タップで縮小し、4 ビットの被覆率を可逆 WebP にする。z12 の収録外は元の ESA 水域を使う。森林は z12 の既存マスクから、水域に接する森林を使って穴を埋め、面積平均で粗いレベルに反映する。
 
 生成した SQLite には、水域と森林の穴埋めに使った出典が入る。配布する場合は、この SQLite を使って [配布準備](#配布準備) を行い、manifest とライセンス情報を作り直す。
 
@@ -149,7 +148,6 @@ cargo run --locked --release --manifest-path surface/Cargo.toml --bin surface-to
 | 森林・水域の分類、穴埋め、縮小による地表マスクの生成 | [ESA WorldCover 10 m 2021 v200](https://doi.org/10.5281/zenodo.7254221) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | 地表分類の補助判定と陰影の生成 | [国土地理院の標高タイル](https://maps.gsi.go.jp/development/demtile.html)（DEM10BのPNG） | [国土地理院コンテンツ利用規約](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（公共データ利用規約 第1.0版） |
 | 河川・湖沼などの水域面と、森林の穴埋めに使う水域マスク | [国土地理院最適化ベクトルタイル](https://github.com/gsi-cyberjapan/optimal_bvmap) の z14 水域面（WA） | [国土地理院コンテンツ利用規約](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) |
-| 海域の描画と、森林の穴埋め対象から海を除く判定 | [OpenStreetMap の海域ポリゴン](https://osmdata.openstreetmap.de/data/water-polygons.html) | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 
 公開地図に表示するときは、使用したレイヤーの出典と加工内容を示す。ESAの帰属表示は[配布元の案内](https://esa-worldcover.org/en/data-access#citation)に従う。
 
@@ -159,11 +157,9 @@ cargo run --locked --release --manifest-path surface/Cargo.toml --bin surface-to
 
 > 地理院タイル（標高タイル）を加工して作成
 
-地理院の水域面と OpenStreetMap の海域ポリゴンを使った版では、次の出典も表示する。
+地理院の水域面を使った版では、次の出典も表示する。
 
 > 国土地理院最適化ベクトルタイルを加工して作成
->
-> © OpenStreetMap contributors
 
 出典・帰属表示・利用条件・加工内容は、SQLiteの `datasets.metadata_json` 内の `sources` と、配布manifestの `metadata.sources` に記録する。利用・再配布時は出典ごとの利用条件を確認する。
 

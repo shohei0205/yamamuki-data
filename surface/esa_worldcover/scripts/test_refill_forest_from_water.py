@@ -17,20 +17,20 @@ class ForestRefillTest(unittest.TestCase):
         old[10, 10] = 255
         water = np.zeros_like(forest)
         water[11, 10] = 255
-        water[12, 10] = 255
-        sea = np.zeros_like(forest, dtype=bool)
-        sea[12, 10] = True
-        result = fill_forest(forest, old, water, sea, vote_radius=3, reach=2)
+        water[12, 17] = 255
+        forest[12, 17] = 0
+        forest[10:15, 15:20] = 0
+        result = fill_forest(forest, old, water, vote_radius=3, reach=2)
         self.assertEqual(result[10, 10], 255)
         self.assertEqual(result[11, 10], 255)
-        self.assertEqual(result[12, 10], 0)
+        self.assertEqual(result[12, 17], 0)
         self.assertEqual(result[11, 11], 0)
 
     def test_old_fill_without_a_forest_bank_is_removed(self):
         forest = np.zeros((24, 24), dtype=np.uint8)
         forest[12, 12] = 255
         old = forest.copy()
-        result = fill_forest(forest, old, np.zeros_like(old), np.zeros_like(old, dtype=bool))
+        result = fill_forest(forest, old, np.zeros_like(old))
         self.assertFalse(result.any())
 
     def test_forest_downsampling_matches_existing_area_weights(self):
@@ -49,12 +49,12 @@ class ForestRefillTest(unittest.TestCase):
                     CREATE TABLE surface_layers (dataset_key INTEGER, layer_key INTEGER, source_names_json TEXT);
                 """)
             original = {"sources": [{"name": "ESA"}, {"name": "GSI", "changes": "旧方式"}]}
-            updated = {"sources": [{"name": "GSI", "changes": "z12 で描画"}, {"name": "OSM"}],
+            updated = {"sources": [{"name": "GSI", "changes": "z12 で描画"}],
                        "waterRaster": {}, "marineWater": {}}
             baseline.execute("INSERT INTO datasets VALUES (1,?,'old')", (json.dumps(original),))
             replacement.execute("INSERT INTO datasets VALUES (1,?,'new')", (json.dumps(updated),))
             baseline.executemany("INSERT INTO surface_layers VALUES (1,?,?)", [(1, '["ESA"]'), (2, '["ESA","GSI"]')])
-            replacement.execute("INSERT INTO surface_layers VALUES (1,2,?)", ('["GSI","OSM"]',))
+            replacement.execute("INSERT INTO surface_layers VALUES (1,2,?)", ('["GSI"]',))
 
             record_provenance(baseline, replacement, 1, 1, 2, (1, 2), 3)
 
@@ -65,4 +65,4 @@ class ForestRefillTest(unittest.TestCase):
             self.assertIn("ESA", sources)
             layer_sources = [json.loads(value) for value, in baseline.execute(
                 "SELECT source_names_json FROM surface_layers ORDER BY layer_key")]
-            self.assertEqual(layer_sources, [["ESA", "GSI", "OSM"]] * 2)
+            self.assertEqual(layer_sources, [["ESA", "GSI"]] * 2)

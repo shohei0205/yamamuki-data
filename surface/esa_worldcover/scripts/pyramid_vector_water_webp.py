@@ -53,7 +53,7 @@ def convert(item):
     if source_level is not None:
         values = downsample(source_level, x, y)
     elif seed is not None:
-        values = seed(x, y)
+        values = seed(x, y, baseline)
     elif body is not None:
         values = decode_mask(body)
     else:

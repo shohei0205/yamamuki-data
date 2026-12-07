@@ -10,25 +10,16 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
-import threading
 
 import numpy as np
-from PIL import Image, ImageDraw
-import shapely
-from shapely.geometry import box
+from PIL import Image
 
 from pyramid_vector_water_webp import encode_mask
-from water_ocean_geometry import WORLD, ocean_at, polygons, source_ocean
 
 SIDE = 384
 VOTE_RADIUS = 24
 BANK_REACH = 6
 WATER_THRESHOLD = 136
-_thread = threading.local()
-
-def initialize_marine(parts):
-    _thread.index = shapely.STRtree(shapely.from_wkb(parts))
-    shapely.prepare(_thread.index.geometries)
 
 
 @lru_cache(maxsize=360)
@@ -52,21 +43,6 @@ def window(tiles, x, y, halo):
     return result
 
 
-def marine_mask(index, x, y, halo):
-    tile_side = WORLD >> 12
-    units = tile_side / SIDE
-    left, top = x * tile_side - halo * units, y * tile_side - halo * units
-    size = SIDE + 2 * halo
-    sea = ocean_at(index, box(left, top, left + size * units, top + size * units))
-    raster = Image.new("1", (size, size))
-    draw = ImageDraw.Draw(raster)
-    for part in polygons(sea):
-        for i, ring in enumerate((part.exterior, *part.interiors)):
-            draw.polygon([((a-left)/units - .5, (b-top)/units - .5) for a,b in ring.coords],
-                         fill=int(i == 0))
-    return np.asarray(raster)
-
-
 def neighborhood_count(mask, radius):
     side = 2 * radius + 1
     padded = np.pad(mask, radius)
@@ -74,11 +50,11 @@ def neighborhood_count(mask, radius):
     return summed[side:, side:] - summed[:-side, side:] - summed[side:, :-side] + summed[:-side, :-side]
 
 
-def fill_forest(forest, old_water, water, sea, vote_radius=VOTE_RADIUS, reach=BANK_REACH):
+def fill_forest(forest, old_water, water, vote_radius=VOTE_RADIUS, reach=BANK_REACH):
     # 旧水域のうち完全に水に覆われていた画素は、以前の穴埋めを除いてから再判定する。
-    affected = ((old_water >= WATER_THRESHOLD) | (water >= WATER_THRESHOLD)) & ~sea
+    affected = (old_water >= WATER_THRESHOLD) | (water >= WATER_THRESHOLD)
     base = np.where(affected & (old_water == 255), 0, forest).astype(np.uint8)
-    dry = ~affected & ~sea
+    dry = ~affected
     bank = dry & (forest >= 136)
     if not affected.any() or not bank.any():
         return base
@@ -148,7 +124,7 @@ def record_provenance(db, new, dataset, forest_key, water_key, new_keys, pixels)
                (json.dumps(old_meta, ensure_ascii=False),version,dataset))
 
 
-def build(reference, water, ocean, output, workers):
+def build(reference, water, output, workers):
     if output.exists():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
@@ -164,11 +140,6 @@ def build(reference, water, ocean, output, workers):
             current = at_level(new, *new_keys, 12)
             if forest.keys() != current.keys():
                 raise ValueError("森林と水域の z12 収録範囲が一致しません")
-            side = WORLD >> 12
-            bounds = (min(x for x,y in forest)*side, min(y for x,y in forest)*side,
-                      (max(x for x,y in forest)+1)*side, (max(y for x,y in forest)+1)*side)
-            parts = shapely.to_wkb(list(source_ocean(ocean, bounds)))
-            print("forest marine mask ready", flush=True)
             halo = VOTE_RADIUS + BANK_REACH
 
             def generate(key):
@@ -181,12 +152,9 @@ def build(reference, water, ocean, output, workers):
                 if not any(forest.get((x+dx,y+dy)) and decode_mask(forest[x+dx,y+dy]).any()
                            for dy in (-1, 0, 1) for dx in (-1, 0, 1)):
                     return key, None, 0
-                sea = marine_mask(_thread.index, x, y, halo)
                 core = (slice(halo, halo+SIDE), slice(halo, halo+SIDE))
-                if sea[core].all():
-                    return key, None, 0
                 filled = fill_forest(window(forest, x, y, halo), window(old_water, x, y, halo),
-                                     window(current, x, y, halo), sea)[core]
+                                     window(current, x, y, halo))[core]
                 changed = int(np.count_nonzero(filled != base))
                 return key, encode_mask(Image.fromarray(filled)) if changed else None, changed
 
@@ -194,7 +162,7 @@ def build(reference, water, ocean, output, workers):
                              "WHERE dataset_key=? AND layer_key=? AND z=? AND x=? AND y=?")
             changed = {}
             pixels = 0
-            with ThreadPoolExecutor(max_workers=workers, initializer=initialize_marine, initargs=(parts,)) as pool:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 for i, ((x, y), payload, count) in enumerate(pool.map(generate, sorted(forest)), start=1):
                     if payload:
                         db.execute(update_forest, (payload, dataset, forest_key, 12, x, y))
@@ -239,8 +207,8 @@ def build(reference, water, ocean, output, workers):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("esa", "water", "detailed_ocean", "output"):
+    for name in ("esa", "water", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
-    build(args.esa, args.water, args.detailed_ocean, args.output, args.jobs)
+    build(args.esa, args.water, args.output, args.jobs)
