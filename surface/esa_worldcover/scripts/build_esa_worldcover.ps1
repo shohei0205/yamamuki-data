@@ -2,13 +2,16 @@ param(
     [Parameter(Mandatory)][string]$Dem14,
     [Parameter(Mandatory)][string]$WorkDirectory,
     [string]$WorldCoverDirectory,
-    [ValidateRange(1,64)][int]$Jobs = 4
+    [ValidateRange(1,64)][int]$Jobs = 4,
+    [string]$GsiWaterPmtiles,
+    [string]$Python = 'python'
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $surface = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $Dem14 = (Resolve-Path -LiteralPath $Dem14).Path
 if ($WorldCoverDirectory) { $WorldCoverDirectory = (Resolve-Path -LiteralPath $WorldCoverDirectory).Path }
+if ($GsiWaterPmtiles) { $GsiWaterPmtiles = (Resolve-Path -LiteralPath $GsiWaterPmtiles).Path }
 $WorkDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDirectory)
 if (Test-Path -LiteralPath $WorkDirectory) { throw "新しい作業ディレクトリを指定してください: $WorkDirectory" }
 New-Item -ItemType Directory -Path $WorkDirectory | Out-Null
@@ -46,6 +49,9 @@ try {
     $generatedAt = [datetime]::UtcNow
     $identifier = $generatedAt.ToString('yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture)
     & $cli pack-esa compressed/landcover-with-hillshade.sqlite3 esa-worldcover.sqlite3 $identifier
+    if ($GsiWaterPmtiles) {
+        & $Python (Join-Path $PSScriptRoot "add_gsi_water.py") esa-worldcover.sqlite3 $GsiWaterPmtiles
+    }
     $dataTimestamp = $generatedAt.ToString("yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture)
     & $tool validate esa-worldcover.sqlite3
     & $tool manifest esa-worldcover.sqlite3 https://github.com/shohei0205/yamamuki-data/releases/download $dataTimestamp esa-worldcover | Set-Content -Encoding utf8NoBOM manifest.json

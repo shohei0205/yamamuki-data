@@ -79,6 +79,40 @@ z5〜z7では、収録タイル全域を森林・水域・陰影の共通範囲�
 
 完了すると、作業ディレクトリに `esa-worldcover.sqlite3` と `manifest.json` ができる。全国データと作業ファイルはGit管理外の `build/` に置く。配布ファイルは次の手順でそろえる。
 
+### ベクトルの水域面から WebP 版を作る
+
+水域を置き換える前の ESA WorldCover SQLite と、国土地理院の最適化ベクトルタイルの PMTiles を使う。Python 3 に WebP 対応の Pillow、NumPy、pmtiles、mapbox-vector-tile を入れる。
+
+```powershell
+python surface/esa_worldcover/scripts/build_vector_water_webp.py `
+  'build/surface/esa-worldcover.sqlite3' `
+  'build/surface/source/optimal_bvmap-v1.pmtiles' `
+  'build/surface/esa-worldcover-vector-water.webp.sqlite3' --jobs 8
+```
+
+z12 で地理院の水域面を描き、従来の ESA ベースの水域マスクと画素ごとに濃い方を採用する。従来のマスクには、ESA の未分類画素と標高データから補った海域が含まれる。粗いレベルは従来と同じ 6 タップで縮小し、4 ビットの被覆率を可逆 WebP にする。z12 の収録外は元の ESA 水域を使う。森林は z12 の既存マスクから、水域に接する森林を使って穴を埋め、面積平均で粗いレベルに反映する。
+
+生成した SQLite には、水域と森林の穴埋めに使った出典が入る。配布する場合は、この SQLite を使って [配布準備](#配布準備) を行い、manifest とライセンス情報を作り直す。
+
+単体テストは `python -m unittest discover -s surface/esa_worldcover/scripts -p "test_*.py"` で実行する。生成後は `surface-tool validate` と、Viewer の `--check-surface` に出力 SQLite を渡して確認する。
+
+### 国土地理院の水域面を使う
+
+`-GsiWaterPmtiles` に、[国土地理院最適化ベクトルタイル](https://github.com/gsi-cyberjapan/optimal_bvmap) のローカル PMTiles ファイルを指定する。Python 3 と WebP 対応の Pillow、`numpy`、`pmtiles`、`mapbox-vector-tile` が必要。別の Python 環境を使う場合は `-Python` に実行ファイルのパスを指定する。
+
+```powershell
+pwsh -NoProfile -File surface/esa_worldcover/scripts/build_esa_worldcover.ps1 `
+  -Dem14 'build/surface/source/gsi-dem10b/14' `
+  -WorkDirectory 'build/surface/japan-gsi-water' `
+  -GsiWaterPmtiles 'build/surface/source/optimal_bvmap-v1.pmtiles'
+```
+
+地理院 z14 の水域面（WA）は最も細かい地表レベル（全国版は z12）で描く。粗いレベルは隣接タイルの画素を参照し、従来と同じ 6 タップの低域通過フィルターで 2 分の 1 ずつ縮小する。各段の出力には従来どおり 4 ビット化と、必要に応じて 512 画素から 384 画素への面積平均を適用する。既存の水域マスクと画素ごとに濃い方を採用し、海域や地理院の収録外にある水域を保つ。変更したタイルは現行の SQLite の `water` レイヤーに可逆 WebP で記録する。出典と加工内容は SQLite と配布 manifest に入る。
+
+水域マスクの単体テストはリポジトリのルートで `python -m unittest discover -s surface/esa_worldcover/scripts -p test_add_gsi_water.py` を実行する。
+
+比較だけを行う場合は、生成済み SQLite のコピーに対し `python surface/esa_worldcover/scripts/add_gsi_water.py <SQLite のコピー> <PMTiles> --tile 12/3634/1610` を実行できる。選んだ最詳細タイルと、縮小結果が届く粗いレベルが更新される。比較用の SQLite は、そのまま配布すると manifest のハッシュやデータ版が合わなくなるため、配布用は上の生成手順で作る。
+
 ## 配布準備
 
 [地表データの共通公開手順](../README.md#地表データの公開)に従い、`-Dataset esa_worldcover` を指定する。`-Package all`（既定）に、森林・陰影・水域のz5〜z12を収録したSQLiteを渡す。
@@ -121,6 +155,7 @@ cargo run --locked --release --manifest-path surface/Cargo.toml --bin surface-to
 | --- | --- | --- |
 | 森林・水域の分類、穴埋め、縮小による地表マスクの生成 | [ESA WorldCover 10 m 2021 v200](https://doi.org/10.5281/zenodo.7254221) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | 地表分類の補助判定と陰影の生成 | [国土地理院の標高タイル](https://maps.gsi.go.jp/development/demtile.html)（DEM10BのPNG） | [国土地理院コンテンツ利用規約](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（公共データ利用規約 第1.0版） |
+| 河川・湖沼などの水域面と、森林の穴埋めに使う水域マスク | [国土地理院最適化ベクトルタイル](https://github.com/gsi-cyberjapan/optimal_bvmap) の z14 水域面（WA） | [国土地理院コンテンツ利用規約](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) |
 
 公開地図に表示するときは、使用したレイヤーの出典と加工内容を示す。ESAの帰属表示は[配布元の案内](https://esa-worldcover.org/en/data-access#citation)に従う。
 
@@ -129,6 +164,10 @@ cargo run --locked --release --manifest-path surface/Cargo.toml --bin surface-to
 国土地理院の出典は[地理院タイル一覧](https://maps.gsi.go.jp/development/ichiran.html)を示し、加工したことを明記する。
 
 > 地理院タイル（標高タイル）を加工して作成
+
+地理院の水域面を使った版では、次の出典も表示する。
+
+> 国土地理院最適化ベクトルタイルを加工して作成
 
 出典・帰属表示・利用条件・加工内容は、SQLiteの `datasets.metadata_json` 内の `sources` と、配布manifestの `metadata.sources` に記録する。利用・再配布時は出典ごとの利用条件を確認する。
 
