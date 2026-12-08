@@ -3159,8 +3159,7 @@ impl CallbackTrait for Frame {
                         | u32::from(cache.clipped_background) * 8
                         | u32::from(cache.clipped_background) * 16
                         | 32
-                        | 64
-                        | u32::from(self.settings[2] >= 0.5) * 128,
+                        | 64,
                 ],
             };
             let start = (cache.view_slots[i] * cache.view_stride) as usize;

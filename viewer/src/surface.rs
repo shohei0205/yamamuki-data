@@ -1,5 +1,6 @@
 //! 共通SQLiteの地表を読み、可視タイルだけを背景で合成する。
 use crate::map::{Lod, Source as MapSource, TILE_SIZE, Tile, View};
+use crate::elevation::DisplayLayer;
 use crate::{lod_fade, surface_palette::Palette, surface_shade};
 use anyhow::{Result, bail, ensure};
 use eframe::{
@@ -8,7 +9,7 @@ use eframe::{
 };
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
 };
@@ -46,6 +47,7 @@ struct Layer {
 }
 
 struct Dataset {
+    elevation: Option<crate::elevation::SqliteSource>,
     key: i64,
     label: String,
     info: db::Dataset,
@@ -55,6 +57,14 @@ struct Dataset {
     complete_tile_extent: bool,
     layers: Vec<Layer>,
     bounds: [[f64; 2]; 2],
+}
+
+impl Dataset {
+    fn hillshade_index(&self) -> Option<usize> {
+        self.layers
+            .iter()
+            .position(|layer| layer.id == "hillshade" && matches!(layer.role, Role::Hillshade))
+    }
 }
 
 pub struct Source {
@@ -69,11 +79,16 @@ impl Source {
         let conn = db::open(&path)?;
         let mut datasets = Vec::new();
         for dataset in db::datasets(&conn)? {
-            if dataset.kind != "surface" || dataset.format_version != 1 {
+            if dataset.kind != "surface" || !matches!(dataset.format_version, 1 | db::SURFACE_ELEVATION_VERSION) {
                 continue;
             }
             let mut layers = Vec::new();
+            let mut elevation = None;
             for layer in db::surface_layers(&conn, dataset.key)? {
+                if layer.role == "elevation" {
+                    elevation = Some(crate::elevation::SqliteSource::read(&conn, &dataset, layer)?);
+                    continue;
+                }
                 let (role, name) = match (layer.id.as_str(), layer.role.as_str()) {
                     ("forest", "mask") => (Role::Mask, "森林"),
                     ("water", "mask") => (Role::Mask, "水域"),
@@ -123,6 +138,9 @@ impl Source {
                 });
             }
             let mut bounds = [[1.0f64; 2], [0.; 2]];
+            if let Some(layer) = &elevation {
+                bounds = layer.bounds();
+            }
             for layer in &layers {
                 for level in &layer.levels {
                     let extent = conn.query_row(
@@ -170,6 +188,7 @@ impl Source {
                     None
                 };
                 datasets.push(Arc::new(Dataset {
+                    elevation,
                     work_areas,
                     complete_tile_extent,
                     key: dataset.key,
@@ -200,7 +219,7 @@ fn equivalent_zoom(z: u32, pixels: u32) -> f64 {
     f64::from(z) + (f64::from(pixels) / TILE_SIZE as f64).log2()
 }
 
-fn auto_level(levels: &[SurfaceLevel], zoom: f64, lod: Lod) -> Option<u32> {
+pub(crate) fn auto_level(levels: &[SurfaceLevel], zoom: f64, lod: Lod) -> Option<u32> {
     let target = lod.target_zoom(zoom);
     let by_density =
         |a: &(u32, f64), b: &(u32, f64)| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0));
@@ -315,6 +334,7 @@ struct ComposedTile {
     image: Option<ColorImage>,
     shades: Vec<ShadeImage>,
     background_gain: Option<Vec<f32>>,
+    water: Option<ColorImage>,
 }
 
 fn composite(
@@ -662,19 +682,32 @@ struct Key {
     auto_levels: Vec<bool>,
     overlay: bool,
     palette: Palette,
+    water_index: Option<usize>,
+    restore_water: bool,
 }
 
 impl Key {
     // 同じレイヤー・配色・合成方法の旧画像だけを切替元に使う。
     fn same_layer(&self, other: &Self) -> bool {
+        self.same_layer_except(other, None, false)
+    }
+
+    fn same_layer_except(&self, other: &Self, hillshade: Option<usize>, allow_water_layout_change: bool) -> bool {
         self.dataset == other.dataset
             && self.overlay == other.overlay
             && self.palette == other.palette
+            && (allow_water_layout_change || self.same_water_layout(other))
             && self
                 .levels
                 .iter()
-                .map(Option::is_some)
-                .eq(other.levels.iter().map(Option::is_some))
+                .enumerate()
+                .map(|(i, level)| Some(i) == hillshade || level.is_some())
+                .eq(other.levels.iter().enumerate()
+                    .map(|(i, level)| Some(i) == hillshade || level.is_some()))
+    }
+
+    fn same_water_layout(&self, other: &Self) -> bool {
+        self.water_index == other.water_index && self.restore_water == other.restore_water
     }
 
     // 選択中の全レイヤーを一つのキャッシュキーで合成する。
@@ -686,6 +719,30 @@ impl Key {
         self.tile.z <= tile.z
             && lod_fade::sample(tile, self.tile.z, lod_fade::FULL_UV).0 == self.tile
     }
+}
+
+fn compose_job(conn: &Connection, set: &Dataset, key: &Key, decoded: &mut DecodedTiles) -> Result<ComposedTile> {
+    let compose = |levels: &[Option<u32>], overlay, decoded: &mut DecodedTiles| {
+        composite_cached(conn, set, key.tile, key.pixels, levels, overlay, &key.auto_levels, decoded)
+    };
+    let Some(index) = key.water_index else {
+        return compose(&key.levels, key.overlay, decoded);
+    };
+    // 陸地と水域を同じ区画・LODで読み、両方の準備ができてから表示する。
+    let mut land_levels = key.levels.clone();
+    let mut water_levels = vec![None; land_levels.len()];
+    water_levels[index] = land_levels[index];
+    // 地形では通常どおり合成した色を残し、水域画像は復元範囲を示すマスクにする。
+    if !key.restore_water {
+        land_levels[index] = None;
+    }
+    let mut land = compose(&land_levels, key.overlay, decoded)?;
+    let water = compose(&water_levels, true, decoded)?;
+    land.water = water.image;
+    land.source_tiles.extend(water.source_tiles);
+    land.source_tiles.sort_unstable_by_key(|tile| (tile.z, tile.x, tile.y));
+    land.source_tiles.dedup();
+    Ok(land)
 }
 
 fn upload_background_gain(
@@ -726,6 +783,7 @@ type Reply = (Key, Result<ComposedTile>);
 struct Cached {
     source_tiles: Vec<Tile>,
     image: Option<crate::tile_atlas::Image>,
+    water: Option<crate::tile_atlas::Image>,
     background_gain: Option<wgpu::TextureView>,
     pending_gain: Option<Vec<f32>>,
     shades: Vec<(usize, surface_shade::ShadeTexture)>,
@@ -942,7 +1000,11 @@ impl LayerStats {
     }
 }
 
+pub(crate) type ElevationPreferences =
+    BTreeMap<PathBuf, BTreeMap<String, crate::elevation::DisplayOptions>>;
+
 pub struct Surface {
+    elevation: Vec<Option<crate::elevation::Layer>>,
     pub animate_lod: bool,
     pub edge_filter: Interpolation,
     tile_lods: HashMap<usize, HashMap<Tile, lod_fade::State<Key>>>,
@@ -971,6 +1033,37 @@ pub struct Surface {
 }
 
 impl Surface {
+    fn sync_precomputed_hillshade(&mut self) {
+        if let Some(shown) = self.elevation[self.dataset].as_ref().and_then(|layer| layer.precomputed_hillshade)
+            && let Some(index) = self.source.datasets[self.dataset].hillshade_index()
+        {
+            self.options[index].0 = shown;
+        }
+    }
+
+    pub(crate) fn save_elevation_preferences(&self, preferences: &mut ElevationPreferences) {
+        for (dataset, layer) in self.source.datasets.iter().zip(&self.elevation) {
+            if let Some(layer) = layer {
+                preferences
+                    .entry(self.source.identity.clone())
+                    .or_default()
+                    .insert(dataset.info.id.clone(), layer.display_options());
+            }
+        }
+    }
+
+    pub(crate) fn restore_elevation_preferences(&mut self, preferences: &ElevationPreferences) {
+        let Some(saved) = preferences.get(&self.source.identity) else {
+            return;
+        };
+        for (dataset, layer) in self.source.datasets.iter().zip(&mut self.elevation) {
+            if let (Some(layer), Some(options)) = (layer, saved.get(&dataset.info.id)) {
+                layer.restore_options(options);
+            }
+        }
+        self.sync_precomputed_hillshade();
+    }
+
     pub(crate) fn snapshot(&self) -> crate::snapshot::SurfaceState {
         crate::snapshot::SurfaceState {
             path: self.source.path.clone(),
@@ -978,6 +1071,7 @@ impl Surface {
             enabled: self.enabled,
             options: self.options.clone(),
             palette: self.palette,
+            elevation: self.elevation[self.dataset].as_ref().map(crate::elevation::Layer::display_options),
         }
     }
     pub(crate) fn restore_options(&mut self, s: &crate::snapshot::SurfaceState) -> Result<()> {
@@ -993,6 +1087,16 @@ impl Surface {
         self.enabled = s.enabled;
         self.options = s.options.clone();
         self.palette = s.palette;
+        if let Some(layer) = &mut self.elevation[self.dataset] {
+            if let Some(options) = &s.elevation {
+                layer.restore_options(options);
+            }
+            if layer.precomputed_hillshade.is_some()
+                && let Some(index) = self.source.datasets[self.dataset].hillshade_index()
+            {
+                layer.precomputed_hillshade = Some(self.options[index].0);
+            }
+        }
         self.fit = false;
         Ok(())
     }
@@ -1013,16 +1117,7 @@ impl Surface {
                     decoded.palette = job.palette;
                     decoded.gutter = job.gutter;
                     let result = match &conn {
-                        Ok(conn) => composite_cached(
-                            conn,
-                            &datasets[job.dataset],
-                            job.tile,
-                            job.pixels,
-                            &job.levels,
-                            job.overlay,
-                            &job.auto_levels,
-                            &mut decoded,
-                        ),
+                        Ok(conn) => compose_job(conn, &datasets[job.dataset], &job, &mut decoded),
                         Err(error) => Err(anyhow::anyhow!("{error:#}")),
                     };
                     if replies.send((job, result)).is_err() {
@@ -1033,7 +1128,16 @@ impl Surface {
             });
         }
         let options = Self::default_options(&source.datasets[0]);
+        let elevation = source.datasets.iter().map(|dataset| dataset.elevation.as_ref().map(|layer| {
+            let mut layer = crate::elevation::Layer::from_sqlite(source.path.clone(), layer, ctx);
+            if dataset.hillshade_index().is_some() {
+                layer.precomputed_hillshade = Some(true);
+                layer.bands = false;
+            }
+            layer
+        })).collect();
         Self {
+            elevation,
             edge_filter: Interpolation::Bilinear,
             animate_lod: true,
             tile_lods: HashMap::new(),
@@ -1138,6 +1242,8 @@ impl Surface {
             .zip(&self.options)
             .filter(|(_, (shown, _))| *shown)
             .flat_map(|(layer, _)| layer.levels.iter().map(|level| level.z))
+            .chain(self.elevation[self.dataset].as_ref()
+                .filter(|layer| layer.visible()).and_then(crate::elevation::Layer::max_level))
             .max()
     }
 
@@ -1150,6 +1256,8 @@ impl Surface {
             let mut selected = self.dataset;
             egui::ComboBox::from_id_salt(("surface-dataset", &self.source.identity))
                 .selected_text(&self.source.datasets[selected].label)
+                .width(ui.available_width())
+                .truncate()
                 .show_ui(ui, |ui| {
                     for (i, set) in self.source.datasets.iter().enumerate() {
                         ui.selectable_value(&mut selected, i, &set.label);
@@ -1181,7 +1289,7 @@ impl Surface {
         egui::Window::new("地表ファイルの情報")
             .id(egui::Id::new(("surface-file-info", &self.source.identity)))
             .open(&mut self.show_file_info)
-            .default_size([550., 400.])
+            .default_size([550., 480.])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.strong(filename.to_string_lossy());
@@ -1198,7 +1306,8 @@ impl Surface {
                         self.fit = true;
                     }
                     ui.separator();
-                    ui.strong(format!("収録レイヤー（{}）", set.layers.len()));
+                    let count = set.layers.len() + usize::from(set.elevation.is_some());
+                    ui.strong(format!("収録レイヤー（{count}）"));
                     egui::Grid::new("surface-file-layers")
                         .striped(true)
                         .show(ui, |ui| {
@@ -1224,7 +1333,17 @@ impl Surface {
                                 );
                                 ui.end_row();
                             }
+                            if let Some(layer) = &set.elevation {
+                                ui.label("標高");
+                                ui.label("elevation");
+                                ui.label("elevation");
+                                ui.label(layer.level_summary());
+                                ui.end_row();
+                            }
                         });
+                    if let Some(layer) = &set.elevation {
+                        ui.collapsing("標高の変換式", |ui| layer.show_encoding(ui));
+                    }
                     ui.separator();
                     ui.strong("Metadata JSON");
                     crate::appearance::json_view(ui, &set.metadata_json);
@@ -1234,6 +1353,13 @@ impl Surface {
 
     pub fn credits<'a>(&'a self, ui: &mut egui::Ui, shown: &mut HashSet<&'a str>) {
         let set = &self.source.datasets[self.dataset];
+        if self.elevation_visible() && let Some(elevation) = &set.elevation {
+            for credit in &elevation.credits {
+                if shown.insert(credit.as_str()) {
+                    ui.label(egui::RichText::new(credit).small());
+                }
+            }
+        }
         for (layer, _) in set.layers.iter().zip(&self.options).filter(|(_, o)| o.0) {
             for credit in &layer.credits {
                 if shown.insert(credit.as_str()) {
@@ -1241,6 +1367,44 @@ impl Surface {
                 }
             }
         }
+    }
+
+    pub fn elevation_visible(&self) -> bool {
+        self.enabled && self.elevation[self.dataset].as_ref().is_some_and(crate::elevation::Layer::visible)
+    }
+
+    pub fn has_elevation_layer(&self) -> bool {
+        self.elevation[self.dataset].is_some()
+    }
+
+    pub fn elevation_settings(&mut self, ui: &mut egui::Ui) {
+        if let Some(layer) = &mut self.elevation[self.dataset] {
+            ui.push_id((&self.source.identity, self.dataset), |ui| {
+                ui.strong(&self.source.datasets[self.dataset].label);
+                layer.display_settings(ui);
+            });
+        }
+    }
+
+    pub fn reset_elevation_settings(&mut self) {
+        for layer in self.elevation.iter_mut().flatten() {
+            layer.reset_display_settings();
+        }
+    }
+
+    pub fn paint_elevation(&mut self, painter: &egui::Painter, rect: Rect, view: &View,
+        state: &eframe::egui_wgpu::RenderState, lod: Lod, has_base: bool) {
+        if self.elevation_visible() && let Some(layer) = &mut self.elevation[self.dataset] {
+            layer.paint(painter, rect, view, state, lod, has_base);
+        }
+    }
+
+    pub fn elevation_materials(&mut self, rect: Rect, view: &View, state: &eframe::egui_wgpu::RenderState,
+        lod: Lod, display_zoom: f64, has_base: bool) -> Vec<yamamuki_terrain_view::direct_material::Quad> {
+        if self.enabled && let Some(layer) = &mut self.elevation[self.dataset] {
+            return layer.materials(rect, view, state, lod, display_zoom, has_base);
+        }
+        Vec::new()
     }
 
     pub fn fit_view(&mut self, view: &mut View, rect: Rect) {
@@ -1252,18 +1416,27 @@ impl Surface {
 
     // 描画履歴にない距離帯・拡大前の画像も、キャッシュから直ちに再利用する。
     fn cached_bundle(&self, region: Tile, grid: &Key, exclude: Option<&Key>) -> Option<Key> {
+        // 陰影方式を変更しても、旧画像の水域は新しい組が届くまでそのまま使える。
+        let hillshade = self.source.datasets[grid.dataset]
+            .elevation.as_ref()
+            .and_then(|_| self.source.datasets[grid.dataset].hillshade_index());
         self.cached_tiles
             .iter()
             .filter(|(key, _)| {
                 exclude != Some(*key)
-                    && key.same_layer(grid)
+                    && key.same_layer_except(grid, hillshade, true)
                     && key.covers(region)
                     && key
                         .draw_keys()
                         .iter()
                         .all(|(_, key)| self.cache.get(key).is_some_and(|entry| !entry.failed))
             })
-            .max_by_key(|(key, used)| (key.tile.z, **used))
+            .max_by_key(|(key, used)| (
+                key.same_water_layout(grid),
+                key.same_layer(grid),
+                key.tile.z,
+                **used,
+            ))
             .map(|(key, _)| key.clone())
     }
 
@@ -1272,7 +1445,7 @@ impl Surface {
             self.cache
                 .values()
                 .filter(|entry| {
-                    entry.image.is_some()
+                    entry.image.is_some() || entry.water.is_some()
                         || entry.background_gain.is_some()
                         || entry.pending_gain.is_some()
                         || !entry.shades.is_empty()
@@ -1300,6 +1473,7 @@ impl Surface {
     pub fn select_material_pass(&mut self, pass: usize) {
         self.material_pass = pass;
     }
+    #[cfg(test)]
     pub fn paint(
         &mut self,
         ui: &egui::Ui,
@@ -1312,9 +1486,25 @@ impl Surface {
         lod: Lod,
         lod_zoom: f64,
     ) {
+        self.paint_layers(ui, painter, None, rect, view, dragging, overlay, fade_backend, lod, lod_zoom);
+    }
+
+    pub fn paint_layers(
+        &mut self, ui: &egui::Ui, painter: &egui::Painter, water_painter: Option<&egui::Painter>,
+        rect: Rect, view: &View, dragging: bool, overlay: bool, fade_backend: lod_fade::Backend<'_>,
+        lod: Lod, lod_zoom: f64,
+    ) -> bool {
         // 各レイヤーのLODを選び、合成済みの画像をタイル単位で切り替える。
         let surface_group = self as *const Self as usize;
         let set = &self.source.datasets[self.dataset];
+        let water_index = if water_painter.is_some() {
+            set.layers.iter().zip(&self.options)
+                .position(|(layer, (shown, _))| *shown && layer.id == "water" && matches!(layer.role, Role::Mask))
+        } else {
+            None
+        };
+        let water_painter = water_painter.unwrap_or(painter);
+        let mut water_ready = true;
         self.frame = ui.ctx().cumulative_pass_nr();
         let limit = if dragging { 1 } else { PENDING };
         let mut received = 0;
@@ -1324,6 +1514,7 @@ impl Surface {
             let mut entry = Cached {
                 source_tiles: Vec::new(),
                 image: None,
+                water: None,
                 background_gain: None,
                 pending_gain: None,
                 shades: Vec::new(),
@@ -1337,6 +1528,7 @@ impl Surface {
                     shades,
                     background_gain,
                     source_tiles,
+                    water,
                 }) => {
                     entry.source_tiles = source_tiles;
                     if let Some(image) = image {
@@ -1346,6 +1538,12 @@ impl Surface {
                             "surface tile",
                             image,
                             egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    if let Some(water) = water {
+                        entry.bytes += water.pixels.len() * 4;
+                        entry.water = Some(crate::tile_atlas::Image::load(
+                            ui.ctx(), "surface water", water, egui::TextureOptions::LINEAR,
                         ));
                     }
                     if let Some(gain) = background_gain {
@@ -1413,7 +1611,8 @@ impl Surface {
         let auto_levels: Vec<_> = self
             .options
             .iter()
-            .map(|&(shown, z)| shown && z.is_none())
+            .zip(&levels)
+            .map(|(&(_, z), level)| level.is_some() && z.is_none())
             .collect();
         if let Some(finest) = levels.iter().flatten().max().copied() {
             let draw_zoom = (scale / 384.).log2().ceil().clamp(0., 30.) as u32;
@@ -1441,6 +1640,8 @@ impl Surface {
                 auto_levels,
                 palette: self.palette,
                 overlay,
+                water_index,
+                restore_water: self.material_pass != 0 && water_index.is_some(),
             };
             let visible = view.tiles_at(rect, z);
             // レイヤーを一つずつ全域要求せず、同じタイルに必要な画像をまとめて要求する。
@@ -1475,11 +1676,12 @@ impl Surface {
                 .tile_lods
                 .remove(&self.material_pass)
                 .unwrap_or_default();
+            let previous_hillshade = water_index.and_then(|_| set.hillshade_index());
             previous.retain(|_, state| {
                 state
                     .current
                     .as_ref()
-                    .is_some_and(|key| key.same_layer(&grid))
+                    .is_some_and(|key| key.same_layer_except(&grid, previous_hillshade, false))
             });
             let details = previous
                 .iter()
@@ -1501,6 +1703,9 @@ impl Surface {
             let mut cpu_shades = (0..set.layers.len())
                 .map(|_| Vec::new())
                 .collect::<Vec<_>>();
+            let mut water_quads = Vec::new();
+            let mut cpu_water = Vec::new();
+            let mut cpu_water_images = Vec::new();
             let mut borders = HashMap::<(Tile, Tile), f32>::new();
             for region in regions {
                 let target = Key {
@@ -1538,7 +1743,9 @@ impl Surface {
                         })
                         .or_else(|| self.cached_bundle(region, &grid, None))
                 };
-                let Some(desired) = desired else { continue };
+                let Some(desired) = desired else {
+                    continue;
+                };
                 let initial_fallback = if transition.current.is_none() {
                     self.cached_bundle(region, &grid, Some(&desired))
                 } else {
@@ -1558,8 +1765,12 @@ impl Surface {
                         let color = entry.image.as_ref().and_then(|image| {
                             renderer.color_view(&textures, image.id(), self.frame)
                         });
+                        let water = entry.water.as_ref().and_then(|image| {
+                            renderer.color_view(&textures, image.id(), self.frame)
+                        });
                         let ready = entry.pending_gain.is_none()
-                            && (entry.image.is_none() || color.is_some());
+                            && (entry.image.is_none() || color.is_some())
+                            && (entry.water.is_none() || water.is_some());
                         Some((
                             color,
                             ready,
@@ -1571,6 +1782,8 @@ impl Surface {
                             entry.image.as_ref().map_or(uv, |image| image.uv(uv)),
                             uv,
                             entry.background_gain.clone(),
+                            water,
+                            entry.water.as_ref().map_or(uv, |image| image.uv(uv)),
                         ))
                     };
                     // 空・透明タイルも含め、有効な全レイヤーのGPU転送を待つ。
@@ -1597,7 +1810,10 @@ impl Surface {
                             .max()
                             .unwrap_or(0)
                     });
-                    transition.update_with_gap(desired.clone(), ready, self.animate_lod, now, gap);
+                    // 陸地に合成済みの水域と別描画の水域は、両者を混ぜずに切り替える。
+                    let same_water_layout = transition.current.as_ref()
+                        .is_none_or(|old| old.same_water_layout(&desired));
+                    transition.update_with_gap(desired.clone(), ready, self.animate_lod && same_water_layout, now, gap);
                     if !ready {
                         ui.ctx().request_repaint();
                     }
@@ -1606,6 +1822,7 @@ impl Surface {
                         continue;
                     }
                     let current = transition.current.as_ref().unwrap_or(&desired);
+                    water_ready &= water_index.is_none() || current.water_index.is_some();
                     let (old, amount) = transition
                         .blend(ui.ctx(), now)
                         .map_or((current, 1.), |(old, t)| (old, t));
@@ -1613,6 +1830,28 @@ impl Surface {
                         old.draw_keys().into_iter().zip(current.draw_keys())
                     {
                         let mut entries = [fetch(&old), fetch(&current)];
+                        if old.water_index.is_some() || current.water_index.is_some() {
+                            let uv = entries.each_ref().map(|entry| entry.as_ref().map_or(lod_fade::FULL_UV, |e| e.7));
+                            let textures = entries.each_ref().map(|entry| entry.as_ref().and_then(|e| e.6.clone()));
+                            if self.material_pass != 0 {
+                                water_quads.push(yamamuki_terrain_view::direct_material::Capture {
+                                    rect: Rect::from_points(&view.tile_corners(rect, region)),
+                                    uv, textures, amount, shade: false, gamma_shade: false, opaque: false,
+                                    edge_filter: self.edge_filter,
+                                    surface: Some(yamamuki_terrain_view::direct_material::SurfaceBlend {
+                                        textures: [None, None], uv, group: surface_group + 1,
+                                        restore_water: old.restore_water || current.restore_water,
+                                    }),
+                                });
+                            } else if let Some(mut quad) = lod_fade::Quad::new(
+                                region, uv, textures,
+                                entries.each_ref().map(|entry| entry.as_ref().is_some_and(|e| e.1)),
+                            ) {
+                                quad.edge_filter = self.edge_filter;
+                                quad.amount = Some(amount);
+                                cpu_water.push(quad);
+                            }
+                        }
                         if self.material_pass != 0
                             && entries.iter().flatten().any(|e| e.5.is_some())
                         {
@@ -1642,6 +1881,7 @@ impl Surface {
                                                 .map(|e| e.as_ref().and_then(|e| e.5.clone())),
                                             uv: gain_uv,
                                             group: surface_group,
+                                            restore_water: false,
                                         },
                                     ),
                                 },
@@ -1686,6 +1926,7 @@ impl Surface {
                         }
                     }
                 } else {
+                    water_ready &= water_index.is_none() || desired.water_index.is_some();
                     transition.update_with_gap(desired.clone(), true, false, now, 0);
                     for (layer, key) in desired.draw_keys() {
                         if let Some(entry) = self.cache.get_mut(&key) {
@@ -1698,6 +1939,12 @@ impl Surface {
                                 &mut cpu_images[layer],
                                 &mut cpu_shades[layer],
                             );
+                            if let Some(water) = &entry.water {
+                                let uv = lod_fade::sample(
+                                    region, key.tile.z, surface_uv_with_gutter(key.pixels, key.gutter),
+                                ).1;
+                                cpu_water_images.push((region, water.uv(uv), water.id()));
+                            }
                         }
                     }
                 }
@@ -1746,6 +1993,16 @@ impl Surface {
                     }
                 }
             }
+            for capture in water_quads {
+                yamamuki_terrain_view::direct_material::capture(water_painter, capture);
+            }
+            if let Some((_, renderer)) = fade_backend {
+                renderer.paint(water_painter, rect, view, cpu_water, Vec::new(), 1., false);
+            } else {
+                for (tile, uv, image) in cpu_water_images {
+                    view.paint_tile_uv(water_painter, rect, tile, image, uv);
+                }
+            }
             for ((region, source), weight) in borders {
                 if self.level_colors {
                     crate::terrain_material::clipped_tile_fill(
@@ -1774,6 +2031,7 @@ impl Surface {
         if self.material_pass == 0 {
             self.finish_material_frame();
         }
+        water_ready
     }
 }
 
@@ -1785,9 +2043,22 @@ pub struct PointLayer<'a> {
     pub show_info: &'a mut bool,
 }
 
+pub(crate) const LAYER_TOGGLE_WIDTH: f32 = 26.;
+pub(crate) const LAYER_CONTROLS_WIDTH: f32 = 116.;
+
+pub(crate) fn layer_name_column(ui: &egui::Ui) -> egui_extras::Column {
+    let width = ui.available_width()
+        - ui.spacing().scroll.allocated_width()
+        - 2. * ui.spacing().item_spacing.x
+        - LAYER_TOGGLE_WIDTH
+        - LAYER_CONTROLS_WIDTH;
+    egui_extras::Column::exact(width.max(0.))
+}
+
 pub fn layer_list(
     ui: &mut egui::Ui,
     surfaces: &mut [Surface],
+    standalone_elevation: &mut Option<crate::elevation::Layer>,
     mut point_layer: Option<PointLayer<'_>>,
     map_source: &mut MapSource,
     online_enabled: &mut bool,
@@ -1799,8 +2070,7 @@ pub fn layer_list(
 ) -> Option<usize> {
     const HEADER_HEIGHT: f32 = 20.;
     const LAYER_INDENT: f32 = 14.;
-    const LOD_WIDTH: f32 = 110.;
-    const INFO_WIDTH: f32 = 36.;
+    const INFO_WIDTH: f32 = 24.;
 
     enum Row {
         PointsGroup,
@@ -1810,6 +2080,9 @@ pub fn layer_list(
         Map(MapSource),
         File(usize),
         Surface(usize, usize),
+        Elevation(usize),
+        StandaloneElevation,
+        ElevationDisplay(Option<usize>, DisplayLayer),
         Error(usize),
     }
 
@@ -1832,14 +2105,27 @@ pub fn layer_list(
         }
         rows.push(Row::File(file));
         rows.extend((0..surface.options.len()).map(|layer| Row::Surface(file, layer)));
+        if surface.elevation[surface.dataset].is_some() {
+            rows.push(Row::Elevation(file));
+            rows.extend(DisplayLayer::STANDARD.map(|kind| Row::ElevationDisplay(Some(file), kind)));
+        }
         if surface.error.is_some() {
             rows.push(Row::Error(file));
         }
     }
+    if standalone_elevation.is_some() {
+        rows.push(Row::StandaloneElevation);
+        rows.extend(DisplayLayer::STANDARD.map(|kind| Row::ElevationDisplay(None, kind)));
+        rows.push(Row::ElevationDisplay(None, DisplayLayer::VectorContours));
+    }
     let mut close = None;
+    let mut move_file = None;
+    let file_count = surfaces.len();
+    let mut close_standalone = false;
     let mut change_dataset = None;
     let previous_online = (*map_source, *online_enabled);
     let max_scroll_height = (max_height - HEADER_HEIGHT - ui.spacing().item_spacing.y).max(0.);
+    let name_column = layer_name_column(ui);
     let mut table = egui_extras::TableBuilder::new(ui)
         .id_salt("layer-list")
         .striped(true)
@@ -1847,9 +2133,9 @@ pub fn layer_list(
         .min_scrolled_height(0.)
         .max_scroll_height(max_scroll_height)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(egui_extras::Column::exact(38.))
-        .column(egui_extras::Column::remainder().clip(true))
-        .column(egui_extras::Column::exact(INFO_WIDTH + LOD_WIDTH));
+        .column(egui_extras::Column::exact(LAYER_TOGGLE_WIDTH))
+        .column(name_column)
+        .column(egui_extras::Column::exact(LAYER_CONTROLS_WIDTH).clip(true));
     if let Some(row) = reveal {
         table = table
             .animate_scrolling(false)
@@ -1942,7 +2228,8 @@ pub fn layer_list(
                             ui.disable();
                         }
                         ui.add_space(LAYER_INDENT);
-                        ui.strong(name);
+                        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate())
+                            .on_hover_text(name);
                     });
                     row.col(|_| {});
                 }
@@ -1985,7 +2272,8 @@ pub fn layer_list(
                             .map(|(_, z)| *z);
                         let mut selected = old;
                         egui::ComboBox::from_id_salt(("online-map-level", source.label()))
-                            .width(100.)
+                            .width(ui.available_width())
+                            .truncate()
                             .selected_text(selected.map_or_else(
                                 || format!("自動 (z{})", source.tile_zoom(zoom, lod)),
                                 |z| format!("z{z}"),
@@ -2022,10 +2310,27 @@ pub fn layer_list(
                         surface.enabled = !surface.enabled;
                     }
                     row.col(|ui| {
+                        if file_count > 1 {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            ui.spacing_mut().button_padding.x = 5.;
+                        }
                         if ui.button("i").on_hover_text("地表ファイルの情報").clicked() {
                             surface.show_file_info = true;
                         }
-                        if ui.button("閉じる").clicked() {
+                        if file_count > 1 {
+                            if ui.add_enabled(file > 0, egui::Button::new("↑"))
+                                .on_hover_text("ファイルを一覧で上へ移動").clicked()
+                            {
+                                move_file = Some((file, file - 1));
+                            }
+                            if ui.add_enabled(file + 1 < file_count, egui::Button::new("↓"))
+                                .on_hover_text("ファイルを一覧で下へ移動").clicked()
+                            {
+                                move_file = Some((file, file + 1));
+                            }
+                        }
+                        let close_label = if file_count > 1 { "×" } else { "閉じる" };
+                        if ui.button(close_label).on_hover_text("地表ファイルを閉じる").clicked() {
                             close = Some(file);
                         }
                     });
@@ -2034,6 +2339,9 @@ pub fn layer_list(
                     let surface = &mut surfaces[file];
                     let set = &surface.source.datasets[surface.dataset];
                     let layer = &set.layers[index];
+                    let traditional = set.hillshade_index() == Some(index)
+                        && surface.elevation[surface.dataset].is_some();
+                    let name = if traditional { "陰影" } else { &layer.name };
                     let (shown, level) = &mut surface.options[index];
                     let before = (*shown, *level);
                     let mut info_clicked = false;
@@ -2041,21 +2349,21 @@ pub fn layer_list(
                         if !surface.enabled {
                             ui.disable();
                         }
-                        ui.checkbox(shown, "").on_hover_text(&layer.name);
+                        ui.checkbox(shown, "").on_hover_text(name);
                     });
                     row.col(|ui| {
                         if !surface.enabled {
                             ui.disable();
                         }
                         ui.add_space(LAYER_INDENT);
-                        ui.add(egui::Label::new(&layer.name).truncate().selectable(false))
-                            .on_hover_text(&layer.name);
+                        ui.add(egui::Label::new(name).truncate().selectable(false))
+                            .on_hover_text(name);
                     });
                     let mut lod_clicked = false;
                     row.col(|ui| {
                         info_clicked = ui
                             .menu_button("i", |ui| {
-                                ui.strong(&layer.name);
+                                ui.strong(name);
                                 surface
                                     .layer_stats
                                     .entry((set.key, layer.key))
@@ -2089,7 +2397,8 @@ pub fn layer_list(
                             set.key,
                             layer.key,
                         ))
-                        .width(LOD_WIDTH - 4.)
+                        .width(ui.available_width())
+                        .truncate()
                         .selected_text(current)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(level, None, "自動");
@@ -2109,7 +2418,85 @@ pub fn layer_list(
                         *shown = !*shown;
                     }
                     if before.0 != *shown {
+                        if traditional && let Some(elevation) = &mut surface.elevation[surface.dataset] {
+                            elevation.precomputed_hillshade = Some(*shown);
+                        }
                         surface.tile_lods.clear();
+                    }
+                }
+                Row::Elevation(file) => {
+                    let surface = &mut surfaces[file];
+                    let set = &surface.source.datasets[surface.dataset];
+                    let source = set.elevation.as_ref().expect("標高レイヤーの情報");
+                    let layer = surface.elevation[surface.dataset].as_mut().expect("標高レイヤー");
+                    row.col(|ui| {
+                        ui.add_enabled(surface.enabled, egui::Checkbox::new(&mut layer.enabled, ""));
+                    });
+                    row.col(|ui| {
+                        ui.add_space(LAYER_INDENT);
+                        let label = ui.label("標高");
+                        if let Some(error) = &layer.error { label.on_hover_text(error); }
+                    });
+                    row.col(|ui| {
+                        ui.push_id(("surface-elevation", file), |ui| {
+                            ui.menu_button("i", |ui| {
+                                ui.strong("標高レイヤー");
+                                source.show_encoding(ui);
+                                surface.layer_stats.entry((set.key, source.layer))
+                                    .or_insert_with(|| LayerStats::load(ui.ctx().clone(),
+                                        surface.source.path.clone(), set.key, source.layer))
+                                    .show(ui);
+                            }).response.on_hover_text("標高レイヤーの収録情報");
+                            ui.add_enabled_ui(surface.enabled, |ui| {
+                                layer.level_controls(ui, zoom, surface_lod);
+                            });
+                        });
+                    });
+                }
+                Row::StandaloneElevation => {
+                    let layer = standalone_elevation.as_mut().expect("比較用の標高レイヤー");
+                    row.col(|ui| { ui.checkbox(&mut layer.enabled, ""); });
+                    row.col(|ui| {
+                        let label = ui.add(egui::Label::new("標高データ（比較用）").truncate())
+                            .on_hover_text(layer.path.display().to_string());
+                        if let Some(error) = &layer.error { label.on_hover_text(error); }
+                    });
+                    row.col(|ui| {
+                        ui.menu_button("i", |ui| layer.show_info(ui));
+                        close_standalone = ui.small_button("×").on_hover_text("閉じる").clicked();
+                        layer.level_controls(ui, zoom, surface_lod);
+                    });
+                }
+                Row::ElevationDisplay(file, kind) => {
+                    let (layer, file_enabled) = match file {
+                        Some(file) => {
+                            let surface = &mut surfaces[file];
+                            (surface.elevation[surface.dataset].as_mut().unwrap(), surface.enabled)
+                        }
+                        None => (standalone_elevation.as_mut().unwrap(), true),
+                    };
+                    let enabled = file_enabled && layer.enabled;
+                    let value = kind.enabled(layer);
+                    let before = *value;
+                    row.col(|ui| {
+                        ui.add_enabled(enabled, egui::Checkbox::new(value, "")).on_hover_text(kind.label());
+                    });
+                    row.col(|ui| {
+                        ui.add_space(2. * LAYER_INDENT);
+                        ui.add_enabled(enabled, egui::Label::new(kind.label()).truncate().selectable(false))
+                            .on_hover_text(kind.label());
+                    });
+                    let mut info_clicked = false;
+                    row.col(|ui| match kind {
+                        DisplayLayer::Bands => {
+                            info_clicked = ui.menu_button("i", crate::elevation_render::relief_legend)
+                                .response.on_hover_text("色別標高の凡例").clicked();
+                        }
+                        _ => {}
+                    });
+                    let value = kind.enabled(layer);
+                    if enabled && *value == before && !info_clicked && row.response().clicked() {
+                        *value = !before;
                     }
                 }
                 Row::Error(file) => {
@@ -2138,9 +2525,18 @@ pub fn layer_list(
         let surface = &mut surfaces[file];
         surface.dataset = dataset;
         surface.options = Surface::default_options(&surface.source.datasets[dataset]);
+        surface.sync_precomputed_hillshade();
         surface.tile_lods.clear();
         surface.fit = true;
         surface.error = None;
+    }
+    if close_standalone {
+        *standalone_elevation = None;
+    }
+    if let Some((from, to)) = move_file.filter(|_| close.is_none()) {
+        surfaces.swap(from, to);
+        surfaces[to].reveal = true;
+        ui.ctx().request_repaint();
     }
     if previous_online != (*map_source, *online_enabled) {
         ui.ctx().request_repaint();
@@ -2196,6 +2592,113 @@ pub fn check(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn combined_hillshades_are_independent_and_restore_both_choices() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("surface.sqlite3");
+        let conn = Connection::open(&path)?;
+        db::initialize(&conn)?;
+        conn.execute_batch(
+            r#"
+            INSERT INTO datasets VALUES (1,'test','surface','test','sample',2,'{}');
+            INSERT INTO surface_layers VALUES (1,1,'hillshade','hillshade',1,'[]',
+                '{"neutral":136,"strength":0.65}');
+            INSERT INTO surface_layers VALUES (1,2,'elevation','elevation',2,'[]',
+                '{"metersPerCode":25,"offsetMeters":-50,"noData":255}');
+            INSERT INTO surface_layers VALUES (1,3,'water','mask',3,'[]','{"color":[114,172,204,255]}');
+            INSERT INTO surface_levels VALUES (1,1,12,'z12',384), (1,2,12,'z12',512), (1,3,12,'z12',384);
+            INSERT INTO surface_tiles VALUES (1,1,12,0,0,2,X'00'), (1,2,12,0,0,2,X'00'),
+                (1,3,12,0,0,2,X'00');
+            "#,
+        )?;
+        let ctx = egui::Context::default();
+        let open = || -> Result<Surface> { Ok(Surface::new(&ctx, Source::open(path.clone())?)) };
+        let mut surface = open()?;
+        let shown = |surface: &Surface| {
+            let layer = surface.elevation[0].as_ref().unwrap();
+            (surface.options[0].0, layer.hillshade)
+        };
+        assert_eq!(shown(&surface), (true, false));
+        surface.elevation[0].as_mut().unwrap().hillshade = true;
+        assert_eq!(shown(&surface), (true, true));
+
+        let mut preferences = ElevationPreferences::default();
+        surface.save_elevation_preferences(&mut preferences);
+        let mut reopened = open()?;
+        reopened.restore_elevation_preferences(&preferences);
+        assert_eq!(shown(&reopened), (true, true));
+
+        surface.options[0].0 = false;
+        surface.elevation[0].as_mut().unwrap().precomputed_hillshade = Some(false);
+        reopened.restore_options(&surface.snapshot())?;
+        assert_eq!(shown(&reopened), (false, true));
+
+        reopened.reset_elevation_settings();
+        assert_eq!(shown(&reopened), (false, true));
+
+        let mut legacy_options = serde_json::to_value(reopened.elevation[0].as_ref().unwrap().display_options())?;
+        legacy_options.as_object_mut().unwrap().remove("precomputed_hillshade");
+        legacy_options["hillshade_mode"] = serde_json::json!("Calculated");
+        preferences.get_mut(&reopened.source.identity).unwrap()
+            .insert("test".to_owned(), serde_json::from_value(legacy_options)?);
+        let mut migrated = open()?;
+        migrated.restore_elevation_preferences(&preferences);
+        assert_eq!(shown(&migrated), (false, true));
+
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 1000.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                layer_list(ui, std::slice::from_mut(&mut migrated), &mut None, None,
+                    &mut MapSource::Blank, &mut false, &mut Vec::new(), 13., f32::INFINITY,
+                    Lod::default(), Lod::default());
+            });
+        });
+        for label in ["陰影", "陰影（標高から計算）", "等高線", "色別標高"] {
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(text) if text.galley.text() == label
+            )), "{label} がレイヤー一覧にない");
+        }
+
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(
+            &[255; 384 * 384], 384, 384, image::ExtendedColorType::L8,
+        )?;
+        conn.execute("UPDATE surface_tiles SET encoding=1,payload=?1 WHERE layer_key IN (1,3)", [&png])?;
+        let key = Key {
+            gutter: 3, dataset: 0, tile: Tile { z: 12, x: 0, y: 0 }, pixels: 384,
+            levels: vec![Some(12), Some(12)], auto_levels: vec![false; 2], overlay: true,
+            palette: Palette::Source, water_index: Some(1), restore_water: true,
+        };
+        let tile = compose_job(&conn, &reopened.source.datasets[0], &key, &mut DecodedTiles::default())?;
+        let baseline = compose_job(
+            &conn,
+            &reopened.source.datasets[0],
+            &Key { water_index: None, restore_water: false, ..key },
+            &mut DecodedTiles::default(),
+        )?;
+        assert!(tile.background_gain.is_some());
+        assert_eq!(tile.image.unwrap().pixels, baseline.image.unwrap().pixels);
+        assert_eq!(tile.water.unwrap().pixels[3 * 390 + 3], egui::Color32::from_rgb(114, 172, 204));
+
+        // 標高を表示しない呼び出しは、陰影と水域を一枚で合成する。
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 800.));
+        let view = View { center: [0.5, 0.5], zoom: 13., orientation: Default::default() };
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                reopened.paint_layers(
+                    ui, ui.painter(), None, rect, &view, false, false, None, Lod::default(), view.zoom,
+                );
+            });
+        });
+        assert!(!reopened.pending.is_empty());
+        assert!(reopened.pending.iter().all(|key| key.water_index.is_none()));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "指定した表示スナップショットで地表LODの往復を診断する"]
     fn trace_snapshot_surface_zoom_roundtrip() -> Result<()> {
@@ -2888,12 +3391,15 @@ mod tests {
                         auto_levels: vec![true; 3],
                         overlay: layer > 0,
                         palette: Palette::default(),
+                        water_index: None,
+                        restore_water: false,
                     };
                     cache.insert(
                         key,
                         Cached {
                             source_tiles: Vec::new(),
                             image: None,
+                            water: None,
                             background_gain: None,
                             pending_gain: None,
                             shades: Vec::new(),
@@ -2945,12 +3451,15 @@ mod tests {
                         auto_levels: vec![true; 3],
                         overlay: layer > 0,
                         palette: Palette::default(),
+                        water_index: None,
+                        restore_water: false,
                     };
                     cache.insert(
                         key,
                         Cached {
                             source_tiles: Vec::new(),
                             image: None,
+                            water: None,
                             background_gain: None,
                             pending_gain: None,
                             shades: Vec::new(),
@@ -3340,6 +3849,13 @@ mod tests {
         let ctx = egui::Context::default();
         let second_path = temp.path().join("another.sqlite3");
         std::fs::copy(&path, &second_path)?;
+        Connection::open(&path)?.execute_batch(
+            r#"UPDATE datasets SET format_version = 2;
+            INSERT INTO surface_layers VALUES (1,99,'elevation','elevation',100,'[]',
+                '{"metersPerCode":25,"offsetMeters":-50,"noData":255}');
+            INSERT INTO surface_levels VALUES (1,99,1,'z1',4), (1,99,3,'z3',4);
+            INSERT INTO surface_tiles VALUES (1,99,1,0,0,2,X'01');"#,
+        )?;
         Connection::open(&second_path)?
             .execute("UPDATE datasets SET title = ?1", ["追加の地表"])?;
         let client = reqwest::blocking::Client::builder().build()?;
@@ -3380,6 +3896,7 @@ mod tests {
                             layer_list(
                                 ui,
                                 &mut surfaces,
+                                &mut None,
                                 None,
                                 &mut map,
                                 &mut online_enabled,
@@ -3414,6 +3931,10 @@ mod tests {
             ("森林", false),
             ("陰影", false),
             ("水域", false),
+            ("標高", false),
+            ("陰影（標高から計算）", false),
+            ("等高線", false),
+            ("色別標高", false),
             ("追加の地表 (1)", true),
         ] {
             let pos = output
@@ -3478,6 +3999,22 @@ mod tests {
         };
         let info_button = info_at(file_name_row.y).expect("ファイルの情報ボタン");
         let layer_info = info_at(forest_row.y).expect("森林レイヤーの情報ボタン");
+        let elevation_info = info_at(find_text(&output, "標高").expect("標高の行").y)
+            .expect("標高レイヤーの情報ボタン");
+        let elevation_lod = find_text(&output, "自動 z3").expect("標高レイヤーのLOD");
+        assert!(elevation_lod.x > elevation_info.x && (elevation_lod.y - elevation_info.y).abs() < 5.);
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>) -> egui::FullOutput, pos| {
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            frame(Vec::new())
+        };
+        let menu = click(&mut frame, elevation_lod);
+        let fixed = find_text(&menu, "z1").expect("標高LODの固定項目");
+        assert!(find_text(&click(&mut frame, fixed), "自動 z3").is_none());
         assert!(
             output.shapes.iter().any(|clipped| {
                 let egui::Shape::Text(text) = &clipped.shape else {
@@ -3516,6 +4053,19 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }]);
+        frame(vec![egui::Event::PointerMoved(elevation_info)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: elevation_info, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let popup = frame(Vec::new());
+        assert!(find_text(&popup, "標高（m） = 画素値 × 25 -50").is_some());
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
         for pos in [forest_row, info_button] {
             frame(vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
@@ -3530,6 +4080,8 @@ mod tests {
         let popup = frame(Vec::new());
         assert!(find_text(&popup, "ground.sqlite3").is_some());
         assert!(find_text(&popup, "データセットID test").is_some());
+        assert!(find_text(&popup, "収録レイヤー（4）").is_some());
+        assert!(find_text(&popup, "elevation").is_some());
         assert!(find_text(&popup, "another.sqlite3").is_none());
         assert!(popup.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text().contains("テスト作成者"))
@@ -3548,6 +4100,7 @@ mod tests {
         };
         assert_ne!(forest_color(&output), forest_color(&popup));
         assert!(!surfaces[0].enabled && surfaces[1].enabled);
+        assert_eq!(surfaces[0].elevation[0].as_ref().unwrap().fixed_lod, Some(1));
         assert!(
             !surfaces[0].options[0].0,
             "先に開いたSQLiteの森林を非表示にできる"

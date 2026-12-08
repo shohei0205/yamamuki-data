@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>標高データの比較</title>
+<style>
+  body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; font: 16px system-ui, sans-serif; color: #23352c; }
+  header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin-bottom: 1rem; }
+  canvas { display: block; width: min(100%, 768px); aspect-ratio: 1; background: #edf0ee; cursor: grab; touch-action: none; }
+  label { white-space: nowrap; }
+  #legend { display: flex; flex-wrap: wrap; gap: 1rem; }
+  #legend span::before { content: ""; display: inline-block; width: 1em; height: 1em; background: var(--color); margin-right: .4em; vertical-align: -.1em; }
+</style>
+<h1>標高データの比較</h1>
+<header>
+  <label>タイル <select id="tile"></select></label>
+  <label>表示
+    <select id="mode">
+      <option value="bands">WebP の標高帯</option>
+      <option value="webp">WebP の等高線と標高帯</option>
+      <option value="vector">ベクトルの等高線</option>
+    </select>
+  </label>
+  <label>拡大 <input id="zoom" type="range" min="0" max="5" step="0.05" value="0"></label>
+</header>
+<canvas id="map" aria-label="標高を描画した地図"></canvas>
+<p id="legend">
+  <span style="--color:#efeddb">100 m 未満</span>
+  <span style="--color:#baca9f">100 m 以上 500 m 未満</span>
+  <span style="--color:#819775">500 m 以上</span>
+</p>
+<p id="status" role="status"></p>
+<p><a href="https://maps.gsi.go.jp/development/demtile.html">地理院タイル（標高タイル）を加工して作成</a></p>
+<script type="module">
+  const select = document.querySelector("#tile");
+  const mode = document.querySelector("#mode");
+  const zoom = document.querySelector("#zoom");
+  const canvas = document.querySelector("#map");
+  const ctx = canvas.getContext("2d", {alpha: false});
+  const status = document.querySelector("#status");
+  const legend = document.querySelector("#legend");
+  const colors = [[239, 237, 219], [186, 202, 159], [129, 151, 117], [237, 240, 238]];
+  let metadata, raster, vectors, centerX, centerY, frame, drag, request = 0;
+
+  async function fetchFile(name) {
+    if (typeof embedded !== "undefined" && Object.hasOwn(embedded, name)) {
+      const data = Uint8Array.from(atob(embedded[name]), character => character.charCodeAt(0));
+      const mime = name.endsWith(".webp") ? "image/webp" : "application/octet-stream";
+      return new Response(data, {headers: {"Content-Type": mime}});
+    }
+    const response = await fetch(name);
+    if (!response.ok) throw new Error(name + " を読み込めません (" + response.status + ")");
+    return response;
+  }
+
+  async function loadRaster(name) {
+    const response = await fetchFile(name + ".webp");
+    const image = await createImageBitmap(await response.blob(), {colorSpaceConversion: "none"});
+    try {
+      const buffer = document.createElement("canvas");
+      buffer.width = buffer.height = metadata.pixels + 2;
+      const bufferContext = buffer.getContext("2d", {willReadFrequently: true});
+      bufferContext.drawImage(image, 0, 0);
+      return bufferContext.getImageData(0, 0, buffer.width, buffer.height).data;
+    } finally {
+      image.close();
+    }
+  }
+
+  async function loadVectors(name) {
+    const response = await fetchFile(name + ".bin.gz");
+    const decoded = response.body.pipeThrough(new DecompressionStream("gzip"));
+    const data = new DataView(await new Response(decoded).arrayBuffer());
+    const lines = [];
+    let offset = 0;
+    function readDelta() {
+      let value = 0, shift = 0, byte;
+      do {
+        byte = data.getUint8(offset++);
+        value |= (byte & 127) << shift;
+        shift += 7;
+      } while (byte & 128);
+      return value & 1 ? -(value + 1) / 2 : value / 2;
+    }
+    while (offset < data.byteLength) {
+      const height = data.getInt16(offset, true);
+      const length = data.getUint32(offset + 2, true);
+      offset += 6;
+      const path = new Path2D();
+      let x = 0, y = 0;
+      for (let index = 0; index < length; index++) {
+        x += readDelta();
+        y += readDelta();
+        if (index === 0) path.moveTo(x / 16, y / 16);
+        else path.lineTo(x / 16, y / 16);
+      }
+      lines.push({height, path});
+    }
+    return lines;
+  }
+
+  async function loadTile() {
+    const id = ++request;
+    status.textContent = "読み込み中";
+    try {
+      const [image, lines] = await Promise.all([loadRaster(select.value), loadVectors(select.value)]);
+      if (id !== request) return;
+      raster = image;
+      vectors = lines;
+      status.textContent = "標高 WebP は " + metadata.step + " m 刻み。地図はドラッグで移動できます。";
+      schedule();
+    } catch (error) {
+      if (id === request) status.textContent = error.message;
+    }
+  }
+
+  function sample(x, y) {
+    const size = metadata.pixels;
+    const ix = Math.floor(x + 0.5), iy = Math.floor(y + 0.5);
+    const fx = x + 0.5 - ix, fy = y + 0.5 - iy;
+    const stride = size + 2;
+    let total = 0, weight = 0;
+    for (let dy = 0; dy <= 1; dy++) {
+      for (let dx = 0; dx <= 1; dx++) {
+        const value = raster[4 * ((iy + dy) * stride + ix + dx)];
+        if (value === metadata.nodata) continue;
+        const contribution = (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
+        total += value * contribution;
+        weight += contribution;
+      }
+    }
+    return weight ? metadata.offset + metadata.step * total / weight : NaN;
+  }
+
+  function schedule() {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
+  }
+
+  function draw() {
+    if (!raster) return;
+    const side = Math.max(1, Math.round(canvas.clientWidth * devicePixelRatio));
+    if (canvas.width !== side || canvas.height !== side) canvas.width = canvas.height = side;
+    const scale = side / metadata.pixels * 2 ** Number(zoom.value);
+    const left = centerX - side / (2 * scale), top = centerY - side / (2 * scale);
+    const terrainSize = metadata.pixels;
+    legend.hidden = mode.value === "vector";
+    if (mode.value === "vector") {
+      ctx.fillStyle = "#edf0ee";
+      ctx.fillRect(0, 0, side, side);
+      ctx.save();
+      ctx.scale(scale, scale);
+      ctx.translate(-left, -top);
+      ctx.beginPath();
+      ctx.rect(0, 0, terrainSize, terrainSize);
+      ctx.clip();
+      ctx.lineJoin = ctx.lineCap = "round";
+      for (const {height, path} of vectors) {
+        const major = height % 500 === 0;
+        ctx.strokeStyle = major ? "#31452c" : "#6d805c";
+        ctx.lineWidth = (major ? 1.65 : 0.8) * devicePixelRatio / scale;
+        ctx.stroke(path);
+      }
+      ctx.restore();
+      return;
+    }
+
+    const image = ctx.createImageData(side, side);
+    const lines = mode.value === "webp";
+    const halfPixel = 0.5 / scale;
+    for (let y = 0, index = 0; y < side; y++) {
+      const py = top + (y + 0.5) / scale;
+      for (let x = 0; x < side; x++, index += 4) {
+        const px = left + (x + 0.5) / scale;
+        const height = px >= 0 && py >= 0 && px < terrainSize && py < terrainSize ? sample(px, py) : NaN;
+        const color = colors[!Number.isFinite(height) ? 3 : height < 100 ? 0 : height < 500 ? 1 : 2];
+        let ink = 0;
+        if (lines && height >= 50) {
+          const level = 100 * Math.round(height / 100);
+          const east = sample(Math.min(terrainSize, px + halfPixel), py) - sample(Math.max(0, px - halfPixel), py);
+          const south = sample(px, Math.min(terrainSize, py + halfPixel)) - sample(px, Math.max(0, py - halfPixel));
+          const change = Math.hypot(east, south);
+          if (change > 0) {
+            const radius = (level % 500 === 0 ? 0.8 : 0.4) * devicePixelRatio;
+            ink = Math.max(0, Math.min(1, radius + 0.5 - Math.abs(level - height) / change));
+          }
+        }
+        for (let channel = 0; channel < 3; channel++) image.data[index + channel] = color[channel] * (1 - ink) + 49 * ink;
+        image.data[index + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+
+  function clampCenter() {
+    const half = metadata.pixels / (2 * 2 ** Number(zoom.value));
+    centerX = Math.max(half, Math.min(metadata.pixels - half, centerX));
+    centerY = Math.max(half, Math.min(metadata.pixels - half, centerY));
+  }
+
+  select.addEventListener("change", loadTile);
+  mode.addEventListener("change", schedule);
+  zoom.addEventListener("input", () => { if (metadata) clampCenter(); schedule(); });
+  new ResizeObserver(schedule).observe(canvas);
+  canvas.addEventListener("pointerdown", event => {
+    if (!raster) return;
+    drag = {x: event.clientX, y: event.clientY};
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener("pointermove", event => {
+    if (!drag) return;
+    const factor = metadata.pixels / (canvas.clientWidth * 2 ** Number(zoom.value));
+    centerX -= (event.clientX - drag.x) * factor;
+    centerY -= (event.clientY - drag.y) * factor;
+    drag = {x: event.clientX, y: event.clientY};
+    clampCenter();
+    schedule();
+  });
+  canvas.addEventListener("lostpointercapture", () => { drag = undefined; });
+
+  try {
+    metadata = await (await fetchFile("tiles.json")).json();
+    centerX = centerY = metadata.pixels / 2;
+    for (const [x, y] of metadata.tiles) select.add(new Option(metadata.zoom + "/" + x + "/" + y, x + "-" + y));
+    await loadTile();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+</script>
+</html>

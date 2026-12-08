@@ -209,6 +209,7 @@ pub fn collect(
                         surface: None,
                         edge_filter: Interpolation::Bilinear,
                         border: false,
+                        elevation: None,
                     });
                 }
             }
@@ -226,6 +227,7 @@ pub fn collect(
                         surface: None,
                         edge_filter: Interpolation::Bilinear,
                         border: !c.fill,
+                        elevation: None,
                     });
                 } else if let Some(c) = callback.callback.downcast_ref::<Capture>() {
                     result.push(Quad {
@@ -240,6 +242,7 @@ pub fn collect(
                         surface: c.surface.clone(),
                         edge_filter: c.edge_filter,
                         border: false,
+                        elevation: None,
                     });
                 }
             }
