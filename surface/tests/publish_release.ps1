@@ -258,7 +258,11 @@ try {
     foreach ($z in @($variants | ForEach-Object { ($_.selection[$layerIds[0]] | Measure-Object -Maximum).Maximum } | Sort-Object)) {
         $name = "$releasePrefix-z$z"
         $manifestName = "$name.manifest.json"
-        $variant = Get-Content -LiteralPath (Join-Path $inputDir $manifestName) -Raw | ConvertFrom-Json -AsHashtable
+        $variantJson = Get-Content -LiteralPath (Join-Path $inputDir $manifestName) -Raw
+        if ($variantJson -match '\[\s*\r?\n\s*-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?,\s*\r?\n\s*-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*\r?\n\s*\]') {
+            throw "提供範囲の座標が1行に整形されていません: $name"
+        }
+        $variant = $variantJson | ConvertFrom-Json -AsHashtable
         $coverage = $variant.datasets[0].metadata.coverage
         if ($variant.metadata.coverage.geometry.type -cne $coverage.geometry.type) { throw "提供範囲が本体と一致しません: $name" }
         if (!$coverage.geometry -or !$coverage.finest.geometry) { throw "提供範囲がありません: $name" }

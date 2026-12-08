@@ -44,7 +44,7 @@ cargo run --release --manifest-path surface/Cargo.toml -p surface-tool -- valida
 
 出力は[地表 SQLite の版2](../formats/sqlite.md#標高の画素と変換式)。変換式の係数・基準標高・欠損値は標高レイヤーに記録する。ビューワの「地表SQLiteを開く」で標高 SQLite を追加すると、色別標高・等高線・標高から計算する陰影を使える。
 
-配布準備の `-Dataset` には `gsi_elevation` を指定する。添付は `gsi-elevation-z12.sqlite3`、同名の manifest、`LICENSE.txt`。タグは `gsi-elevation-<配布識別子>`。
+配布準備の `-Dataset` には `gsi_elevation` を指定し、`gsi-elevation-z12.sqlite3`、同名の manifest、`LICENSE.txt` を用意する。加工・検査で最大ズームが z9・z10・z11 の分割版と各 manifest を追加する。タグは `gsi-elevation-<配布識別子>`。
 
 ```powershell
 pwsh -NoProfile -File surface/scripts/prepare_release.ps1 -Dataset gsi_elevation -Package all -Database build/gsi-elevation-z12.sqlite3 -OutputDirectory build/gsi-elevation-release -DataTimestamp $generated.ToString("yyyy-MM-ddTHH:mm:ssZ")

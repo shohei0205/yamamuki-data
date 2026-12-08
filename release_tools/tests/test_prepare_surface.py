@@ -53,6 +53,11 @@ class PrepareSurfaceTests(unittest.TestCase):
         self.assertEqual("gsi-elevation-z12.sqlite3", config["fileName"])
         self.assertEqual(["elevation"], config["layers"])
         self.assertEqual({"elevation": list(range(5, 13))}, config["levels"])
+        self.assertEqual(
+            [(f"gsi-elevation-z{zoom}.sqlite3", {"elevation": list(range(5, zoom + 1))})
+             for zoom in (9, 10, 11)],
+            [(split["fileName"], split["levels"]) for split in config["splitPackages"]],
+        )
 
     def test_invalid_draft_stops_before_download(self):
         for change in (dict(draft=False), dict(prerelease=True), dict(target_commitish="main"),
