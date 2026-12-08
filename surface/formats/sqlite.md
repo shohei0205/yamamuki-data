@@ -1,6 +1,28 @@
 ﻿# 地表画像のSQLite形式
 
-この仕様は `datasets.kind = 'surface'` の版1と版2に適用する。版2は標高レイヤーを追加する。コンテナの版は共通の版1を使う。ファイルの識別、データセット台帳、共通メタデータ、配布manifestは [山むきSQLiteコンテナ仕様](../../formats/sqlite.md) に従う。
+この仕様は `datasets.kind = 'surface'` のデータセットに適用する。ファイルの識別、データセット台帳、共通メタデータ、配布 manifest は [山むき SQLite コンテナ仕様](../../formats/sqlite.md) に従う。
+
+## 版について
+
+地表データセットの版は SQLite の `datasets.format_version` で確認する。配布 manifest にデータセットの一覧を載せる場合は、対応する `datasets[].formatVersion` に同じ値を記載する。コンテナの版を表す `PRAGMA user_version` と manifest の `dataSchemaVersion` は、地表の版1・版2ともに `1`。
+
+| 地表の版 | 収録できる地表レイヤー | タイル画像の幅・高さ |
+| --- | --- | --- |
+| [版1](#版1) | `rgb`、`mask`、`hillshade` | `tile_pixels` |
+| [版2](#版2) | 版1のレイヤーに加え、標高コードを格納する `elevation` | 標高は `tile_pixels + 2`、その他は `tile_pixels` |
+
+## 変更履歴
+
+### 版2
+
+- `id = 'elevation'`、`role = 'elevation'` のレイヤーを追加。画素は標高コードを表し、`settings_json` の `metersPerCode`、`offsetMeters`、`noData` で実標高と欠損を判定する。
+- 標高タイルは 8 ビットグレースケール PNG または可逆 WebP。補間用に四辺へ 1 画素ずつ加えるため、格納画像の一辺は `tile_pixels + 2`。標高レイヤーには少なくとも 1 レベルを収録し、`tile_pixels` は最大 4094。詳細は[標高の画素と変換式](#標高の画素と変換式)を参照。
+- 標高だけのデータセットも、版1のレイヤーを併せて収録したデータセットも格納できる。既存レイヤーの復号と合成は版1と同じ。
+
+### 版1
+
+- `surface_layers`、`surface_levels`、`surface_tiles` で、XYZ の地表画像をレイヤー別・レベル別に収録する。
+- `rgb` は地図画像、`mask` は森林・水域などの被覆濃度、`hillshade` は計算済みの陰影を表す。PNG・WebP・JPEG の画像寸法は、幅・高さともに `tile_pixels`。
 
 ## レイヤーとレベルを読み込む
 
@@ -125,4 +147,7 @@ shaded = clamp(round(out * gain), 0, 255)
 
 格納済みの森林タイルでは全画素を描き、森林濃度0の箇所に地色を表示する。ESAデータセットで `completeTileExtent` が `true` の場合、森林・水域・陰影の収録タイル全域を同じ地理範囲として生成済み。粗いレベルの描画範囲を細かいレベルから推定する必要はない。タイル行がない場所はレイヤー単位の欠損規則に従う。既存の版1ファイルに補助レイヤーの `coverage` があれば読み飛ばす。
 
-全国データの照合例は [データセットのREADME](../esa_worldcover/README.md#全国データの収録内容) を参照する。
+## 全国データの収録例
+
+- [ESA WorldCover の全国データ](../esa_worldcover/README.md#全国データの収録内容)は、森林・水域・陰影のレイヤーを z5〜z12 に収録する。
+- [国土地理院の全国標高データ](../gsi_elevation/README.md#全国標高-sqlite-の生成と配布)は、標高レイヤーを可逆 WebP で z5〜z12 に収録する。

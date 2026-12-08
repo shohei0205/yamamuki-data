@@ -1,8 +1,10 @@
 ﻿# 国土地理院 全国標高データ
 
-地理院タイルの DEM10B から、標高を可逆 WebP で持つ方式と、100 m ごとの等高線をベクトルで持つ方式を比較する試作。両方式を同じ XYZ ズーム 10 の区画で生成する。既存の地表 Release とは独立して使う。
+地理院タイルの DEM10B から全国の標高タイルを生成し、可逆 WebP で SQLite に収録する。
 
-## 生成と表示
+## 標高と等高線の比較
+
+比較用の画面では、可逆 WebP から描く等高線と、元の標高値から抽出した 100 m 間隔のベクトル等高線を、同じ XYZ ズーム 10 の区画で見比べられる。
 
 Python に NumPy と WebP 対応の Pillow を用意する。入力には [DEM10B の PNG](https://maps.gsi.go.jp/development/demtile.html) を `14/<x>/<y>.png` に並べたものを使う。リポジトリのルートから実行する。
 
@@ -28,7 +30,7 @@ python surface/gsi_elevation/generate.py D:/Work/EarthData/GSI/DEM10B/14 build/e
 
 ## 全国標高 SQLite の生成と配布
 
-全国標高は、森林・水域・陰影の ESA WorldCover 地表 SQLite とは別の Release で配布する。標高のみの SQLite に z5〜z12 を収録するには、全国の z12 タイルを DEM10B から生成し、z5〜z11 に縮小する。下位レベルは直上の 2 × 2 画素の有効値を平均し、同じ標高コードに丸める。
+標高のみの SQLite に z5〜z12 を収録するには、全国の z12 タイルを DEM10B から生成し、z5〜z11 に縮小する。下位レベルは直上の 2 × 2 画素の有効値を平均し、同じ標高コードに丸める。
 
 ```powershell
 python surface/gsi_elevation/generate.py D:/Work/EarthData/GSI/DEM10B/14 build/elevation-japan-z12 --all --zoom 12 --webp-only --jobs 8
@@ -48,7 +50,7 @@ cargo run --release --manifest-path surface/Cargo.toml -p surface-tool -- valida
 pwsh -NoProfile -File surface/scripts/prepare_release.ps1 -Dataset gsi_elevation -Package all -Database build/gsi-elevation-z12.sqlite3 -OutputDirectory build/gsi-elevation-release -DataTimestamp $generated.ToString("yyyy-MM-ddTHH:mm:ssZ")
 ```
 
-下書き作成から正式公開までは[地表データの公開](../README.md#地表データの公開)を参照。ESA WorldCover 側の既存 Release には森林・水域・描画済みの陰影を収録する。
+下書き作成から正式公開までは[地表データの公開](../README.md#地表データの公開)を参照。
 
 ## 出力
 
