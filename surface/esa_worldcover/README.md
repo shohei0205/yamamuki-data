@@ -238,4 +238,4 @@ cargo run --locked --release --manifest-path surface/Cargo.toml --bin surface-to
 
 Release の下書き加工で、通常の SQLite に加えて `esa-worldcover-z12.range.bin` と `esa-worldcover-z12.range.manifest.json` を添付する。アーカイブは区画ごとの SQLite を連結したもので、森林・水域・陰影をまとめて収録する。z5〜z8 は z5 区画、z9〜z12 は z9 区画でまとめる。
 
-索引とアーカイブの仕様は [範囲ダウンロード用アーカイブ形式](../../formats/range-archive.md) を参照する。添付とハッシュの照合は `surface/tests/publish_release.ps1` の模擬 Release テストで確認する。
+索引とアーカイブの仕様は [範囲ダウンロード用アーカイブ形式](../../formats/range-archive.md) を参照する。添付とハッシュの照合は [模擬 Release テスト](../tests/publish_release.ps1) で確認する。ビューワーでの操作は [地表・地形の範囲ダウンロード](../../viewer/README.md#地表地形の範囲ダウンロード) を参照する。

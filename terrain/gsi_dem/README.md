@@ -79,7 +79,7 @@ $dem = 'D:/Work/EarthData/GSI/DEM10B/14'
 
 ## 配布SQLiteと公開
 
-Release の加工時には最大 z13 の全国 SQLite から `gsi-terrain-z13.range.bin` と `gsi-terrain-z13.range.manifest.json` も作る。z6〜z8 は z5 区画、z9〜z13 は z9 区画で取得できる。各区画を復号検査し、アーカイブと索引を通常の添付ファイルと一緒に検証する。形式と取得手順は [範囲ダウンロード用アーカイブ形式](../../formats/range-archive.md) を参照する。
+Release の加工時には最大 z13 の全国 SQLite から `gsi-terrain-z13.range.bin` と `gsi-terrain-z13.range.manifest.json` も作る。z6〜z8 は z5 区画、z9〜z13 は z9 区画で取得できる。各区画を復号検査し、アーカイブと索引を通常の添付ファイルと一緒に検証する。形式と取得手順は [範囲ダウンロード用アーカイブ形式](../../formats/range-archive.md)、ビューワーでの操作は [地表・地形の範囲ダウンロード](../../viewer/README.md#地表地形の範囲ダウンロード) を参照する。
 
 z9 以上の差分圧縮では、同じ z9 区画に含まれる親タイルの制御点だけを使う。区画外の親から継承していた点はタイルの本文に保存し、差分で小さくならない場合は独立形式を使う。従来の圧縮結果に区画外への参照がある場合は、圧縮結果を新しい出力先に作る。
 

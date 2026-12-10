@@ -92,7 +92,7 @@ SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを�
 | `schemaVersion` | integer | 両方 | `1` |
 | `datasetId` | string | 両方 | 区画 SQLite の `datasets.id` と同じ値 |
 | `title` | string | 両方（任意） | データセットの表示名 |
-| `layers` | array | 地表（任意） | 収録する地表レイヤーを描画順に並べる。各要素の `id` と `role` は区画 SQLite の `surface_layers` と同じ値 |
+| `layers` | array | 地表の両方（任意） | アーカイブに収録する地表レイヤーを描画順に並べたオブジェクトの配列。各要素の文字列 `id` と `role` は区画 SQLite の `surface_layers` と同じ値 |
 | `version` | string | 両方 | 区画 SQLite の `datasets.data_version` と同じ配布版 |
 | `downloadUrl` | string | 両方 | 同じ Release の `*.range.bin` を指す HTTPS URL |
 | `sections` | array | 両方 | 1 件以上の区画をアーカイブのバイト順に並べた配列 |
