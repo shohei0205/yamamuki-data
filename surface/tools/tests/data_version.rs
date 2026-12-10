@@ -7,7 +7,11 @@ fn reidentify_preserves_input_and_compressed_tiles() {
     let input = folder.path().join("input.sqlite3");
     let output = folder.path().join("output.sqlite3");
     let source = Connection::open(&input).unwrap();
-    db::initialize(&source).unwrap();
+    // 公開済みの STRICT 版を入力にしても、配布用の出力は互換スキーマになる。
+    let legacy_schema = include_str!("../../common/src/schema.sql")
+        .replace(") WITHOUT ROWID;", ") WITHOUT ROWID, STRICT;")
+        .replace("\n);", "\n) STRICT;");
+    source.execute_batch(&legacy_schema).unwrap();
     source
         .execute_batch(
             r#"
@@ -29,6 +33,16 @@ fn reidentify_preserves_input_and_compressed_tiles() {
         .unwrap();
     assert!(status.success());
     let result = db::open(&output).unwrap();
+    let strict = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE sql LIKE '%STRICT%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(strict(&source) > 0);
+    assert_eq!(strict(&result), 0);
     let before = db::datasets(&source).unwrap().remove(0);
     let after = db::datasets(&result).unwrap().remove(0);
     assert_eq!(before.data_version, "0.1.0");

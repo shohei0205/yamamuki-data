@@ -223,6 +223,33 @@ pub fn validate(db: &Connection) -> Result<()> {
                 dataset.id
             );
         }
+        for table in ["surface_layers", "terrain_levels"] {
+            let mut query = db.prepare(&format!(
+                "SELECT settings_json FROM {table} WHERE dataset_key=?1"
+            ))?;
+            let mut rows = query.query([dataset.key])?;
+            while let Some(row) = rows.next()? {
+                let settings: String = row.get(0)?;
+                serde_json::from_str::<serde_json::Map<String, Value>>(&settings).with_context(
+                    || format!("{table} の settings_json は JSON オブジェクトにしてください"),
+                )?;
+            }
+        }
+        if dataset.kind == "points" {
+            let mut query =
+                db.prepare("SELECT point_id,payload_json FROM point_records WHERE dataset_key=?1")?;
+            let mut rows = query.query([dataset.key])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let payload: String = row.get(1)?;
+                let point: serde_json::Map<String, Value> = serde_json::from_str(&payload)
+                    .with_context(|| format!("地点 {id} の payload_json が不正です"))?;
+                ensure!(
+                    point.get("id").and_then(Value::as_str) == Some(id.as_str()),
+                    "地点 {id} の point_id が JSON の id と一致しません"
+                );
+            }
+        }
         let sources = dataset
             .metadata
             .get("sources")
