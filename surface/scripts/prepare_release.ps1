@@ -70,7 +70,10 @@ try {
     if ($terrainTool) {
         $selection = ConvertTo-Json -InputObject @($config.selection.terrain) -Compress
         & $terrainTool select-levels $inputFile.FullName $stagedDatabase $selection
-    } else { Copy-Item -LiteralPath $inputFile.FullName -Destination $stagedDatabase }
+    } else {
+        # 旧版の SQLite も、現在の配布スキーマで新しいファイルに書き出す。
+        & $tool merge $stagedDatabase $inputFile.FullName
+    }
     & $tool validate $stagedDatabase
     if ($terrainTool) { & $terrainTool validate $stagedDatabase }
     if ($generationManifest -and $generationManifest.sha256 -cne (Get-FileHash -LiteralPath $inputFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) {

@@ -199,3 +199,68 @@ fn recomposes_surface_with_different_zoom_sets_per_layer() {
         assert!(db::datasets(&rejected).unwrap().is_empty());
     }
 }
+
+#[test]
+fn compatible_schema_keeps_type_and_json_validation() {
+    let conn = container();
+    conn.execute_batch(
+        "INSERT INTO datasets VALUES(1,'peaks','points','山頂','2026',6,'{}');
+         INSERT INTO datasets VALUES(2,'heights','terrain','地形','2026',1,'{}');
+         INSERT INTO terrain_levels VALUES(2,1,6,'{}');
+         INSERT INTO terrain_tiles VALUES(2,1,1,1,'test',x'01');
+         INSERT INTO point_records VALUES(1,0,'peak','{}');",
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE point_records SET payload_json=?1",
+        [r#"{"id":"peak"}"#],
+    )
+    .unwrap();
+    let schema: String = conn
+        .query_row(
+            "SELECT group_concat(sql) FROM sqlite_master WHERE sql IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for unavailable in ["STRICT", "json_valid(", "json_type(", "json_extract("] {
+        assert!(!schema.contains(unavailable), "{unavailable}");
+    }
+    assert!(conn.execute("UPDATE terrain_levels SET z=6.5", []).is_err());
+    assert!(
+        conn.execute("UPDATE terrain_tiles SET payload='text'", [])
+            .is_err()
+    );
+    db::validate(&conn).unwrap();
+
+    conn.execute("UPDATE terrain_levels SET settings_json='[]'", [])
+        .unwrap();
+    assert!(
+        db::validate(&conn)
+            .unwrap_err()
+            .to_string()
+            .contains("settings_json")
+    );
+    conn.execute("UPDATE terrain_levels SET settings_json='{}'", [])
+        .unwrap();
+
+    conn.execute("UPDATE point_records SET payload_json='[]'", [])
+        .unwrap();
+    assert!(
+        db::validate(&conn)
+            .unwrap_err()
+            .to_string()
+            .contains("payload_json")
+    );
+    conn.execute(
+        "UPDATE point_records SET payload_json=?1",
+        [r#"{"id":"other"}"#],
+    )
+    .unwrap();
+    assert!(
+        db::validate(&conn)
+            .unwrap_err()
+            .to_string()
+            .contains("point_id")
+    );
+}
