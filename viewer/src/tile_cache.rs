@@ -55,12 +55,32 @@ fn save_entry(path: &Path, policy: &CachePolicy, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Transfer {
+    Cached,
+    Started,
+    Response(u16),
+    Received(usize),
+}
+
+#[cfg(test)]
 pub fn load<T>(
     client: &Client,
     url: &str,
     path: &Path,
     user_agent: &str,
     decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<Option<(T, Duration)>> {
+    load_observed(client, url, path, user_agent, decode, |_| {})
+}
+
+pub fn load_observed<T>(
+    client: &Client,
+    url: &str,
+    path: &Path,
+    user_agent: &str,
+    decode: impl Fn(&[u8]) -> Result<T>,
+    mut observe: impl FnMut(Transfer),
 ) -> Result<Option<(T, Duration)>> {
     let mut request = Request::get(url)
         .header(header::USER_AGENT, user_agent)
@@ -70,6 +90,7 @@ pub fn load<T>(
         Ok((policy, body)) => match policy.before_request(&request, SystemTime::now()) {
             BeforeRequest::Fresh(_) => {
                 if let Ok(image) = decode(&body) {
+                    observe(Transfer::Cached);
                     return Ok(Some((image, policy.time_to_live(SystemTime::now()))));
                 }
                 None
@@ -87,7 +108,14 @@ pub fn load<T>(
         Err(_) => None,
     };
 
+    observe(Transfer::Started);
     let response = fetch.send()?;
+    observe(Transfer::Response(response.status().as_u16()));
+    let mut read = |response: reqwest::blocking::Response| -> Result<_> {
+        let body = read_body(response.error_for_status()?)?;
+        observe(Transfer::Received(body.len()));
+        Ok(body)
+    };
     if response.status() == StatusCode::NOT_FOUND {
         let _ = fs::remove_file(path);
         return Ok(None);
@@ -107,9 +135,7 @@ pub fn load<T>(
     let (policy, body) = match prior {
         Some((old, body)) => match old.after_response(&request, &metadata, now) {
             AfterResponse::NotModified(policy, _) => (policy, body),
-            AfterResponse::Modified(policy, _) => {
-                (policy, read_body(response.error_for_status()?)?)
-            }
+            AfterResponse::Modified(policy, _) => (policy, read(response)?),
         },
         None => {
             let policy = CachePolicy::new_options(
@@ -121,7 +147,7 @@ pub fn load<T>(
                     ..Default::default()
                 },
             );
-            (policy, read_body(response.error_for_status()?)?)
+            (policy, read(response)?)
         }
     };
     let image = decode(&body).inspect_err(|_| {
@@ -177,18 +203,36 @@ mod tests {
             .build()
             .unwrap();
         let fetch = || {
-            load(&client, &url, &path, "viewer-test", |bytes| {
-                Ok(bytes.to_vec())
-            })
+            let mut events = Vec::new();
+            let tile = load_observed(
+                &client,
+                &url,
+                &path,
+                "viewer-test",
+                |bytes| Ok(bytes.to_vec()),
+                |event| events.push(event),
+            )
             .unwrap()
-            .unwrap()
+            .unwrap();
+            (tile, events)
         };
-        assert_eq!(fetch().0, b"tile");
-        let (body, ttl) = fetch();
+        let ((body, _), events) = fetch();
         assert_eq!(body, b"tile");
+        assert_eq!(
+            events,
+            [
+                Transfer::Started,
+                Transfer::Response(200),
+                Transfer::Received(4)
+            ]
+        );
+        let ((body, ttl), events) = fetch();
+        assert_eq!(body, b"tile");
+        assert_eq!(events, [Transfer::Started, Transfer::Response(304)]);
         assert!(ttl > Duration::from_secs(86000));
         server.join().unwrap();
-        let (body, ttl) = fetch();
+        let ((body, ttl), events) = fetch();
+        assert_eq!(events, [Transfer::Cached]);
         assert_eq!(body, b"tile");
         assert!(ttl > Duration::from_secs(86000));
     }

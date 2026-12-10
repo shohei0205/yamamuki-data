@@ -1,3 +1,4 @@
+mod surface_range;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -129,6 +130,9 @@ fn main() -> Result<()> {
                 db::copy_surface_layers(destination, &db::open(Path::new(input))?, &ids)
             })
         }
+        ("pack-range", [input, archive, manifest, url]) => {
+            surface_range::write(Path::new(input), Path::new(archive), Path::new(manifest), url.to_str().context("配布URLがUTF-8ではありません")?)
+        }
         ("select-surface", [input, output, selection]) => {
             let selection: db::SurfaceSelection = serde_json::from_str(
                 selection
@@ -236,6 +240,6 @@ fn main() -> Result<()> {
 
 fn usage() -> Result<()> {
     anyhow::bail!(
-        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
+        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
     );
 }

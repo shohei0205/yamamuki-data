@@ -135,6 +135,10 @@ impl Info {
             data: None,
         }
     }
+    pub fn file_path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn reset_coverage_visibility(&mut self) {
         self.coverage_visibility = Default::default();
     }

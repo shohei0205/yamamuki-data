@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 egui_extras = { version = "0.31.1", default-features = false }
 resvg = { version = "0.45", default-features = false }
 tempfile = "3"
+sha2 = "0.10"
 yamamuki-data-sqlite = { path = "../surface/common" }
 
 yamamuki-terrain-view = { path = "terrain" }

@@ -10,7 +10,7 @@ $layerIds = if ($Kind -eq 'terrain') { @('terrain') } else { @('forest','hillsha
 . (Join-Path $scripts 'release_config.ps1')
 $config = Read-SurfaceReleaseConfig $datasetName 'all' $Kind
 $variants = @($config) + @($config.splitPackages)
-$assetCount = 2 * $variants.Count + 1
+$assetCount = 2 * $variants.Count + 3
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('surface-publish-test-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $inputDir = Join-Path $testRoot 'input'
@@ -172,6 +172,17 @@ try {
     if ($state.body.Contains('共通Actionで試用公開できます') -or
         !$state.body.Contains('## 配布ファイル') -or !$state.body.Contains('## 出典')) {
         throw '配布向け説明に置き換わっていません。'
+    }
+    $stem = [IO.Path]::GetFileNameWithoutExtension($config.fileName)
+    $archive = "$stem.range.bin"
+    $index = "$stem.range.manifest.json"
+    $range = Get-Content -LiteralPath (Join-Path $inputDir $index) -Raw | ConvertFrom-Json
+    if ($range.schemaFormat -cne "yamamuki-$Kind-range" -or
+        $range.downloadUrl -cne "https://github.com/$repo/releases/download/$tag/$archive" -or
+        $range.version -cne $manifest.version -or $range.sections.Count -lt 2 -or
+        $range.sha256 -cne $state.assets[$archive].digest.Substring(7) -or
+        !$state.body.Contains($index) -or !$state.body.Contains($archive)) {
+        throw '範囲配布の添付または配布本文が不正です。'
     }
     $previousRowPosition = -1
     foreach ($z in @($variants | ForEach-Object { ($_.selection[$layerIds[0]] | Measure-Object -Maximum).Maximum } | Sort-Object)) {

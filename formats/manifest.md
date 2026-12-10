@@ -80,6 +80,35 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 
 SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを直接配布し、`dataSchemaVersion` と `metadata` の対応は [山むきSQLiteコンテナ仕様](sqlite.md#配布manifest) を参照する。地表の収録レイヤーとズームはSQLiteのテーブルから取得する。
 
+### 範囲配布の索引
+
+地表・地形の範囲配布版には、外部索引 `*.range.manifest.json` が付く。ここで定める `schemaVersion: 1` は範囲配布索引の版。通常の SQLite に付く共通 manifest は、引き続き `schemaFormat: "yamamuki-manifest"` と `schemaVersion: 6` で識別する。区画の選び方、バイト配置、取得手順は [範囲ダウンロード用アーカイブ形式](range-archive.md) を参照する。
+
+外部索引と内蔵索引はどちらも、UTF-8、BOM なしの JSON オブジェクト。下表の「外部のみ」の項目を除き、値は両方で共通とする。
+
+| 項目 | JSON の型 | 収録先 | 内容 |
+|---|---|---|---|
+| `schemaFormat` | string | 両方 | 地表は `yamamuki-surface-range`、地形は `yamamuki-terrain-range` |
+| `schemaVersion` | integer | 両方 | `1` |
+| `datasetId` | string | 両方 | 区画 SQLite の `datasets.id` と同じ値 |
+| `title` | string | 両方（任意） | データセットの表示名 |
+| `layers` | array | 地表（任意） | 収録する地表レイヤーを描画順に並べる。各要素の `id` と `role` は区画 SQLite の `surface_layers` と同じ値 |
+| `version` | string | 両方 | 区画 SQLite の `datasets.data_version` と同じ配布版 |
+| `downloadUrl` | string | 両方 | 同じ Release の `*.range.bin` を指す HTTPS URL |
+| `sections` | array | 両方 | 1 件以上の区画をアーカイブのバイト順に並べた配列 |
+| `sizeBytes` | integer | 外部のみ | 内蔵索引と末尾の 16 バイトを含むアーカイブ全体のバイト数 |
+| `sha256` | string | 外部のみ | 内蔵索引と末尾の 16 バイトを含むアーカイブ全体の SHA-256。小文字の 16 進数 64 文字 |
+
+`sections` の各要素は一区画を表す。
+
+| 項目 | JSON の型 | 内容 |
+|---|---|---|
+| `z`, `x`, `y` | integer | 配布区画の XYZ。z は 5 または 9。x と y は 0 以上で `2^z` 未満。同じ XYZ は一度だけ記載する |
+| `levels` | array | 区画 SQLite が収録する元タイルのズーム。整数を重複なく昇順で並べる |
+| `offset` | integer | アーカイブ先頭からの開始バイト位置。最初は 0。以後は直前の `offset + sizeBytes` と一致する |
+| `sizeBytes` | integer | 区画 SQLite のバイト数。正の整数 |
+| `sha256` | string | 区画 SQLite 全体の SHA-256。小文字の 16 進数 64 文字 |
+
 ## 読み込みと検証
 
 現行形式では、各 object に未知の項目を許可し、読み手はそれを解釈しない。既知の項目の型・必須条件・重複などの制約は維持する。

@@ -233,3 +233,9 @@ cargo run --locked --release --manifest-path surface/Cargo.toml --bin surface-to
 - 収録された既定色を使う場合、森林濃度0、陰影136、水域濃度0の有効画素は背景色 `[224,216,196,255]`。水域濃度255の画素は `[114,172,204,255]`。森林タイルの行がなく、水域濃度0なら出力は透明。
 
 森林・水域・陰影を別のレベルにしても位置が一致することと、タイル行のない箇所が背景へ抜けることを確認する。
+
+## 範囲ダウンロード用の配布ファイル
+
+Release の下書き加工で、通常の SQLite に加えて `esa-worldcover-z12.range.bin` と `esa-worldcover-z12.range.manifest.json` を添付する。アーカイブは区画ごとの SQLite を連結したもので、森林・水域・陰影をまとめて収録する。z5〜z8 は z5 区画、z9〜z12 は z9 区画でまとめる。
+
+索引とアーカイブの仕様は [範囲ダウンロード用アーカイブ形式](../../formats/range-archive.md) を参照する。添付とハッシュの照合は `surface/tests/publish_release.ps1` の模擬 Release テストで確認する。

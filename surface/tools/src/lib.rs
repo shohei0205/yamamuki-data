@@ -1,3 +1,5 @@
+pub mod range_archive;
+
 use anyhow::{Result, ensure};
 use std::path::Path;
 use tempfile::NamedTempFile;

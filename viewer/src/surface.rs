@@ -1,4 +1,16 @@
 //! 共通SQLiteの地表を読み、可視タイルだけを背景で合成する。
+
+pub fn layer_name<'a>(id: &'a str, role: &str) -> Option<&'a str> {
+    match (id, role) {
+        ("forest", "mask") => Some("森林"),
+        ("water", "mask") => Some("水域"),
+        ("hillshade", "hillshade") => Some("陰影"),
+        // 予約IDとroleが食い違う行と、旧版の補助レイヤーは読み飛ばす。
+        ("forest" | "water" | "hillshade", _) | (_, "coverage") => None,
+        _ => Some(id),
+    }
+}
+
 use crate::map::{Lod, Source as MapSource, TILE_SIZE, Tile, View};
 use crate::{lod_fade, surface_palette::Palette, surface_shade};
 use anyhow::{Result, bail, ensure};
@@ -37,6 +49,7 @@ enum Role {
 
 struct Layer {
     key: i64,
+    draw_order: i64,
     id: String,
     name: String,
     role: Role,
@@ -53,12 +66,17 @@ struct Dataset {
     coverage: crate::coverage::Coverage,
     work_areas: Option<HashSet<(u32, u32)>>,
     complete_tile_extent: bool,
+    partial_range: bool,
     layers: Vec<Layer>,
     bounds: [[f64; 2]; 2],
 }
 
+mod shards;
+pub(crate) use shards::{Index as ShardIndex, Section as ShardSection};
+
 pub struct Source {
     path: PathBuf,
+    shards: Option<Arc<shards::Catalog>>,
     identity: PathBuf,
     size_bytes: Option<u64>,
     datasets: Vec<Arc<Dataset>>,
@@ -66,6 +84,13 @@ pub struct Source {
 
 impl Source {
     pub fn open(path: PathBuf) -> Result<Self> {
+        if shards::recognizes(&path) {
+            return shards::Catalog::open(path);
+        }
+        Self::open_sqlite(path, false)
+    }
+
+    fn open_sqlite(path: PathBuf, partial: bool) -> Result<Self> {
         let conn = db::open(&path)?;
         let mut datasets = Vec::new();
         for dataset in db::datasets(&conn)? {
@@ -74,16 +99,14 @@ impl Source {
             }
             let mut layers = Vec::new();
             for layer in db::surface_layers(&conn, dataset.key)? {
-                let (role, name) = match (layer.id.as_str(), layer.role.as_str()) {
-                    ("forest", "mask") => (Role::Mask, "森林"),
-                    ("water", "mask") => (Role::Mask, "水域"),
-                    ("hillshade", "hillshade") => (Role::Hillshade, "陰影"),
-                    // 予約IDとroleが食い違う行と、旧版の補助レイヤーは読み飛ばす。
-                    ("forest" | "water" | "hillshade", _) | (_, "coverage") => continue,
-                    (id, "rgb") => (Role::Rgb, id),
-                    (id, "mask") => (Role::Mask, id),
-                    (id, "hillshade") => (Role::Hillshade, id),
-                    (_, other) => bail!("未対応の地表レイヤー: {other}"),
+                let Some(name) = layer_name(&layer.id, &layer.role) else {
+                    continue;
+                };
+                let role = match layer.role.as_str() {
+                    "rgb" => Role::Rgb,
+                    "mask" => Role::Mask,
+                    "hillshade" => Role::Hillshade,
+                    other => bail!("未対応の地表レイヤー: {other}"),
                 };
                 let settings: Settings = serde_json::from_value(layer.settings)?;
                 if matches!(role, Role::Mask) {
@@ -114,6 +137,10 @@ impl Source {
                     .collect();
                 layers.push(Layer {
                     key: layer.key,
+                    draw_order: conn.query_row(
+                        "SELECT draw_order FROM surface_layers WHERE dataset_key=?1 AND layer_key=?2",
+                        (dataset.key, layer.key), |row| row.get(0),
+                    )?,
                     name: name.to_owned(),
                     id: layer.id,
                     role,
@@ -122,29 +149,33 @@ impl Source {
                     credits,
                 });
             }
-            let mut bounds = [[1.0f64; 2], [0.; 2]];
-            for layer in &layers {
-                for level in &layer.levels {
-                    let extent = conn.query_row(
-                        "SELECT min(x),min(y),max(x),max(y) FROM surface_tiles
-                         WHERE dataset_key=?1 AND layer_key=?2 AND z=?3",
-                        (dataset.key, layer.key, level.z),
-                        |row| {
-                            Ok([
-                                row.get::<_, Option<u32>>(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                            ])
-                        },
-                    )?;
-                    if let [Some(left), Some(top), Some(right), Some(bottom)] = extent {
-                        let side = f64::from(1u32 << level.z);
-                        for (axis, (lo, hi)) in
-                            [(left, right), (top, bottom)].into_iter().enumerate()
-                        {
-                            bounds[0][axis] = bounds[0][axis].min(f64::from(lo) / side);
-                            bounds[1][axis] = bounds[1][axis].max(f64::from(hi + 1) / side);
+            let coverage = crate::coverage::Coverage::from_metadata(&dataset.metadata, true)?;
+            let coverage_bounds = if partial { coverage.bounds() } else { None };
+            let mut bounds = coverage_bounds.unwrap_or([[1.0; 2], [0.; 2]]);
+            if coverage_bounds.is_none() {
+                for layer in &layers {
+                    for level in &layer.levels {
+                        let extent = conn.query_row(
+                            "SELECT min(x),min(y),max(x),max(y) FROM surface_tiles
+                             WHERE dataset_key=?1 AND layer_key=?2 AND z=?3",
+                            (dataset.key, layer.key, level.z),
+                            |row| {
+                                Ok([
+                                    row.get::<_, Option<u32>>(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                ])
+                            },
+                        )?;
+                        if let [Some(left), Some(top), Some(right), Some(bottom)] = extent {
+                            let side = f64::from(1u32 << level.z);
+                            for (axis, (lo, hi)) in
+                                [(left, right), (top, bottom)].into_iter().enumerate()
+                            {
+                                bounds[0][axis] = bounds[0][axis].min(f64::from(lo) / side);
+                                bounds[1][axis] = bounds[1][axis].max(f64::from(hi + 1) / side);
+                            }
                         }
                     }
                 }
@@ -154,7 +185,8 @@ impl Source {
                 let complete_tile_extent = layers
                     .iter()
                     .any(|layer| layer.settings.complete_tile_extent == Some(true));
-                let work_areas = if dataset.id == "esa-worldcover-japan" && !complete_tile_extent {
+                let partial_range = partial || dataset.metadata["partialRange"].as_bool() == Some(true);
+                let work_areas = if dataset.id == "esa-worldcover-japan" && !complete_tile_extent && !partial_range {
                     let mut query = conn.prepare(
                         "SELECT t.x,t.y FROM surface_tiles t
                          JOIN surface_layers l USING (dataset_key,layer_key)
@@ -172,10 +204,11 @@ impl Source {
                 datasets.push(Arc::new(Dataset {
                     work_areas,
                     complete_tile_extent,
+                    partial_range,
                     key: dataset.key,
                     label: format!("{} ({})", dataset.title, dataset.data_version),
                     metadata_json: serde_json::to_string_pretty(&dataset.metadata)?,
-                    coverage: crate::coverage::Coverage::from_metadata(&dataset.metadata, true)?,
+                    coverage,
                     info: dataset,
                     layers,
                     bounds,
@@ -192,6 +225,7 @@ impl Source {
             path,
             identity,
             datasets,
+            shards: None,
         })
     }
 }
@@ -274,10 +308,20 @@ struct DecodedTiles {
     order: VecDeque<(i64, i64, Tile)>,
 }
 
+trait TileReader {
+    fn read_tile(&self, dataset: i64, layer: i64, tile: Tile) -> Result<Option<image::DynamicImage>>;
+}
+
+impl TileReader for Connection {
+    fn read_tile(&self, dataset: i64, layer: i64, tile: Tile) -> Result<Option<image::DynamicImage>> {
+        db::surface_tile(self, dataset, layer, tile.z, tile.x, tile.y)
+    }
+}
+
 impl DecodedTiles {
     fn get(
         &mut self,
-        conn: &Connection,
+        conn: &dyn TileReader,
         dataset: i64,
         layer: i64,
         tile: Tile,
@@ -286,7 +330,7 @@ impl DecodedTiles {
         if let Some(image) = self.images.get(&key) {
             return Ok(image.clone());
         }
-        let image = db::surface_tile(conn, dataset, layer, tile.z, tile.x, tile.y)?
+        let image = conn.read_tile(dataset, layer, tile)?
             .map(|image| Arc::new(image.into_rgba8()));
         // 大きな汎用タイルの復号結果は作業キャッシュに保持しない。
         if image.as_ref().is_none_or(|image| image.width() <= 512) {
@@ -317,8 +361,17 @@ struct ComposedTile {
     background_gain: Option<Vec<f32>>,
 }
 
+#[cfg(test)]
+pub(crate) fn render_test_range_tile(path: &Path, tile: Tile) -> Result<Option<egui::Color32>> {
+    let source = Source::open(path.to_owned())?;
+    let reader = shards::Reader::new(source.shards.ok_or_else(|| anyhow::anyhow!("区画索引ではありません"))?);
+    let set = &source.datasets[0];
+    let image = composite(&reader, set, tile, 1, &[Some(tile.z)], false, &[false])?.image;
+    Ok(image.map(|image| image.pixels[image.pixels.len() / 2]))
+}
+
 fn composite(
-    conn: &Connection,
+    conn: &dyn TileReader,
     set: &Dataset,
     tile: Tile,
     pixels: usize,
@@ -339,7 +392,7 @@ fn composite(
 }
 
 fn composite_cached(
-    conn: &Connection,
+    conn: &dyn TileReader,
     set: &Dataset,
     tile: Tile,
     pixels: usize,
@@ -364,7 +417,8 @@ fn composite_cached(
     let mut has_base = false;
     for (index, (layer, &z)) in set.layers.iter().zip(levels).enumerate() {
         let Some(z) = z else { continue };
-        let fallback = set.complete_tile_extent && auto_levels.get(index) == Some(&true);
+        let fallback = set.partial_range
+            || (set.complete_tile_extent && auto_levels.get(index) == Some(&true));
         let is_shade = matches!(layer.role, Role::Hillshade);
         let mask_color = decoded.palette.mask(&layer.id).or(layer.settings.color);
         // オンライン地図に掛ける陰影と、ローカルの地表画像を分けておく。
@@ -863,10 +917,16 @@ enum LayerStats {
 }
 
 impl LayerStats {
-    fn load(ctx: egui::Context, path: PathBuf, dataset: i64, layer: i64) -> Self {
+    fn load(ctx: egui::Context, source: &Source, dataset: i64, layer: i64) -> Self {
+        let path = source.path.clone();
+        let shards = source.shards.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(read_layer_stats(&path, dataset, layer));
+            let result = match shards {
+                Some(shards) => shards.layer_stats(dataset, layer),
+                None => read_layer_stats(&path, dataset, layer),
+            };
+            let _ = sender.send(result);
             ctx.request_repaint();
         });
         Self::Loading(receiver)
@@ -996,6 +1056,17 @@ impl Surface {
         self.fit = false;
         Ok(())
     }
+    pub(crate) fn inherit_range_options(&mut self, previous: &Self) {
+        self.enabled = previous.enabled;
+        let old = &previous.source.datasets[previous.dataset].layers;
+        let new = &self.source.datasets[self.dataset].layers;
+        for (layer, options) in new.iter().zip(&mut self.options) {
+            if let Some(index) = old.iter().position(|item| item.id == layer.id) {
+                *options = previous.options[index];
+            }
+        }
+    }
+
     pub fn new(ctx: &egui::Context, source: Source) -> Self {
         let (jobs, incoming) = mpsc::channel::<Key>();
         let (replies, outgoing) = mpsc::channel();
@@ -1004,8 +1075,12 @@ impl Surface {
             let (incoming, replies, ctx) = (incoming.clone(), replies.clone(), ctx.clone());
             let datasets = source.datasets.clone();
             let path = source.path.clone();
+            let shards = source.shards.clone();
             std::thread::spawn(move || {
-                let conn = db::open(&path);
+                let conn: Result<Box<dyn TileReader>> = match shards {
+                    Some(shards) => Ok(Box::new(shards::Reader::new(shards))),
+                    None => db::open(&path).map(|db| Box::new(db) as Box<dyn TileReader>),
+                };
                 let mut decoded = DecodedTiles::default();
                 loop {
                     let job = incoming.lock().expect("surface queue").recv();
@@ -1014,7 +1089,7 @@ impl Surface {
                     decoded.gutter = job.gutter;
                     let result = match &conn {
                         Ok(conn) => composite_cached(
-                            conn,
+                            conn.as_ref(),
                             &datasets[job.dataset],
                             job.tile,
                             job.pixels,
@@ -1124,6 +1199,10 @@ impl Surface {
             })
             .max_by(f64::total_cmp)
     }
+    pub fn file_path(&self) -> &Path {
+        &self.source.path
+    }
+
     pub fn same_file(&self, source: &Source) -> bool {
         self.source.identity == source.identity
     }
@@ -1785,9 +1864,38 @@ pub struct PointLayer<'a> {
     pub show_info: &'a mut bool,
 }
 
+pub fn layer_lod_combo(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    level: &mut Option<u32>,
+    selected_z: Option<u32>,
+    levels: impl IntoIterator<Item = u32>,
+) -> egui::Response {
+    let label = selected_z.map_or_else(|| "—".to_owned(), |z| format!("z{z}"));
+    let current = if level.is_some() {
+        label
+    } else {
+        format!("自動 ({label})")
+    };
+    egui::ComboBox::from_id_salt(id)
+        .width(106.)
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(level, None, "自動");
+            for z in levels {
+                ui.selectable_value(level, Some(z), format!("z{z}"));
+            }
+        })
+        .response
+}
+
 pub fn layer_list(
     ui: &mut egui::Ui,
     surfaces: &mut [Surface],
+    range_sources: &[crate::range_data::Source],
+    range_displayed: &HashMap<String, PathBuf>,
+    range_enabled: &mut HashMap<String, bool>,
+    close_range: &mut Option<String>,
     mut point_layer: Option<PointLayer<'_>>,
     map_source: &mut MapSource,
     online_enabled: &mut bool,
@@ -1802,13 +1910,15 @@ pub fn layer_list(
     const LOD_WIDTH: f32 = 110.;
     const INFO_WIDTH: f32 = 36.;
 
-    enum Row {
+    enum Row<'a> {
         PointsGroup,
         Points,
         Online,
         Provider(&'static str),
         Map(MapSource),
         File(usize),
+        PendingFile(usize),
+        PendingLayer(usize, &'a str),
         Surface(usize, usize),
         Error(usize),
     }
@@ -1826,12 +1936,50 @@ pub fn layer_list(
         rows.extend(maps.iter().copied().map(Row::Map));
     }
     let mut reveal = None;
-    for (file, surface) in surfaces.iter_mut().enumerate() {
+    let range_surfaces: Vec<_> = range_sources.iter().enumerate()
+        .filter(|(_, source)| source.kind == "surface")
+        .map(|(index, source)| {
+            let file = range_displayed.get(&source.key)
+                .and_then(|path| surfaces.iter().position(|surface| surface.file_path() == path));
+            (index, file)
+        })
+        .collect();
+    let ordered = (0..surfaces.len())
+        .filter(|file| !range_surfaces.iter().any(|(_, index)| *index == Some(*file)))
+        .map(|file| (None, Some(file)))
+        .chain(range_surfaces.iter().copied().map(|(source, file)| (Some(source), file)));
+    for (source, file) in ordered {
+        let Some(file) = file else {
+            let source = source.expect("範囲配布");
+            rows.push(Row::PendingFile(source));
+            let layers = range_sources[source].layer_names()
+                .unwrap_or_else(|| vec!["レイヤー名は区画の取得後に表示します"]);
+            rows.extend(layers.into_iter().map(|name| Row::PendingLayer(source, name)));
+            continue;
+        };
+        let surface = &mut surfaces[file];
         if std::mem::take(&mut surface.reveal) {
             reveal = Some(rows.len());
         }
         rows.push(Row::File(file));
-        rows.extend((0..surface.options.len()).map(|layer| Row::Surface(file, layer)));
+        let layers = &surface.source.datasets[surface.dataset].layers;
+        let mut shown = vec![false; layers.len()];
+        if let Some(source) = source
+            && let Some(names) = range_sources[source].layer_names()
+        {
+            for name in names {
+                if let Some(index) = layers.iter().enumerate()
+                    .position(|(index, layer)| !shown[index] && layer.name == name)
+                {
+                    shown[index] = true;
+                    rows.push(Row::Surface(file, index));
+                } else {
+                    rows.push(Row::PendingLayer(source, name));
+                }
+            }
+        }
+        rows.extend(shown.into_iter().enumerate()
+            .filter_map(|(index, shown)| (!shown).then_some(Row::Surface(file, index))));
         if surface.error.is_some() {
             rows.push(Row::Error(file));
         }
@@ -2007,8 +2155,43 @@ pub fn layer_list(
                         *map_source = source;
                     }
                 }
+                Row::PendingFile(index) => {
+                    let source = &range_sources[index];
+                    row.col(|ui| {
+                        let mut enabled = range_enabled.get(&source.key).copied().unwrap_or(true);
+                        if ui.checkbox(&mut enabled, "").on_hover_text("範囲配布を有効にする").changed() {
+                            range_enabled.insert(source.key.clone(), enabled);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(source.title()).truncate())
+                            .on_hover_text(&source.label);
+                    });
+                    row.col(|ui| {
+                        source.info_button(ui, None);
+                        if ui.button("閉じる").clicked() {
+                            *close_range = Some(source.key.clone());
+                        }
+                    });
+                }
+                Row::PendingLayer(source, name) => {
+                    row.col(|ui| {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut true, ""));
+                    });
+                    row.col(|ui| {
+                        ui.add_space(LAYER_INDENT);
+                        ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+                    });
+                    row.col(|ui| {
+                        range_sources[source].info_button(ui, Some(name));
+                        ui.add_enabled_ui(false, |ui| {
+                            layer_lod_combo(ui, ("range-surface-lod", source, name), &mut None, None, []);
+                        }).response.on_disabled_hover_text("区画を取得すると LOD を変更できます");
+                    });
+                }
                 Row::File(file) => {
                     let surface = &mut surfaces[file];
+                    let was_enabled = surface.enabled;
                     row.col(|ui| {
                         ui.checkbox(&mut surface.enabled, "")
                             .on_hover_text("データセットの表示");
@@ -2020,6 +2203,13 @@ pub fn layer_list(
                     });
                     if name.clicked() && surface.source.datasets.len() == 1 {
                         surface.enabled = !surface.enabled;
+                    }
+                    if surface.enabled != was_enabled
+                        && let Some(source) = range_sources.iter().find(|source| {
+                            range_displayed.get(&source.key).is_some_and(|path| path == surface.file_path())
+                        })
+                    {
+                        range_enabled.insert(source.key.clone(), surface.enabled);
                     }
                     row.col(|ui| {
                         if ui.button("i").on_hover_text("地表ファイルの情報").clicked() {
@@ -2062,7 +2252,7 @@ pub fn layer_list(
                                     .or_insert_with(|| {
                                         LayerStats::load(
                                             ui.ctx().clone(),
-                                            surface.source.path.clone(),
+                                            &surface.source,
                                             set.key,
                                             layer.key,
                                         )
@@ -2077,27 +2267,13 @@ pub fn layer_list(
                         }
                         let selected_z =
                             level.or_else(|| auto_level(&layer.levels, zoom, surface_lod));
-                        let label = selected_z.map_or_else(|| "—".to_owned(), |z| format!("z{z}"));
-                        let current = if level.is_some() {
-                            label
-                        } else {
-                            format!("自動 ({label})")
-                        };
-                        lod_clicked = egui::ComboBox::from_id_salt((
-                            "surface-lod",
-                            &surface.source.identity,
-                            set.key,
-                            layer.key,
-                        ))
-                        .width(LOD_WIDTH - 4.)
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(level, None, "自動");
-                            for l in &layer.levels {
-                                ui.selectable_value(level, Some(l.z), format!("z{}", l.z));
-                            }
-                        })
-                        .response
+                        lod_clicked = layer_lod_combo(
+                            ui,
+                            ("surface-lod", &surface.source.identity, set.key, layer.key),
+                            level,
+                            selected_z,
+                            layer.levels.iter().map(|level| level.z),
+                        )
                         .clicked();
                     });
                     if surface.enabled
@@ -3101,6 +3277,36 @@ mod tests {
     }
 
     #[test]
+    fn partial_surface_uses_coarse_tiles_outside_the_detailed_download() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("partial.sqlite3");
+        let conn = Connection::open(&path)?;
+        db::initialize(&conn)?;
+        conn.execute_batch(
+            r#"INSERT INTO datasets VALUES(1,'esa-worldcover-japan','surface','地表','1',1,'{"partialRange":true}');
+               INSERT INTO surface_layers VALUES(1,1,'rgb','rgb',0,'[]','{}');
+               INSERT INTO surface_levels VALUES(1,1,8,'z8',2),(1,1,9,'z9',2);"#,
+        )?;
+        for (z, color) in [(8, [25, 160, 45]), (9, [180, 70, 25])] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            let image = image::RgbImage::from_pixel(2, 2, image::Rgb(color));
+            image.write_to(&mut png, image::ImageFormat::Png)?;
+            conn.execute(
+                "INSERT INTO surface_tiles VALUES(1,1,?1,0,0,1,?2)",
+                (z, png.get_ref()),
+            )?;
+        }
+        let source = Source::open(path)?;
+        let set = &source.datasets[0];
+        let detailed = composite(&conn, set, Tile { z:9, x:0, y:0 }, 2, &[Some(9)], false, &[false])?;
+        let coarse = composite(&conn, set, Tile { z:9, x:1, y:0 }, 2, &[Some(9)], false, &[false])?;
+        assert!(detailed.source_tiles.iter().any(|tile| tile.z == 9));
+        assert!(coarse.source_tiles.iter().any(|tile| tile.z == 8));
+        assert!(interior(&coarse.image.context("粗い地表が表示されません")?).iter().all(|color| color.a() > 0));
+        Ok(())
+    }
+
+    #[test]
     fn esa_ground_color_stays_inside_generated_work_areas() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("esa.sqlite3");
@@ -3380,6 +3586,10 @@ mod tests {
                             layer_list(
                                 ui,
                                 &mut surfaces,
+                                &[],
+                                &Default::default(),
+                                &mut Default::default(),
+                                &mut None,
                                 None,
                                 &mut map,
                                 &mut online_enabled,

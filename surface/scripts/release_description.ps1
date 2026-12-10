@@ -12,7 +12,7 @@ function Format-SurfaceReleaseZooms($Levels) {
     $segments -join ', '
 }
 
-function New-SurfaceReleaseDescription($Manifest, $Variants) {
+function New-SurfaceReleaseDescription($Manifest, $Variants, $RangeFiles = @()) {
     $entry = $Manifest.datasets[0]
     $generatedAt = if ($Manifest.dataTimestamp -is [datetime]) {
         $Manifest.dataTimestamp.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture)
@@ -52,6 +52,14 @@ function New-SurfaceReleaseDescription($Manifest, $Variants) {
             "| $sqliteLabel | $zooms | $size MiB | $manifestLabel |"
         }
         ''
+        if ($RangeFiles.Count) {
+            '## 範囲ダウンロード'
+            ''
+            $archive = [char]96 + $RangeFiles[0] + [char]96
+            $index = [char]96 + $RangeFiles[1] + [char]96
+            "索引 $index で範囲を選び、アーカイブ $archive から必要な区画を取得できます。"
+            ''
+        }
         '## 出典'
         ''
         foreach ($source in $Manifest.metadata.sources) {

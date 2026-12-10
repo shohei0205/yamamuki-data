@@ -902,7 +902,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde_json",
+ "sha2",
  "surface-tool",
+ "tempfile",
  "yamamuki-data-sqlite",
  "yamamuki-terrain",
 ]
