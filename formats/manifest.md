@@ -48,6 +48,7 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 | `uncompressedSizeBytes` | integer | 必須 | 展開後のデータ本体のバイト数。正の整数。SQLiteは `sizeBytes` と同じ値 | [版1] 追加 |
 | `dataTimestamp` | string | 必須 | manifest が指す配布データを生成した日時。UTC の ISO 8601（例: `2026-10-14T03:00:00Z`）。元データの編集日時・取得日時・Release の公開日時ではない | [版6] 追加 |
 | `metadata` | object | 必須 | データ本体の共通メタデータ。JSONは `metadata` をそのままコピーする。SQLiteはコンテナ仕様に従う。型・構造・制約は [metadata フォーマット](metadata.md) を参照。 | [版6] 追加 |
+| `surface_layers` | array | 地表で任意 | 地表レイヤーを描画順に並べたオブジェクトの配列。各要素の文字列 `id` と `role` は SQLite の `surface_layers` と同じ値 | [版6] 追加 |
 | `coverageSource` | object | 任意 | 提供範囲を作成した根拠の記録。`kind` により構造が異なり、読み手は解釈する必要がない。範囲の判定には `metadata.coverage` を使う | [版6.3] 追加（Issue #99） |
 | `pointCount` | integer | 廃止 | 版5の地点件数（必須）。版6では `metadata.pointCount` に移動する | [版1] 元の項目を追加<br>[版5] `mountainCount` から改名<br>[版6] 直下の項目を廃止 |
 | `latestPointTimestamp` | string または null | 廃止 | 版5の収録地点の最終編集日時の最大値（任意）。版6では `metadata.sources[].latestTimestamp` に移動する | [版3] 元の項目を追加<br>[版5] `latestMountainTimestamp` から改名し任意化<br>[版6] 直下の項目を廃止 |
@@ -56,6 +57,8 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 | `license` | string | 廃止 | 版5以前のデータセットの利用条件（必須）。版6では `metadata.sources[].license` に記載する | [版1] 追加<br>[版6] 廃止 |
 | `attribution` | string | 廃止 | 版5以前の出典表示（必須）。版6では `metadata.sources[].attribution` に記載する | [版1] 追加<br>[版6] 廃止 |
 | `supplementSources` | object | 廃止 | 版5の補足の出典一覧（任意）。版6では元データの出典とともに `metadata.sources` に統合する | [版5] 追加<br>[版6] 廃止 |
+| `datasetId` | string | 地表・地形の範囲配布で必須 | 区画 SQLite の `datasets.id` と同じデータセット識別子 | [版6] 追加 |
+| `rangeIndex` | object | 地表・地形の範囲配布で必須 | アーカイブに内蔵した索引の位置・サイズ・ハッシュ・圧縮方式。構造は [範囲配布の索引](#範囲配布の索引) を参照 | [版6] 追加 |
 
 地点データ版6では、地点 JSON の `metadata` を manifest の `metadata` にそのままコピーする。出典・タグ・件数・更新日時もこの object 内で保持する。地点用スキーマ `#/$defs/pointManifest` は `metadata.pointCount` を必須とし、その型と最小値は [共通 metadata スキーマ](../schemas/metadata-v1.schema.json) の正の整数の定義を使う。地点文書の構造は [地点データフォーマット](../points/formats/data.md) を参照する。
 
@@ -78,7 +81,24 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 
 ### SQLiteファイルの配布
 
-SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを直接配布し、`dataSchemaVersion` と `metadata` の対応は [山むきSQLiteコンテナ仕様](sqlite.md#配布manifest) を参照する。地表の収録レイヤーとズームはSQLiteのテーブルから取得する。
+SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを直接配布し、`dataSchemaVersion` と `metadata` の対応は [山むきSQLiteコンテナ仕様](sqlite.md#配布manifest) を参照する。地表の収録レイヤーは `surface_layers` で確認できる。この項目名は SQLite のテーブル名に合わせている。ズームは SQLite のテーブルから取得する。
+
+### 範囲配布の索引
+
+地表・地形の `*.range.manifest.json` は、上記の共通 manifest 版6を使う。地表は `dataSchemaFormat: "yamamuki-surface-range"`、地形は `dataSchemaFormat: "yamamuki-terrain-range"` とし、`dataSchemaVersion` は地表・地形ともに `1`。
+
+`fileName` と `downloadUrl` は同じ Release に添付する `*.range.bin` を指す。`sizeBytes` と `sha256` は、内蔵索引と末尾の 16 バイトを含むアーカイブ全体を対象とする。アーカイブはファイル全体を圧縮しないため、`uncompressedSizeBytes` は `sizeBytes` と同じ値。`name`、`version`、`dataTimestamp`、`metadata` は元の全国 SQLite の manifest とそろえる。
+
+共通項目に加え、`datasetId` に区画 SQLite の `datasets.id` と同じ値を記録する。地表の `surface_layers` には、収録した全区画のレイヤーを単一 SQLite と同じ形式で記載できる。区画表はアーカイブに内蔵し、manifest の `rangeIndex` には取得に必要な次の項目を記録する。
+
+| 項目 | JSON の型 | 内容 |
+|---|---|---|
+| `offset` | integer | アーカイブの先頭を 0 とした索引の開始バイト位置 |
+| `sizeBytes` | integer | 圧縮後の索引のバイト数。正の整数 |
+| `sha256` | string | 圧縮後の索引の SHA-256。小文字の 16 進数 64 文字 |
+| `encoding` | string | `gzip` 固定 |
+
+`rangeIndex.offset + rangeIndex.sizeBytes + 16` はアーカイブ全体の `sizeBytes` と一致する。取得時は、アーカイブの該当バイト範囲を 1 回の HTTP Range で読み、サイズと SHA-256 を確認してから gzip を展開する。索引の内容は [内蔵索引のデータ構造](range-archive.md#内蔵索引のデータ構造) を参照する。
 
 ## 読み込みと検証
 

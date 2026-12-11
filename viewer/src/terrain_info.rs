@@ -20,7 +20,64 @@ struct Data {
     bytes: u64,
     preview: bool,
 }
+fn read_shards(path: &Path) -> Result<Data> {
+    use yamamuki_terrain_view::terrain_shards::{Index, owns};
+    let (index, parts) = Index::open(path)?;
+    let mut dataset = None;
+    let mut levels = BTreeMap::new();
+    let mut tiles = BTreeMap::new();
+    let mut bytes = 0;
+    for part in parts {
+        let terrain = yamamuki_terrain::sqlite::Database::open(&part.path)?;
+        let set = index.dataset(&terrain.connection)?;
+        let mut query = terrain.connection.prepare(
+            "SELECT z,settings_json FROM terrain_levels WHERE dataset_key=?1",
+        )?;
+        let mut rows = query.query([set.key])?;
+        while let Some(row) = rows.next()? {
+            let z = row.get(0)?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = levels.entry(z) {
+                entry.insert(Level {
+                    z,
+                    tiles: 0,
+                    points: 0,
+                    bytes: 0,
+                    settings: serde_json::from_str(&row.get::<_, String>(1)?)?,
+                });
+            }
+        }
+        let mut query = terrain.connection.prepare(
+            "SELECT l.z,t.x,t.y,length(t.payload) FROM terrain_tiles t
+             JOIN terrain_levels l USING (dataset_key,level_key) WHERE t.dataset_key=?1",
+        )?;
+        let mut rows = query.query([set.key])?;
+        while let Some(row) = rows.next()? {
+            let xyz = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if !tiles.contains_key(&xyz) || owns(xyz, part.region) {
+                tiles.insert(xyz, (terrain.catalog[&xyz] as u64, row.get::<_, u64>(3)?));
+            }
+        }
+        bytes += std::fs::metadata(&part.path)?.len();
+        dataset.get_or_insert(set);
+    }
+    for ((z, _, _), (points, bytes)) in tiles {
+        let level = levels.get_mut(&z).context("収録レベルがありません")?;
+        level.tiles += 1;
+        level.points += points;
+        level.bytes += bytes;
+    }
+    Ok(Data {
+        dataset: dataset.context("地形がありません")?,
+        levels: levels.into_values().collect(),
+        bytes,
+        preview: false,
+    })
+}
+
 fn read(path: &Path) -> Result<Data> {
+    if yamamuki_terrain_view::terrain_shards::recognizes(path) {
+        return read_shards(path);
+    }
     if let Some(source) = yamamuki_terrain::dem_cache::Source::try_open(path)? {
         let h = source.header;
         let tiles = h.tiles.len() as u64;
@@ -100,7 +157,28 @@ fn read(path: &Path) -> Result<Data> {
         preview: false,
     })
 }
+#[cfg(test)]
+pub(crate) fn tile_count(path: &Path) -> Result<u64> {
+    Ok(read(path)?.levels.iter().map(|level| level.tiles).sum())
+}
 fn read_coverage(path: &Path) -> Result<crate::coverage::Coverage> {
+    use yamamuki_terrain_view::terrain_shards::{Index, recognizes};
+    if recognizes(path) {
+        let (index, parts) = Index::open(path)?;
+        let mut combined = crate::coverage::Coverage::default();
+        let mut finest = None;
+        for part in parts {
+            let conn = db::open(&part.path)?;
+            let dataset = index.dataset(&conn)?;
+            let zoom = db::terrain_zooms(&conn, dataset.key)?.into_iter().max();
+            combined.append(
+                crate::coverage::Coverage::from_metadata(&dataset.metadata, true)?,
+                zoom.cmp(&finest),
+            );
+            finest = finest.max(zoom);
+        }
+        return Ok(combined);
+    }
     use std::io::Read;
     let mut magic = [0; 16];
     let mut file = std::fs::File::open(path)?;
@@ -135,6 +213,10 @@ impl Info {
             data: None,
         }
     }
+    pub fn file_path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn reset_coverage_visibility(&mut self) {
         self.coverage_visibility = Default::default();
     }

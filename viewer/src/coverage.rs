@@ -59,6 +59,18 @@ impl Coverage {
         })
     }
 
+    pub(crate) fn append(&mut self, other: Self, finest: std::cmp::Ordering) {
+        self.overall.extend(other.overall);
+        match finest {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => self.finest.extend(other.finest),
+            std::cmp::Ordering::Greater => self.finest = other.finest,
+        }
+        self.regions.extend(other.regions);
+        self.regions.sort_unstable();
+        self.regions.dedup();
+    }
+
     pub fn bounds(&self) -> Option<[[f64; 2]; 2]> {
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
@@ -159,7 +171,7 @@ impl Coverage {
     }
 }
 
-fn clip_segment(rect: Rect, [a, b]: [egui::Pos2; 2]) -> Option<[egui::Pos2; 2]> {
+pub(crate) fn clip_segment(rect: Rect, [a, b]: [egui::Pos2; 2]) -> Option<[egui::Pos2; 2]> {
     let delta = b - a;
     let (mut low, mut high) = (0.0_f32, 1.0_f32);
     for (p, q) in [

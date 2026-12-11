@@ -32,14 +32,12 @@ $splitFiles = @(foreach ($split in $config.splitPackages) {
     $split.fileName
     $split.manifestName
 })
-$allFiles = $files + $splitFiles
 $releasePages = gh api --paginate --slurp "$prefix/releases?per_page=100" | ConvertFrom-Json -AsHashtable -NoEnumerate
 $candidates = @(foreach ($page in $releasePages) {
     $page | Where-Object { $_.tag_name -ceq $Tag }
 })
 if ($candidates.Count -ne 1) { throw "下書きを一意に特定できません: $Tag" }
 $releasePath = "$prefix/releases/$($candidates[0].id)"
-
 $temporaryMarker = '<!-- yamamuki-data:temporary-draft:v1 -->'
 $receiptPattern = "<!-- yamamuki-data:$Kind-draft:v1 (.+?) -->"
 
@@ -114,6 +112,16 @@ function Confirm-TagCommit {
     }
 }
 
+$rangeFiles = @()
+$stem = [IO.Path]::GetFileNameWithoutExtension($config.fileName)
+$rangeNames = @("$stem.range.bin", "$stem.range.manifest.json")
+# 既に試用公開済みの旧版は、添付を足さず正式公開できる。
+if ($Operation -eq 'Prepare' -or @((Read-Release).assets | Where-Object { $rangeNames -ccontains $_.name }).Count) {
+    $rangeFiles = $rangeNames
+}
+$generatedFiles = $splitFiles + $rangeFiles
+$allFiles = $files + $generatedFiles
+
 Confirm-TagCommit
 $assets = Read-DraftAssets
 $surface = Split-Path $PSScriptRoot -Parent
@@ -162,6 +170,9 @@ try {
         throw 'SQLiteのデータセット・版がタグと一致しません。'
     }
     $expected.licenseUrl = "$releaseRoot/$Tag/LICENSE.txt"
+    # 旧版の添付は layers がなくても公開できる。
+    $legacySurfaceManifest = $Kind -eq 'surface' -and !$manifest.Contains('surface_layers')
+    if ($legacySurfaceManifest) { $expected.Remove('surface_layers') }
     if ($manifest.Contains('surface') -or $manifest.Contains('surfaceLayerIds') -or $manifest.Contains('surfaceLevels')) {
         throw '公開準備をやり直し、現行形式のmanifestを作成してください。'
     }
@@ -215,6 +226,7 @@ try {
             throw "分割SQLiteの配布情報が一致しません: $($split.fileName)"
         }
         $splitManifest.licenseUrl = $expected.licenseUrl
+        if ($legacySurfaceManifest) { $splitManifest.Remove('surface_layers') }
         $variants += @{
             manifest = $splitManifest; levels = $actualLevels; manifestName = $split.manifestName
             manifestUrl = "$releaseRoot/$Tag/$($split.manifestName)"
@@ -224,11 +236,21 @@ try {
         $splitHashes[$split.manifestName] = (Get-FileHash -LiteralPath (Join-Path $download $split.manifestName) -Algorithm SHA256).Hash
     }
 
+    if ($rangeFiles.Count) {
+        $archive = Join-Path $download $rangeFiles[0]
+        $index = Join-Path $download $rangeFiles[1]
+        $rangeTool = $terrainTool ?? $tool
+        & $rangeTool pack-range $database $archive $index "$releaseRoot/$Tag/$($rangeFiles[0])" $timestamp
+        foreach ($name in $rangeFiles) {
+            $splitHashes[$name] = (Get-FileHash -LiteralPath (Join-Path $download $name) -Algorithm SHA256).Hash
+        }
+    }
+
     Confirm-TagCommit
     $current = Read-DraftAssets
     Confirm-SourceAssets $current
     if ($Operation -eq 'Prepare') {
-        foreach ($name in $splitFiles) {
+        foreach ($name in $generatedFiles) {
             $localFile = Get-Item -LiteralPath (Join-Path $download $name)
             if (!(Test-SplitAsset $current[$name] $localFile $splitHashes[$name])) {
                 gh release upload $Tag $localFile.FullName --repo $repo --clobber
@@ -239,7 +261,7 @@ try {
     Confirm-TagCommit
     $current = Read-DraftAssets
     Confirm-SourceAssets $current
-    foreach ($name in $splitFiles) {
+    foreach ($name in $generatedFiles) {
         $localFile = Get-Item -LiteralPath (Join-Path $download $name)
         if (!(Test-SplitAsset $current[$name] $localFile $splitHashes[$name])) {
             throw "分割版の添付が検証結果と一致しません: $name"
@@ -275,7 +297,7 @@ try {
             $temporaryMarker
             "<!-- yamamuki-data:$Kind-draft:v1 " + $receipt + ' -->'
             ''
-            (New-SurfaceReleaseDescription $manifest $variants)
+            (New-SurfaceReleaseDescription $manifest $variants $rangeFiles)
         ) -join [Environment]::NewLine
     } else {
         $matches = [regex]::Matches($release.body, $receiptPattern)
@@ -332,6 +354,7 @@ try {
         foreach ($split in $config.splitPackages) {
             "- 構成別 manifest: $releaseRoot/$Tag/$($split.manifestName)"
         }
+        if ($rangeFiles.Count) { "- 範囲配布 manifest: $releaseRoot/$Tag/$($rangeFiles[1])" }
     ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM
 } finally {
     foreach ($name in $allFiles) {

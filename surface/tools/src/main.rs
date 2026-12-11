@@ -1,3 +1,4 @@
+mod surface_range;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -74,7 +75,7 @@ fn manifest(
     );
     let container_version: u32 =
         connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "schemaFormat": "yamamuki-manifest",
         "schemaVersion": 6,
         "dataSchemaFormat": "yamamuki-sqlite",
@@ -90,6 +91,13 @@ fn manifest(
         "metadata": dataset.metadata,
         "datasets": datasets,
     });
+    if dataset.kind == "surface" {
+        manifest["surface_layers"] = db::surface_layers(&connection, dataset.key)?
+            .into_iter()
+            .map(|layer| serde_json::json!({"id": layer.id, "role": layer.role}))
+            .collect::<Vec<_>>()
+            .into();
+    }
     println!("{}", db::pretty_json(&manifest)?);
     Ok(())
 }
@@ -128,6 +136,9 @@ fn main() -> Result<()> {
             write_database(Path::new(output), true, |destination| {
                 db::copy_surface_layers(destination, &db::open(Path::new(input))?, &ids)
             })
+        }
+        ("pack-range", [input, archive, manifest, url, timestamp]) => {
+            surface_range::write(Path::new(input), Path::new(archive), Path::new(manifest), url.to_str().context("配布URLがUTF-8ではありません")?, timestamp.to_str().context("生成日時がUTF-8ではありません")?)
         }
         ("select-surface", [input, output, selection]) => {
             let selection: db::SurfaceSelection = serde_json::from_str(
@@ -236,6 +247,6 @@ fn main() -> Result<()> {
 
 fn usage() -> Result<()> {
     anyhow::bail!(
-        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
+        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> <生成日時UTC> | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
     );
 }
