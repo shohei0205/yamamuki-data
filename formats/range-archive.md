@@ -38,7 +38,7 @@ gzip 展開後の JSON は [内蔵索引の JSON Schema](../schemas/range-index.
 | `schemaVersion` | integer | `1`。外部 manifest の `dataSchemaVersion` と一致する |
 | `datasetId` | string | 区画 SQLite の `datasets.id` と同じ値 |
 | `version` | string | 区画 SQLite の `datasets.data_version` と同じ配布版 |
-| `title` | string | 表示名。外部 manifest の `name` と同じ値 |
+| `title` | string | 任意。表示名。外部 manifest の `name` と同じ値 |
 | `downloadUrl` | string | アーカイブの配布 URL。外部 manifest から開く場合は、その manifest の URL を使う |
 | `surface_layers` | array | 地表で任意。外部 manifest と同じ形式のレイヤー一覧 |
 | `rangeSectionGroups` | array | 同じ配布区画ズームと収録レベルの組でまとめたグループ。1 件以上 |

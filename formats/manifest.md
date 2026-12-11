@@ -81,7 +81,7 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 
 ### SQLiteファイルの配布
 
-SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを直接配布し、`dataSchemaVersion` と `metadata` の対応は [山むきSQLiteコンテナ仕様](sqlite.md#配布manifest) を参照する。地表の収録レイヤーは `surface_layers` で確認できる。ズームは SQLite のテーブルから取得する。
+SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを直接配布し、`dataSchemaVersion` と `metadata` の対応は [山むきSQLiteコンテナ仕様](sqlite.md#配布manifest) を参照する。地表の収録レイヤーは `surface_layers` で確認できる。この項目名は SQLite のテーブル名に合わせている。ズームは SQLite のテーブルから取得する。
 
 ### 範囲配布の索引
 

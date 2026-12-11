@@ -1062,12 +1062,13 @@ impl Viewer {
                 }
             }
             Ok(OpenedFile::TerrainReady(view, combined_surface)) => {
-                if let Some((key, _)) = self.range_loading.take() {
-                    self.show_terrain = self.range_enabled.get(&key).copied().unwrap_or(true);
-                    self.range_displayed.insert(key, path.clone());
+                let range_load = self.range_loading.take();
+                if let Some((key, _)) = &range_load {
+                    self.show_terrain = self.range_enabled.get(key).copied().unwrap_or(true);
+                    self.range_displayed.insert(key.clone(), path.clone());
                 }
                 let mut view = *view;
-                let terrain_info = terrain_info::Info::new(ctx, path);
+                let terrain_info = terrain_info::Info::new(ctx, path.clone());
                 self.terrain_info = Some(terrain_info);
                 if let Some(path) = self.terrain_overlay.take() {
                     self.open_surface(ctx, path);
@@ -1090,6 +1091,9 @@ impl Viewer {
                     self.view.orientation.orbit(egui::vec2(0., -tilt / 0.006));
                 }
                 self.terrain = Some(view);
+                if range_load.is_some() {
+                    range_data::prune_terrain_views(&path);
+                }
                 if let Some(source) = combined_surface {
                     self.add_surface(ctx, source);
                     self.show_online_map = false;

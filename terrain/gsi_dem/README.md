@@ -104,6 +104,8 @@ $version = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 
 出力先は未作成のフォルダーを指定する。`-ProcessDraft` はDraft作成・添付後に `main` の「地形：下書き Release 加工・検査」を起動する。添付だけなら `-CreateDraft`、ローカル準備だけなら両方を省く。Actionが `release.json` に従ってz9〜z13を上限とする5構成と各manifestを用意する。試用公開・正式公開は[共通の公開手順](../../README.md#actions-の構成)から別途実行する。
 
+地形を再生成したときは、全国版と z9〜z13 の構成別 SQLite の容量を、同じ構成の前回配布分と比較して Release の本文に記録する。z9 の区画をまたぐ親参照を使わないため、全国版と構成別 SQLite の容量にも影響する。
+
 公開処理の模擬テスト（GitHubへの書き込みなし）は、完成した全国SQLiteを指定して次で実行する。
 
 ```powershell

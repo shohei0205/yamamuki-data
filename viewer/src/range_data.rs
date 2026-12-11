@@ -1,6 +1,5 @@
 use crate::range_progress::{Event, Transfer, Zone};
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::read::GzDecoder;
 use reqwest::{StatusCode, Url, blocking::Client, header};
 use serde::Deserialize;
@@ -32,14 +31,16 @@ struct Index {
     dataset_id: String,
     #[serde(alias = "name")]
     title: Option<String>,
-    #[serde(rename = "surface_layers", alias = "layers")]
+    #[serde(rename = "surface_layers")]
     layers: Option<Vec<Layer>>,
     version: String,
     download_url: String,
     size_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(skip)]
     sections: Vec<Section>,
-    #[serde(rename = "rangeSectionGroups", alias = "sectionGroups")]
+    #[serde(rename = "sections")]
+    inline_sections: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "rangeSectionGroups")]
     section_groups: Option<Vec<SectionGroup>>,
     range_index: Option<IndexLocator>,
 }
@@ -75,9 +76,7 @@ struct Section {
     offset: u64,
     size_bytes: u64,
     sha256: String,
-    #[serde(alias = "sqliteSizeBytes")]
     uncompressed_size_bytes: Option<u64>,
-    #[serde(alias = "sqliteSha256")]
     uncompressed_sha256: Option<String>,
 }
 
@@ -85,41 +84,25 @@ struct Section {
 struct SectionGroup {
     z: u32,
     levels: Vec<u32>,
-    encoding: Option<String>,
+    encoding: String,
     sections: Vec<Section>,
 }
 
-fn decode_section_hash(encoded: &str) -> Result<String> {
-    if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
-        return Ok(encoded.to_owned());
-    }
-    ensure!(encoded.len() == 43, "区画の SHA-256 の長さが不正です");
-    let bytes = URL_SAFE_NO_PAD.decode(encoded)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+fn is_section_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 impl Index {
-    fn expand_section_groups(&mut self) -> Result<()> {
-        let version = self.data_schema_version.unwrap_or(self.schema_version);
-        let Some(groups) = self.section_groups.take() else {
-            ensure!(
-                version < 3
-                    && self
-                        .sections
-                        .iter()
-                        .all(|section| section.uncompressed_sha256.is_none()
-                            && section.uncompressed_size_bytes.is_none()),
-                "圧縮した区画にはグループと圧縮方式が必要です"
-            );
-            return Ok(());
-        };
-        ensure!(self.sections.is_empty(), "範囲索引の区画表が重複しています");
+    fn expand_section_groups(&mut self, kind: &str) -> Result<()> {
+        let groups = self.section_groups.take().context("範囲索引に区画グループがありません")?;
+        ensure!(self.inline_sections.is_none(), "範囲索引の区画表が重複しています");
+        let gzip = kind == "terrain";
         for group in groups {
-            let gzip = match group.encoding.as_deref() {
-                Some("gzip") => true,
-                None | Some("raw" | "sqlite") => false,
-                _ => anyhow::bail!("区画グループの圧縮方式が不正です"),
-            };
+            ensure!(
+                group.encoding == if gzip { "gzip" } else { "raw" },
+                "区画グループの圧縮方式が不正です"
+            );
             ensure!(
                 matches!(group.z, 5 | 9)
                     && !group.levels.is_empty()
@@ -138,11 +121,10 @@ impl Index {
                     "区画にグループとは別の z が指定されています"
                 );
                 section.z = group.z;
-                section.sha256 = decode_section_hash(&section.sha256)?;
-                match (&mut section.uncompressed_sha256, section.uncompressed_size_bytes) {
-                    (Some(hash), Some(size)) if gzip && size > 0 && size < u64::MAX => {
-                        *hash = decode_section_hash(hash)?;
-                    }
+                ensure!(is_section_hash(&section.sha256), "区画の SHA-256 が不正です");
+                match (&section.uncompressed_sha256, section.uncompressed_size_bytes) {
+                    (Some(hash), Some(size))
+                        if gzip && size > 0 && size < u64::MAX && is_section_hash(hash) => {}
                     (None, None) if !gzip => {}
                     _ => anyhow::bail!("区画の展開後のサイズまたは SHA-256 が不正です"),
                 }
@@ -194,6 +176,30 @@ pub fn clear_cache(root: &Path) -> Result<()> {
     }
 }
 
+// 表示を切り替えたあと、同じデータ版の古い結合ファイルを整理する。
+pub fn prune_terrain_views(current: &Path) {
+    let Some(cache) = current.parent() else { return };
+    let Ok(current_time) = current.metadata().and_then(|metadata| metadata.modified()) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != current
+            && entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("view-partial-")
+                    .and_then(|name| name.strip_suffix(".sqlite3"))
+                    .is_some_and(is_section_hash)
+            })
+            && entry.metadata().and_then(|metadata| metadata.modified())
+                .is_ok_and(|time| time <= current_time)
+        {
+            // 開いたままのファイルを Windows が削除できない場合は次回に回す。
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -209,23 +215,17 @@ pub fn recognizes(path: &Path) -> bool {
                 .is_some())
 }
 
-fn footer(file: &mut File) -> Result<Option<(u64, u32)>> {
+fn footer(file: &mut File) -> Result<Option<u64>> {
     if file.metadata()?.len() < 16 {
         return Ok(None);
     }
     file.seek(SeekFrom::End(-16))?;
     let mut bytes = [0; 16];
     file.read_exact(&mut bytes)?;
-    let version = match &bytes[8..] {
-        magic if magic == FOOTER => 1,
-        b"YMRANGE2" => 2,
-        b"YMRANGE3" => 3,
-        _ => return Ok(None),
-    };
-    Ok(Some((
-        u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-        version,
-    )))
+    if &bytes[8..] != FOOTER {
+        return Ok(None);
+    }
+    Ok(Some(u64::from_le_bytes(bytes[..8].try_into().unwrap())))
 }
 
 fn parse_gzip_index(bytes: &[u8]) -> Result<Index> {
@@ -409,7 +409,7 @@ impl Source {
             local || !label.ends_with(".range.bin"),
             "アーカイブに内蔵索引がありません"
         );
-        let (mut index, mut index_start) = if let Some((size, version)) = embedded {
+        let (mut index, mut index_start) = if let Some(size) = embedded {
             ensure!(
                 size <= INDEX_LIMIT && size <= length - 16,
                 "内蔵索引のサイズが不正です"
@@ -418,16 +418,7 @@ impl Source {
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = vec![0; size as usize];
             file.read_exact(&mut bytes)?;
-            // 旧試作版にも YMRANGE1 がある。gzip の識別子で内蔵索引を見分ける。
-            let index = if bytes.starts_with(&[0x1f, 0x8b]) {
-                parse_gzip_index(&bytes)?
-            } else {
-                serde_json::from_slice(&bytes)?
-            };
-            ensure!(
-                index.schema_version == version,
-                "アーカイブと内蔵索引の版が一致しません"
-            );
+            let index = parse_gzip_index(&bytes)?;
             (index, Some(start))
         } else {
             ensure!(length <= INDEX_LIMIT, "範囲索引が大きすぎます");
@@ -441,13 +432,11 @@ impl Source {
         };
         let data_format = match (index.schema_format.as_str(), index.schema_version) {
             ("yamamuki-manifest", 6)
-                if !local && matches!(index.data_schema_version, Some(1..=3)) =>
+                if !local && index.data_schema_version == Some(1) =>
             {
                 index.data_schema_format.as_deref()
             }
-            ("yamamuki-terrain-range" | "yamamuki-surface-range", 1..=3)
-                if local || index.schema_version == 1 =>
-            {
+            ("yamamuki-terrain-range" | "yamamuki-surface-range", 1) if local => {
                 Some(index.schema_format.as_str())
             }
             _ => None,
@@ -473,33 +462,25 @@ impl Source {
             )
         };
         if let Location::Url(url) = &location {
-            if let Some(locator) = index.range_index.take() {
-                ensure!(
-                    index.schema_format == "yamamuki-manifest"
-                        && index.sections.is_empty()
-                        && index.section_groups.is_none(),
-                    "manifest に区画表が重複しています"
-                );
-                let archive_index = locator.load(url, size, cache)?;
-                ensure!(
-                    Some(archive_index.schema_format.as_str())
-                        == index.data_schema_format.as_deref()
-                        && Some(archive_index.schema_version) == index.data_schema_version
-                        && archive_index.dataset_id == index.dataset_id
-                        && archive_index.version == index.version,
-                    "manifest と内蔵索引のデータセットまたは版が一致しません"
-                );
-                index.layers = archive_index.layers.or(index.layers);
-                index.section_groups = archive_index.section_groups;
-                index_start = Some(locator.offset);
-            } else {
-                ensure!(
-                    !matches!(index.data_schema_version, Some(2 | 3)),
-                    "manifest に範囲索引の位置がありません"
-                );
-            }
+            let locator = index.range_index.take().context("manifest に範囲索引の位置がありません")?;
+            ensure!(
+                index.inline_sections.is_none() && index.section_groups.is_none(),
+                "manifest に区画表が重複しています"
+            );
+            let archive_index = locator.load(url, size, cache)?;
+            ensure!(
+                Some(archive_index.schema_format.as_str()) == index.data_schema_format.as_deref()
+                    && Some(archive_index.schema_version) == index.data_schema_version
+                    && archive_index.dataset_id == index.dataset_id
+                    && archive_index.version == index.version,
+                "manifest と内蔵索引のデータセットまたは版が一致しません"
+            );
+            index.layers = archive_index.layers.or(index.layers);
+            index.section_groups = archive_index.section_groups;
+            index.inline_sections = archive_index.inline_sections;
+            index_start = Some(locator.offset);
         }
-        index.expand_section_groups()?;
+        index.expand_section_groups(kind)?;
         ensure!(!index.sections.is_empty(), "範囲索引に区画がありません");
         let mut end = 0;
         let mut coordinates = BTreeSet::new();
@@ -514,9 +495,7 @@ impl Source {
                     && s.y < 1 << s.z
                     && coordinates.insert((s.z, s.x, s.y))
                     && s.offset == end
-                    && s.size_bytes > 0
-                    && s.sha256.len() == 64
-                    && s.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                    && s.size_bytes > 0,
                 "範囲索引の区画が不正です"
             );
             end = s
@@ -824,13 +803,16 @@ impl Source {
                 );
                 let file = shard_path(section);
                 if !file.exists() {
-                    section.unpack(temp, &cache)?.persist_noclobber(file)?;
-                    report(Event::Stored {
-                        key: self.key.clone(),
-                        label: self.label.clone(),
-                        zone: section.zone(),
-                        remote,
-                    });
+                    match section.unpack(temp, &cache)?.persist_noclobber(file) {
+                        Ok(_) => report(Event::Stored {
+                            key: self.key.clone(),
+                            label: self.label.clone(),
+                            zone: section.zone(),
+                            remote,
+                        }),
+                        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 report(Event::Received(received));
             }
@@ -882,7 +864,11 @@ impl Source {
             db::recompute_terrain_coverage(&tx, key)?;
             tx.commit()?;
             target.close().map_err(|(_, error)| error)?;
-            temp.persist_noclobber(&path)?;
+            if let Err(error) = temp.persist_noclobber(&path)
+                && error.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error.into());
+            }
         }
         Ok(Some(path))
     }
@@ -895,6 +881,39 @@ mod tests {
         io::{BufRead, BufReader},
         net::TcpListener,
     };
+
+    fn append_index(archive: &mut Vec<u8>, index: &serde_json::Value) -> Result<()> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        serde_json::to_writer(&mut encoder, index)?;
+        let embedded = encoder.finish()?;
+        archive.extend(&embedded);
+        archive.extend((embedded.len() as u64).to_le_bytes());
+        archive.extend(FOOTER);
+        Ok(())
+    }
+
+    #[test]
+    fn prunes_superseded_terrain_views_without_removing_shards() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let root = cache.path();
+        let old = root.join(format!("view-partial-{}.sqlite3", "a".repeat(64)));
+        let current = root.join(format!("view-partial-{}.sqlite3", "b".repeat(64)));
+        let newer = root.join(format!("view-partial-{}.sqlite3", "c".repeat(64)));
+        let shard = root.join(format!("{}.sqlite3", "d".repeat(64)));
+        let now = std::time::SystemTime::now();
+        File::create(&old)?.set_modified(now - Duration::from_secs(10))?;
+        File::create(&current)?.set_modified(now)?;
+        File::create(&newer)?.set_modified(now + Duration::from_secs(10))?;
+        File::create(&shard)?;
+
+        prune_terrain_views(&current);
+
+        assert!(!old.exists());
+        assert!(current.exists());
+        assert!(newer.exists());
+        assert!(shard.exists());
+        Ok(())
+    }
 
     #[test]
     fn local_surface_keeps_disjoint_downloads_displayable() -> Result<()> {
@@ -934,64 +953,41 @@ mod tests {
             }));
             archive.extend(data);
         }
-        let mut manifest = serde_json::json!({
-            "schemaFormat":"yamamuki-surface-range", "schemaVersion":1,
-            "datasetId":"surface-fixture", "version":"1", "title":"テスト地表",
-            "layers":[{"id":"rgb","role":"rgb"}],
-            "downloadUrl":"https://example.invalid/archive.range.bin", "sections":sections
-        });
-        let index = serde_json::to_vec(&manifest)?;
-        archive.extend(&index);
-        archive.extend((index.len() as u64).to_le_bytes());
-        archive.extend(FOOTER);
-        let path = dir.path().join("surface.range.bin");
-        manifest["sizeBytes"] = archive.len().into();
-        manifest["schemaFormat"] = "yamamuki-manifest".into();
-        manifest["schemaVersion"] = 6.into();
-        manifest["dataSchemaFormat"] = "yamamuki-surface-range".into();
-        manifest["dataSchemaVersion"] = 1.into();
-        manifest["name"] = manifest.as_object_mut().unwrap().remove("title").unwrap();
-        let manifest_path = dir.path().join("surface.range.manifest.json");
-        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
-        let remote = Source::open(manifest_path)?;
-        assert_eq!(remote.title(), "テスト地表");
-        assert_eq!(remote.layer_names(), Some(vec!["rgb"]));
-        let mut compact = manifest.clone();
-        compact["surface_layers"] = compact.as_object_mut().unwrap().remove("layers").unwrap();
-        let sections = compact.as_object_mut().unwrap().remove("sections").unwrap();
-        let groups: Vec<_> = sections.as_array().unwrap().iter().rev().map(|section| {
-            let start = section["offset"].as_u64().unwrap() as usize;
-            let size = section["sizeBytes"].as_u64().unwrap() as usize;
+        let groups: Vec<_> = sections.into_iter().rev().map(|mut section| {
+            let z = section.as_object_mut().unwrap().remove("z").unwrap();
             serde_json::json!({
-                "z": section["z"],
-                "levels": [if section["z"] == 5 { 8 } else { 9 }],
-                "sections": [{
-                    "x": section["x"], "y": section["y"], "offset": start,
-                    "sizeBytes": size, "sha256": sha256(&archive[start..start + size]),
-                }],
+                "z": z, "levels": [if z == 5 { 8 } else { 9 }], "encoding": "raw",
+                "sections": [section],
             })
         }).collect();
-        compact["rangeSectionGroups"] = groups.into();
-        let compact_path = dir.path().join("surface-compact.range.manifest.json");
-        fs::write(&compact_path, serde_json::to_vec(&compact)?)?;
-        let compact_source = Source::open(compact_path.clone())?;
-        assert_eq!(compact_source.key, remote.key);
-        assert_eq!(compact_source.layer_names(), remote.layer_names());
-        let mut previous = compact.clone();
-        previous["sectionGroups"] = previous
-            .as_object_mut()
-            .unwrap()
-            .remove("rangeSectionGroups")
-            .unwrap();
-        fs::write(&compact_path, serde_json::to_vec(&previous)?)?;
-        assert_eq!(Source::open(compact_path.clone())?.key, remote.key);
-        compact["rangeSectionGroups"][0]["sections"][0]["sha256"] = "too-short".into();
-        fs::write(&compact_path, serde_json::to_vec(&compact)?)?;
-        assert!(Source::open(compact_path).is_err());
+        let mut index = serde_json::json!({
+            "schemaFormat":"yamamuki-surface-range", "schemaVersion":1,
+            "datasetId":"surface-fixture", "version":"1", "title":"テスト地表",
+            "surface_layers":[{"id":"rgb","role":"rgb"}],
+            "downloadUrl":"https://example.invalid/archive.range.bin", "rangeSectionGroups":groups
+        });
+        let path = dir.path().join("surface.range.bin");
+        let mut invalid = archive.clone();
+        let plain = serde_json::to_vec(&index)?;
+        invalid.extend(&plain);
+        invalid.extend((plain.len() as u64).to_le_bytes());
+        invalid.extend(FOOTER);
+        fs::write(&path, invalid)?;
+        assert!(Source::open(path.clone()).is_err());
+        let mut invalid = archive.clone();
+        let original = std::mem::replace(
+            &mut index["rangeSectionGroups"][0]["sections"][0]["sha256"],
+            serde_json::json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        append_index(&mut invalid, &index)?;
+        fs::write(&path, invalid)?;
+        assert!(Source::open(path.clone()).is_err());
+        index["rangeSectionGroups"][0]["sections"][0]["sha256"] = original;
+        append_index(&mut archive, &index)?;
         fs::write(&path, archive)?;
         let source = Source::open(path)?;
-        assert_eq!(source.title(), remote.title());
-        assert_eq!(source.layer_names(), remote.layer_names());
+        assert_eq!(source.title(), "テスト地表");
+        assert_eq!(source.layer_names(), Some(vec!["rgb"]));
         let cache = dir.path().join("cache");
         let client = Client::new();
         assert!(source.cached_view(&cache)?.is_none());
@@ -1023,7 +1019,7 @@ mod tests {
         activity.update(source.inventory(&cache));
         assert!(!source.needs_download(Selection::Viewport(bounds(450)), &activity));
         assert!(source.needs_download(Selection::Viewport(bounds(454)), &activity));
-        assert_eq!(remote.cached_view(&cache)?.as_ref(), Some(&first));
+        assert_eq!(source.cached_view(&cache)?.as_ref(), Some(&first));
         let combined = source
             .acquire(&client, &cache, Selection::Viewport(bounds(454)))?
             .unwrap();
@@ -1040,11 +1036,7 @@ mod tests {
                 .count(),
             3
         );
-        assert_eq!(remote.cached_view(&cache)?.as_ref(), Some(&combined));
-        assert_eq!(
-            compact_source.cached_view(&cache)?.as_ref(),
-            Some(&combined)
-        );
+        assert_eq!(source.cached_view(&cache)?.as_ref(), Some(&combined));
         assert_eq!(
             source.acquire(&client, &cache, Selection::Viewport(bounds(450)))?,
             Some(combined)
@@ -1139,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_archive_and_manifest_load_same_sections() -> Result<()> {
+    fn standalone_archive_and_remote_ranges_load_same_sections() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut archive = Vec::new();
         let mut sections = Vec::new();
@@ -1163,24 +1155,27 @@ mod tests {
             )?;
             drop(conn);
             let data = fs::read(path)?;
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(&data)?;
+            let stored = gz.finish()?;
             sections.push(serde_json::json!({
-                "z":band,"x":x>>(z-band),"y":y>>(z-band),
-                "offset":archive.len(),"sizeBytes":data.len(),"sha256":sha256(&data)
+                "z":band, "levels":[z], "encoding":"gzip", "sections":[{
+                    "x":x>>(z-band),"y":y>>(z-band),
+                    "offset":archive.len(),"sizeBytes":stored.len(),"sha256":sha256(&stored),
+                    "uncompressedSizeBytes":data.len(),"uncompressedSha256":sha256(&data)
+                }]
             }));
-            archive.extend(data);
+            archive.extend(stored);
         }
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let mut index = serde_json::json!({
+        let index = serde_json::json!({
             "schemaFormat":"yamamuki-terrain-range","schemaVersion":1,
             "datasetId":"terrain-fixture","version":"20000101T000000Z",
             "downloadUrl":format!("http://{}/archive",listener.local_addr()?),
-            "sections":sections,
+            "rangeSectionGroups":sections,
         });
-        let embedded = serde_json::to_vec(&index)?;
         let data_bytes = archive.len();
-        archive.extend(&embedded);
-        archive.extend((embedded.len() as u64).to_le_bytes());
-        archive.extend(FOOTER);
+        append_index(&mut archive, &index)?;
 
         let local = dir.path().join("alone.bin");
         fs::write(&local, &archive)?;
@@ -1229,7 +1224,7 @@ mod tests {
         assert!(
             !cache
                 .join(&local.key)
-                .join(format!("{}.sqlite3", local.index.sections[1].sha256))
+                .join(format!("{}.sqlite3", local.index.sections[1].cache_hash()))
                 .exists()
         );
         let merged = local
@@ -1255,13 +1250,9 @@ mod tests {
         assert!(viewer.range_displayed.is_empty());
         clear_cache(&cache)?;
 
-        index["sizeBytes"] = archive.len().into();
-        let remote = dir.path().join("remote.range.manifest.json");
-        fs::write(&remote, serde_json::to_vec(&index)?)?;
-        let crate::OpenedFile::Range(remote) = crate::read_file(remote)? else {
-            panic!("範囲索引として開けません")
-        };
-        assert_eq!(local.key, remote.key);
+        // manifest から索引を取得する経路は専用テストで検証する。
+        let mut remote = local.clone();
+        remote.location = Location::Url(Url::parse(index["downloadUrl"].as_str().unwrap())?);
         viewer.coarse_download_prompt = None;
         let (send, receive) = std::sync::mpsc::channel();
         assert!(
