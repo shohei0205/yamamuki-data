@@ -2460,7 +2460,7 @@ mod tests {
             TerrainView::from_snapshot(&egui::Context::default(), &app.renderer.state, prepared)?;
         if std::env::var_os("YAMAMUKI_SNAPSHOT_RELOAD").is_some() {
             let mut db = Database::open(std::path::Path::new(&replay.app.path))?;
-            replay.app.wanted = selection::select(&db.catalog, &replay.app.camera);
+            replay.app.wanted = db.select(&replay.app.camera);
             replay.app.catalog = db.catalog.clone();
             for key in replay.app.wanted.clone() {
                 replay.app.packets.insert(key, db.packet(key)?);

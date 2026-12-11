@@ -128,7 +128,7 @@ fn worker(
             request.camera.level_errors_m = db.level_errors;
             request.camera.coarse_level_errors_m = db.coarse_level_errors;
             let started = Instant::now();
-            let target = selection::select(&db.catalog, &request.camera);
+            let target = db.select(&request.camera);
             // 目標との実際の差をワーカーで判定し、2段以上なら要求間隔も待たない。
             if let (Some(displayed), Some(last)) = (&request.displayed, last_selection) {
                 if selection::level_gap(&target, displayed) < 2 {
