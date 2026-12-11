@@ -810,7 +810,7 @@ impl Viewer {
                     return self.show_terrain;
                 }
             } else if let Some(layer) = self.surfaces.iter().find(|layer| layer.file_path() == path) {
-                return layer.enabled && layer.has_enabled_layers();
+                return layer.enabled && (layer.has_enabled_layers() || layer.has_elevation_layer());
             }
         }
         self.range_enabled.get(&source.key).copied().unwrap_or(true)

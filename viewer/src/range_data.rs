@@ -914,6 +914,17 @@ mod tests {
         assert_eq!(render(&coarse, 450)?, Some(40));
         activity.update(source.inventory(&cache));
         assert!(!source.needs_download(Selection::NationwideCoarse, &activity));
+        assert!(source.needs_download(Selection::Viewport(bounds(450)), &activity));
+        let ctx = eframe::egui::Context::default();
+        let mut viewer = crate::Viewer::new(&ctx, client.clone(), None);
+        viewer.add_surface(&ctx, crate::surface::Source::open(coarse.clone())?);
+        let mut options = viewer.surfaces[0].snapshot();
+        options.options[0].0 = false;
+        viewer.surfaces[0].restore_options(&options)?;
+        viewer.range_displayed.insert(source.key.clone(), coarse.clone());
+        assert!(viewer.range_source_enabled(&source));
+        viewer.surfaces[0].enabled = false;
+        assert!(!viewer.range_source_enabled(&source));
         let first = source
             .acquire(&client, &cache, Selection::Viewport(bounds(450)))?
             .unwrap();
