@@ -12,10 +12,8 @@ use std::{
     time::Duration,
 };
 use tempfile::NamedTempFile;
-use yamamuki_data_sqlite::{
-    self as db,
-    rusqlite::{Connection, params_from_iter, types::Value},
-};
+#[cfg(test)]
+use yamamuki_data_sqlite::{self as db, rusqlite::Connection};
 
 const FOOTER: &[u8; 8] = b"YMRANGE1";
 const INDEX_LIMIT: u64 = 4 * 1024 * 1024;
@@ -172,30 +170,6 @@ pub fn clear_cache(root: &Path) -> Result<()> {
                 return Err(error)
                     .with_context(|| format!("キャッシュを削除できません: {}", root.display()));
             }
-        }
-    }
-}
-
-// 表示を切り替えたあと、同じデータ版の古い結合ファイルを整理する。
-pub fn prune_terrain_views(current: &Path) {
-    let Some(cache) = current.parent() else { return };
-    let Ok(current_time) = current.metadata().and_then(|metadata| metadata.modified()) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(cache) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path != current
-            && entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix("view-partial-")
-                    .and_then(|name| name.strip_suffix(".sqlite3"))
-                    .is_some_and(is_section_hash)
-            })
-            && entry.metadata().and_then(|metadata| metadata.modified())
-                .is_ok_and(|time| time <= current_time)
-        {
-            // 開いたままのファイルを Windows が削除できない場合は次回に回す。
-            let _ = fs::remove_file(path);
         }
     }
 }
@@ -608,23 +582,7 @@ impl Source {
             .collect()
     }
 
-    fn view_path(cache: &Path, sections: &[&Section]) -> Option<PathBuf> {
-        match sections {
-            [] => return None,
-            [section] => return Some(section.cache_path(cache)),
-            _ => {}
-        }
-        let key = sha256(
-            sections
-                .iter()
-                .flat_map(|s| s.cache_hash().bytes())
-                .collect::<Vec<_>>()
-                .as_slice(),
-        );
-        Some(cache.join(format!("view-partial-{key}.sqlite3")))
-    }
-
-    fn surface_view(&self, cache: &Path, sections: &[&Section]) -> Result<Option<PathBuf>> {
+    fn shard_view(&self, cache: &Path, sections: &[&Section]) -> Result<Option<PathBuf>> {
         if sections.is_empty() {
             return Ok(None);
         }
@@ -634,7 +592,7 @@ impl Source {
                 .flat_map(|s| s.cache_hash().bytes())
                 .collect::<Vec<_>>(),
         );
-        let path = cache.join(format!("view-{key}.range-surface.json"));
+        let path = cache.join(format!("view-{key}.range-{}.json", self.kind));
         if !path.is_file() {
             let index = crate::surface::ShardIndex {
                 dataset_id: self.index.dataset_id.clone(),
@@ -645,7 +603,7 @@ impl Source {
                         z: s.z,
                         x: s.x,
                         y: s.y,
-                        sha256: s.sha256.to_ascii_lowercase(),
+                        sha256: s.cache_hash().to_owned(),
                     })
                     .collect(),
             };
@@ -663,10 +621,7 @@ impl Source {
     pub fn cached_view(&self, root: &Path) -> Result<Option<PathBuf>> {
         let cache = root.join(&self.key);
         let sections = self.cached_sections(&cache);
-        if self.kind == "surface" {
-            return self.surface_view(&cache, &sections);
-        }
-        Ok(Self::view_path(&cache, &sections).filter(|path| path.is_file()))
+        self.shard_view(&cache, &sections)
     }
 
     pub fn inventory(&self, root: &Path) -> Event {
@@ -819,58 +774,7 @@ impl Source {
             report(Event::Finished);
         }
         // 今回の範囲だけを取得し、表示にはこれまで保存した全区画を使う。
-        let cached = self.cached_sections(&cache);
-        if self.kind == "surface" {
-            return self.surface_view(&cache, &cached);
-        }
-        let Some(path) = Self::view_path(&cache, &cached) else {
-            return Ok(None);
-        };
-        if !path.is_file() {
-            let temp = NamedTempFile::new_in(&cache)?;
-            let mut target = Connection::open(temp.path())?;
-            db::initialize(&target)?;
-            let tx = target.transaction()?;
-            let tables = ["datasets", "terrain_levels", "terrain_tiles"];
-            let mut dataset_key = None;
-            for s in cached {
-                let shard = db::open(&shard_path(s))?;
-                let datasets = db::datasets(&shard)?;
-                ensure!(
-                    datasets.len() == 1
-                        && datasets[0].id == self.index.dataset_id
-                        && datasets[0].kind == self.kind
-                        && datasets[0].data_version == self.index.version
-                        && dataset_key.is_none_or(|key| key == datasets[0].key),
-                    "区画 SQLite のデータセットが範囲索引と一致しません"
-                );
-                dataset_key = Some(datasets[0].key);
-                for table in tables {
-                    let mut read = shard.prepare(&format!("SELECT * FROM {table}"))?;
-                    let count = read.column_count();
-                    let binds = vec!["?"; count].join(",");
-                    let mut write =
-                        tx.prepare(&format!("INSERT OR IGNORE INTO {table} VALUES({binds})"))?;
-                    let mut rows = read.query([])?;
-                    while let Some(row) = rows.next()? {
-                        let values = (0..count)
-                            .map(|i| row.get::<_, Value>(i))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        write.execute(params_from_iter(values))?;
-                    }
-                }
-            }
-            let key = dataset_key.context("表示できる区画がありません")?;
-            db::recompute_terrain_coverage(&tx, key)?;
-            tx.commit()?;
-            target.close().map_err(|(_, error)| error)?;
-            if let Err(error) = temp.persist_noclobber(&path)
-                && error.error.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(error.into());
-            }
-        }
-        Ok(Some(path))
+        self.shard_view(&cache, &self.cached_sections(&cache))
     }
 }
 
@@ -882,6 +786,20 @@ mod tests {
         net::TcpListener,
     };
 
+    fn check_terrain_shards(path: &Path, expected_tiles: usize) -> Result<()> {
+        let (index, parts) = yamamuki_terrain_view::terrain_shards::Index::open(path)?;
+        let mut tiles = BTreeSet::new();
+        for part in parts {
+            let mut db = yamamuki_terrain::sqlite::Database::open(&part.path)?;
+            index.dataset(&db.connection)?;
+            db.validate_all()?;
+            tiles.extend(db.catalog.keys().copied());
+        }
+        assert_eq!(tiles.len(), expected_tiles);
+        assert_eq!(crate::terrain_info::tile_count(path)?, expected_tiles as u64);
+        yamamuki_terrain_view::check(path)
+    }
+
     fn append_index(archive: &mut Vec<u8>, index: &serde_json::Value) -> Result<()> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         serde_json::to_writer(&mut encoder, index)?;
@@ -889,29 +807,6 @@ mod tests {
         archive.extend(&embedded);
         archive.extend((embedded.len() as u64).to_le_bytes());
         archive.extend(FOOTER);
-        Ok(())
-    }
-
-    #[test]
-    fn prunes_superseded_terrain_views_without_removing_shards() -> Result<()> {
-        let cache = tempfile::tempdir()?;
-        let root = cache.path();
-        let old = root.join(format!("view-partial-{}.sqlite3", "a".repeat(64)));
-        let current = root.join(format!("view-partial-{}.sqlite3", "b".repeat(64)));
-        let newer = root.join(format!("view-partial-{}.sqlite3", "c".repeat(64)));
-        let shard = root.join(format!("{}.sqlite3", "d".repeat(64)));
-        let now = std::time::SystemTime::now();
-        File::create(&old)?.set_modified(now - Duration::from_secs(10))?;
-        File::create(&current)?.set_modified(now)?;
-        File::create(&newer)?.set_modified(now + Duration::from_secs(10))?;
-        File::create(&shard)?;
-
-        prune_terrain_views(&current);
-
-        assert!(!old.exists());
-        assert!(current.exists());
-        assert!(newer.exists());
-        assert!(shard.exists());
         Ok(())
     }
 
@@ -1123,7 +1018,9 @@ mod tests {
         let view = local
             .acquire(&Client::new(), dir.path(), Selection::NationwideCoarse)?
             .unwrap();
-        assert_eq!(fs::read(&view)?, sqlite);
+        let (_, parts) = yamamuki_terrain_view::terrain_shards::Index::open(&view)?;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(fs::read(&parts[0].path)?, sqlite);
         assert_eq!(remote.cached_view(dir.path())?, Some(view));
         // サーバーが終了したあともキャッシュだけで同じ索引を開ける。
         assert_eq!(Source::open_cached(path, Some(dir.path()))?.key, remote.key);
@@ -1217,27 +1114,28 @@ mod tests {
             .acquire(&client, &cache, Selection::NationwideCoarse)?
             .context("全国の粗い区画がありません")?;
 
-        assert_eq!(
-            yamamuki_terrain::sqlite::Database::open(&coarse)?.validate_all()?,
-            3
-        );
+        check_terrain_shards(&coarse, 3)?;
         assert!(
             !cache
                 .join(&local.key)
                 .join(format!("{}.sqlite3", local.index.sections[1].cache_hash()))
                 .exists()
         );
-        let merged = local
+        let view = local
             .acquire(&client, &cache, Selection::Viewport(bounds))?
             .context("表示用ファイルがありません")?;
+        check_terrain_shards(&view, 8)?;
         assert_eq!(
-            yamamuki_terrain::sqlite::Database::open(&merged)?.validate_all()?,
-            8
+            fs::read_dir(cache.join(&local.key))?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sqlite3"))
+                .count(),
+            2
         );
 
         viewer
             .range_displayed
-            .insert(local.key.clone(), merged.clone());
+            .insert(local.key.clone(), view.clone());
         viewer.clear_range_cache(&ctx, cache.clone());
         let clear = viewer
             .range_clear_job
@@ -1295,7 +1193,7 @@ mod tests {
         });
         let cache = dir.path().join("remote");
         let mut events = Vec::new();
-        let merged = remote
+        let view = remote
             .acquire_reporting(&client, &cache, Selection::Viewport(bounds), |event| {
                 events.push(event)
             })?
@@ -1316,13 +1214,10 @@ mod tests {
         );
         assert!(matches!(events.last(), Some(Event::Finished)));
         server.join().unwrap()?;
-        assert_eq!(
-            yamamuki_terrain::sqlite::Database::open(&merged)?.validate_all()?,
-            8
-        );
+        check_terrain_shards(&view, 8)?;
         assert_eq!(
             remote.acquire(&client, &cache, Selection::Viewport(bounds))?,
-            Some(merged.clone())
+            Some(view.clone())
         );
         let (send, receive) = std::sync::mpsc::channel();
         viewer.range_job = Some(receive);
@@ -1330,8 +1225,8 @@ mod tests {
         assert!(viewer.range_sources.is_empty());
         assert!(viewer.coarse_download_prompt.is_none());
         assert!(viewer.range_enabled.is_empty());
-        assert!(merged.is_file());
-        send.send(Ok(vec![(remote.key.clone(), merged.clone())]))
+        assert!(view.is_file());
+        send.send(Ok(vec![(remote.key.clone(), view.clone())]))
             .unwrap();
         viewer.poll_range_download(&ctx);
         assert!(viewer.range_queue.is_empty());

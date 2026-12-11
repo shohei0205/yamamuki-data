@@ -151,9 +151,16 @@ fn default_slope(metadata: &serde_json::Value) -> f32 {
         .filter(|v| (0.0..=1.0).contains(v))
         .map_or(0.25, |v| v as f32)
 }
+struct Shards {
+    parts: Vec<crate::terrain_shards::Part>,
+    owners: HashMap<Key, usize>,
+    open: VecDeque<(usize, yamamuki_terrain::sqlite::Database)>,
+}
+
 pub struct Database {
     db: Option<yamamuki_terrain::sqlite::Database>,
     dem: Option<crate::dem_preview::Source>,
+    shards: Option<Shards>,
     pub catalog: HashMap<Key, usize>,
     pub level_errors: [f64; 8],
     pub coarse_level_errors: [f64; 2],
@@ -165,12 +172,16 @@ pub struct Database {
 }
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
+        if crate::terrain_shards::recognizes(path) {
+            return Self::open_shards(path);
+        }
         if let Some(raw) = yamamuki_terrain::dem_cache::Source::try_open(path)? {
             let generation = format!("smoothed-dem-{}", raw.header.stamp);
             let dem = crate::dem_preview::Source::from_raw(raw);
             return Ok(Self {
                 catalog: dem.catalog.clone(),
                 dem: Some(dem),
+                shards: None,
                 db: None,
                 level_errors: ERRORS,
                 coarse_level_errors: [1250., 625.],
@@ -215,6 +226,7 @@ impl Database {
         Ok(Self {
             db: Some(db),
             dem: None,
+            shards: None,
             catalog,
             level_errors,
             coarse_level_errors,
@@ -225,6 +237,69 @@ impl Database {
             order: VecDeque::new(),
         })
     }
+    fn open_shards(path: &Path) -> Result<Self> {
+        use crate::terrain_shards::{Index, owns};
+
+        let (index, parts) = Index::open(path)?;
+        let mut catalog = HashMap::new();
+        let mut owners: HashMap<Key, usize> = HashMap::new();
+        let mut level_errors = ERRORS;
+        let mut coarse_level_errors = [1250., 625.];
+        let mut settings = None;
+        for (part_id, part) in parts.iter().enumerate() {
+            let db = yamamuki_terrain::sqlite::Database::open(&part.path)?;
+            let dataset = index.dataset(&db.connection)?;
+            settings.get_or_insert_with(|| (db.credits.clone(), default_slope(&dataset.metadata)));
+            for (&z, &error) in &db.level_errors {
+                if (6..=13).contains(&z) {
+                    level_errors[(z - 6) as usize] = error;
+                } else if (4..=5).contains(&z) {
+                    coarse_level_errors[(z - 4) as usize] = error;
+                }
+            }
+            for (xyz, count) in db.catalog {
+                let key = (xyz.0, xyz.1 as i32, xyz.2 as i32);
+                // 粗い区画に重複する親は、本来の区画が取得済みならそちらを使う。
+                if !owners.contains_key(&key) || owns(xyz, part.region) {
+                    owners.insert(key, part_id);
+                    catalog.insert(key, count);
+                }
+            }
+        }
+        let (credits, default_slope) = settings.context("保存済みの地形区画がありません")?;
+        Ok(Self {
+            db: None,
+            dem: None,
+            shards: Some(Shards { parts, owners, open: VecDeque::new() }),
+            catalog,
+            level_errors,
+            coarse_level_errors,
+            generation: index.version,
+            credits,
+            default_slope,
+            packets: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    }
+
+    fn sqlite_for(&mut self, key: Key) -> Result<&mut yamamuki_terrain::sqlite::Database> {
+        if let Some(shards) = &mut self.shards {
+            let id = *shards.owners.get(&key).context("地形タイルの区画がありません")?;
+            if let Some(position) = shards.open.iter().position(|(open_id, _)| *open_id == id) {
+                let reader = shards.open.remove(position).unwrap();
+                shards.open.push_front(reader);
+            } else {
+                let reader = yamamuki_terrain::sqlite::Database::open_metadata(&shards.parts[id].path)?;
+                if shards.open.len() >= 8 {
+                    shards.open.pop_back();
+                }
+                shards.open.push_front((id, reader));
+            }
+            return Ok(&mut shards.open.front_mut().unwrap().1);
+        }
+        self.db.as_mut().context("地形 SQLite がありません")
+    }
+
     pub fn prepare(&mut self, progress: &impl Fn(usize, usize) -> bool) -> Result<()> {
         if let Some(dem) = &mut self.dem {
             dem.prepare(progress)?;
@@ -243,17 +318,11 @@ impl Database {
             return Ok(packet);
         }
         let started = std::time::Instant::now();
-        let integers = self
-            .db
-            .as_mut()
-            .unwrap()
-            .points((key.0, key.1 as u32, key.2 as u32))?;
+        let db = self.sqlite_for(key)?;
+        let xyz = (key.0, key.1 as u32, key.2 as u32);
+        let integers = db.points(xyz)?;
         let decoded = started.elapsed();
-        let compressed_bytes =
-            self.db
-                .as_ref()
-                .unwrap()
-                .tile_size((key.0, key.1 as u32, key.2 as u32))?;
+        let compressed_bytes = db.tile_size(xyz)?;
         let packet = prepare_packet(key, integers, compressed_bytes, started, decoded)?;
         self.order.push_back(key);
         self.packets.insert(key, packet.clone());
@@ -279,17 +348,11 @@ impl Database {
                 continue;
             }
             let started = std::time::Instant::now();
-            let points = self
-                .db
-                .as_mut()
-                .unwrap()
-                .points((key.0, key.1 as u32, key.2 as u32))?;
+            let db = self.sqlite_for(key)?;
+            let xyz = (key.0, key.1 as u32, key.2 as u32);
+            let points = db.points(xyz)?;
             let decoded = started.elapsed();
-            let bytes = self
-                .db
-                .as_ref()
-                .unwrap()
-                .tile_size((key.0, key.1 as u32, key.2 as u32))?;
+            let bytes = db.tile_size(xyz)?;
             jobs.push((key, points, bytes, started, decoded));
         }
         let ready = std::thread::scope(|scope| {

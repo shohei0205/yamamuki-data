@@ -61,6 +61,7 @@ enum OpenedFile {
     TerrainReady(
         Box<yamamuki_terrain_view::TerrainView>,
         Option<surface::Source>,
+        Box<terrain_info::Info>,
     ),
     Points(Points),
     Surface(surface::Source),
@@ -78,6 +79,9 @@ fn read_file(path: PathBuf) -> Result<OpenedFile> {
         || path.to_string_lossy().ends_with(".snapshot.json.gz")
     {
         return snapshot::prepare(&path).map(|v| OpenedFile::Snapshot(Box::new(v)));
+    }
+    if yamamuki_terrain_view::terrain_shards::recognizes(&path) {
+        return Ok(OpenedFile::Terrain(path));
     }
     if points::is_sqlite(&path) {
         if yamamuki_terrain_view::is_terrain(&path)? {
@@ -1048,8 +1052,11 @@ impl Viewer {
                     std::thread::spawn(move || {
                         let started = std::time::Instant::now();
                         let combined_surface = surface::Source::open(path.clone()).ok();
-                        let result = yamamuki_terrain_view::TerrainView::new(&ctx, &state, path)
-                            .map(|view| OpenedFile::TerrainReady(Box::new(view), combined_surface));
+                        let result = yamamuki_terrain_view::TerrainView::new(&ctx, &state, path.clone())
+                            .map(|view| {
+                                let info = terrain_info::Info::new(&ctx, path);
+                                OpenedFile::TerrainReady(Box::new(view), combined_surface, Box::new(info))
+                            });
                         diagnostics::record(&format!(
                             "地形ファイルの表示準備: {:.2}ms",
                             started.elapsed().as_secs_f64() * 1000.
@@ -1061,15 +1068,13 @@ impl Viewer {
                     self.error = Some("地形表示にはGPU描画が必要です".into());
                 }
             }
-            Ok(OpenedFile::TerrainReady(view, combined_surface)) => {
-                let range_load = self.range_loading.take();
-                if let Some((key, _)) = &range_load {
-                    self.show_terrain = self.range_enabled.get(key).copied().unwrap_or(true);
-                    self.range_displayed.insert(key.clone(), path.clone());
+            Ok(OpenedFile::TerrainReady(view, combined_surface, terrain_info)) => {
+                if let Some((key, _)) = self.range_loading.take() {
+                    self.show_terrain = self.range_enabled.get(&key).copied().unwrap_or(true);
+                    self.range_displayed.insert(key, path.clone());
                 }
                 let mut view = *view;
-                let terrain_info = terrain_info::Info::new(ctx, path.clone());
-                self.terrain_info = Some(terrain_info);
+                self.terrain_info = Some(*terrain_info);
                 if let Some(path) = self.terrain_overlay.take() {
                     self.open_surface(ctx, path);
                 }
@@ -1091,9 +1096,6 @@ impl Viewer {
                     self.view.orientation.orbit(egui::vec2(0., -tilt / 0.006));
                 }
                 self.terrain = Some(view);
-                if range_load.is_some() {
-                    range_data::prune_terrain_views(&path);
-                }
                 if let Some(source) = combined_surface {
                     self.add_surface(ctx, source);
                     self.show_online_map = false;
