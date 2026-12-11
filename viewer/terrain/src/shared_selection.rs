@@ -494,7 +494,16 @@ pub(crate) fn progressive_selection(
         .collect()
 }
 
+#[cfg(test)]
 pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
+    select_with_coverage(catalog, camera, |_, _| true)
+}
+
+pub(crate) fn select_with_coverage(
+    catalog: &HashMap<Key, usize>,
+    camera: &Camera,
+    can_refine: impl Fn(Key, u32) -> bool,
+) -> Vec<Key> {
     let levels = catalog.keys().map(|k| k.0).collect::<BTreeSet<_>>();
     let Some(&minimum) = levels.first() else {
         return Vec::new();
@@ -535,7 +544,7 @@ pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
                 ))
                 .next()
                 .copied();
-            let children = if let Some(z) = next {
+            let children = if let Some(z) = next.filter(|&z| can_refine(key, z)) {
                 if z == key.0 + 1 {
                     (0..2)
                         .flat_map(|y| (0..2).map(move |x| (z, key.1 * 2 + x, key.2 * 2 + y)))
@@ -569,7 +578,14 @@ pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
             selected.remove(&key);
             selected.extend(children);
         }
-        balance_neighbors(&mut selected, catalog, camera, face_budget, tile_budget);
+        balance_neighbors(
+            &mut selected,
+            catalog,
+            camera,
+            face_budget,
+            tile_budget,
+            &can_refine,
+        );
     }
     selected.into_iter().collect()
 }
@@ -589,6 +605,7 @@ fn balance_neighbors(
     camera: &Camera,
     budget: usize,
     tile_budget: usize,
+    can_refine: &impl Fn(Key, u32) -> bool,
 ) {
     loop {
         let keys: Vec<_> = selected.iter().copied().collect();
@@ -603,6 +620,9 @@ fn balance_neighbors(
         let faces: usize = selected.iter().map(|k| catalog[k]).sum();
         let mut changed = false;
         for key in coarse {
+            if !can_refine(key, key.0 + 1) {
+                continue;
+            }
             let children: Vec<_> = (0..2)
                 .flat_map(|y| (0..2).map(move |x| (key.0 + 1, key.1 * 2 + x, key.2 * 2 + y)))
                 .filter(|k| catalog.contains_key(k) && camera.projected(*k).0)
@@ -773,13 +793,13 @@ mod tests {
         camera.pitch = 1.56;
         let mut catalog = HashMap::from([(coarse, 50), (fine, 50), ((7, 1, 0), 1000)]);
         let mut selected = BTreeSet::from([coarse, fine]);
-        balance_neighbors(&mut selected, &catalog, &camera, 100, 96);
+        balance_neighbors(&mut selected, &catalog, &camera, 100, 96, &|_, _| true);
         assert!(selected.contains(&fine));
         assert!(selected.contains(&coarse));
         for z in 7..=12 {
             catalog.insert((z, (1 << (z - 6)) - 1, 0), 50);
         }
-        balance_neighbors(&mut selected, &catalog, &camera, 250000, 96);
+        balance_neighbors(&mut selected, &catalog, &camera, 250000, 96, &|_, _| true);
         assert!(selected.contains(&fine));
         assert!(selected.contains(&(12, 63, 0)));
         assert!(selected.iter().map(|k| catalog[k]).sum::<usize>() <= 250000);
