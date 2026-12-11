@@ -2854,6 +2854,35 @@ fn restore(
     ensure!(cache.len() <= 16, "推移依存上限超過");
     Ok(points)
 }
+const DETAIL_REGION_ZOOM: i64 = 9;
+
+fn allows_packing_parent(tile: Key, parent: Key) -> bool {
+    let Key(z, x, y) = tile;
+    let Key(parent_z, parent_x, parent_y) = parent;
+    z < DETAIL_REGION_ZOOM
+        || (parent_z >= DETAIL_REGION_ZOOM
+            && x >> (z - DETAIL_REGION_ZOOM) == parent_x >> (parent_z - DETAIL_REGION_ZOOM)
+            && y >> (z - DETAIL_REGION_ZOOM) == parent_y >> (parent_z - DETAIL_REGION_ZOOM))
+}
+
+fn check_packing_regions(c: &Connection) -> Result<()> {
+    let mut query =
+        c.prepare("SELECT z,x,y,parent_z,parent_x,parent_y FROM parents WHERE z>=?1")?;
+    for pair in query.query_map([DETAIL_REGION_ZOOM], |r| {
+        Ok((
+            Key(r.get(0)?, r.get(1)?, r.get(2)?),
+            Key(r.get(3)?, r.get(4)?, r.get(5)?),
+        ))
+    })? {
+        let (tile, parent) = pair?;
+        ensure!(
+            allows_packing_parent(tile, parent),
+            "z9 区画の外を参照する既存の圧縮結果があります。新しい出力先で圧縮してください"
+        );
+    }
+    Ok(())
+}
+
 fn distribution(path: &Path, generation: &Value) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch("PRAGMA page_size=512;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA cache_size=-65536;
@@ -2941,6 +2970,7 @@ fn pack_levels_with_workers(
 ) -> Result<()> {
     let out = root.join("terrain-shared.partial.sqlite3");
     let c = distribution(&out, &job["generation_id"])?;
+    check_packing_regions(&c)?;
     // 圧縮専用索引を分離し、生成中の作業DBを読み取り専用でも参照できるようにする。
     let index = Connection::open(root.join("packing-index.sqlite3"))?;
     index.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA cache_size=-65536;CREATE TABLE IF NOT EXISTS packed_points(z INTEGER,x INTEGER,y INTEGER,id INTEGER,idx INTEGER,PRIMARY KEY(z,x,y,id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS packed_id ON packed_points(z,id);CREATE TABLE IF NOT EXISTS packing_sentinels(id INTEGER PRIMARY KEY);")?;
@@ -3044,7 +3074,10 @@ fn pack_levels_with_workers(
                         for row in lookup.query_map(params![z - 1, id], |r| {
                             Ok(Key(z - 1, r.get(0)?, r.get(1)?))
                         })? {
-                            *counts.entry(row?).or_default() += 1;
+                            let parent = row?;
+                            if allows_packing_parent(Key(z, x, y), parent) {
+                                *counts.entry(parent).or_default() += 1;
+                            }
                         }
                     }
                     let mut ranked = counts.into_iter().collect::<Vec<_>>();
@@ -3253,7 +3286,7 @@ pub fn pack_completed(source: &Path, output: &Path, zooms: &[i64]) -> Result<()>
             json!({"epoch":epoch,"certified":certified,"shape":shape}),
         );
     }
-    let stamp = json!({"source":source,"generationId":job["generation_id"],"levels":zooms,"sourceChecks":checks,"purpose":"capacity-comparison","postPackFullPixelAudit":false});
+    let stamp = json!({"source":source,"generationId":job["generation_id"],"levels":zooms,"sourceChecks":checks,"purpose":"capacity-comparison","detailRegionZoom":DETAIL_REGION_ZOOM,"postPackFullPixelAudit":false});
     let stamp_path = output.join("completed-level-export.json");
     if output.exists() {
         let old: Value = serde_json::from_slice(
@@ -4024,6 +4057,29 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packing_parents_stay_in_the_same_z9_region() -> anyhow::Result<()> {
+        use super::{Key, allows_packing_parent, check_packing_regions, distribution};
+
+        assert!(allows_packing_parent(Key(8, 8, 8), Key(7, 3, 4)));
+        assert!(allows_packing_parent(Key(10, 10, 12), Key(9, 5, 6)));
+        assert!(!allows_packing_parent(Key(10, 10, 12), Key(9, 4, 6)));
+        assert!(!allows_packing_parent(Key(10, 10, 12), Key(9, 5, 5)));
+        assert!(!allows_packing_parent(Key(9, 5, 6), Key(8, 2, 3)));
+        assert!(allows_packing_parent(Key(13, 95, 111), Key(12, 40, 48)));
+        assert!(!allows_packing_parent(Key(13, 95, 111), Key(12, 48, 48)));
+
+        let c = distribution(
+            std::path::Path::new(":memory:"),
+            &serde_json::json!("packing-regions"),
+        )?;
+        c.execute("INSERT INTO parents VALUES(10,10,12,0,9,5,6)", [])?;
+        check_packing_regions(&c)?;
+        c.execute("INSERT INTO parents VALUES(10,10,12,1,9,4,6)", [])?;
+        assert!(check_packing_regions(&c).is_err());
+        Ok(())
+    }
+
     #[test]
     fn shape_progress_preserves_parent_pass_across_nested_certification() {
         let mut initial = serde_json::json!({"stage":"certify","z":13,"pass":1});

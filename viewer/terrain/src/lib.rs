@@ -20,6 +20,7 @@ mod shared_data;
 mod shared_field;
 mod shared_patches;
 mod shared_render;
+pub mod terrain_shards;
 pub fn check(path: &std::path::Path) -> anyhow::Result<()> {
     shared_data::Database::check(path)
 }
@@ -2071,10 +2072,12 @@ impl TerrainView {
         state: &eframe::egui_wgpu::RenderState,
         path: PathBuf,
     ) -> Result<Self> {
-        let dem_label =
-            yamamuki_terrain::dem_cache::is_source(&path)?.then(|| dem_preview::TITLE.to_owned());
-        let label = if let Some(label) = dem_label {
-            label
+        let label = if terrain_shards::recognizes(&path) {
+            let (index, parts) = terrain_shards::Index::open(&path)?;
+            let conn = yamamuki_data_sqlite::open(&parts[0].path)?;
+            index.dataset(&conn)?.title
+        } else if yamamuki_terrain::dem_cache::is_source(&path)? {
+            dem_preview::TITLE.to_owned()
         } else {
             yamamuki_data_sqlite::open(&path)
                 .and_then(|conn| yamamuki_data_sqlite::datasets(&conn))?
@@ -2650,7 +2653,7 @@ impl TerrainView {
 }
 /// SQLiteの内容で判別する。未知の地形版は別種類として読み替えない。
 pub fn is_terrain(path: &std::path::Path) -> Result<bool> {
-    if yamamuki_terrain::dem_cache::is_source(path)? {
+    if terrain_shards::recognizes(path) || yamamuki_terrain::dem_cache::is_source(path)? {
         return Ok(true);
     }
 

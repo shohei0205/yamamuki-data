@@ -10,3 +10,7 @@ anyhow = "1"
 yamamuki-terrain = { path = "../common" }
 surface-tool = { path = '../../surface/tools' }
 yamamuki-data-sqlite = { path = '../../surface/common' }
+[dev-dependencies]
+flate2 = "1"
+sha2 = "0.10"
+tempfile = "3"

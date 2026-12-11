@@ -19,6 +19,9 @@ mod performance;
 mod point_detail;
 mod point_list;
 mod points;
+mod range_data;
+mod range_progress;
+mod online_progress;
 mod snapshot;
 mod surface;
 mod surface_palette;
@@ -61,16 +64,27 @@ enum OpenedFile {
     TerrainReady(
         Box<yamamuki_terrain_view::TerrainView>,
         Option<surface::Source>,
+        Box<terrain_info::Info>,
     ),
     Points(Points),
     Surface(surface::Source),
+    Range(range_data::Source),
 }
 
 fn read_file(path: PathBuf) -> Result<OpenedFile> {
+    if range_data::recognizes(&path) {
+        return range_data::Source::open(path).map(OpenedFile::Range);
+    }
+    if path.to_string_lossy().ends_with(".range-surface.json") {
+        return surface::Source::open(path).map(OpenedFile::Surface);
+    }
     if path.to_string_lossy().ends_with(".snapshot.json")
         || path.to_string_lossy().ends_with(".snapshot.json.gz")
     {
         return snapshot::prepare(&path).map(|v| OpenedFile::Snapshot(Box::new(v)));
+    }
+    if yamamuki_terrain_view::terrain_shards::recognizes(&path) {
+        return Ok(OpenedFile::Terrain(path));
     }
     if points::is_sqlite(&path) {
         if yamamuki_terrain_view::is_terrain(&path)? {
@@ -143,6 +157,7 @@ enum SettingsSection {
     Terrain,
     Points,
     Observer,
+    Downloads,
 }
 
 struct Viewer {
@@ -218,6 +233,23 @@ struct Viewer {
     marker_popup: bool,
     map_pin: Option<[f64; 2]>,
     loading: Option<(PathBuf, mpsc::Receiver<Result<OpenedFile>>)>,
+    loading_from_drop: bool,
+    range_sources: Vec<range_data::Source>,
+    range_enabled: std::collections::HashMap<String, bool>,
+    coarse_download_prompt: Option<String>,
+    range_events: Option<mpsc::Receiver<range_progress::Event>>,
+    range_activity: range_progress::Activity,
+    online_activity: Arc<std::sync::Mutex<online_progress::Activity>>,
+    range_job: Option<mpsc::Receiver<Result<Vec<(String, PathBuf)>>>>,
+    range_clear_job: Option<mpsc::Receiver<Result<()>>>,
+    range_queue: std::collections::VecDeque<(String, PathBuf)>,
+    range_loading: Option<(String, PathBuf)>,
+    range_displayed: std::collections::HashMap<String, PathBuf>,
+    range_status: String,
+    range_clear_status: String,
+    range_finished_at: Option<std::time::Instant>,
+    range_bounds: Option<[[f64; 2]; 2]>,
+    show_range_zones: bool,
     show_point_file_info: bool,
     source: Option<PathBuf>,
     surfaces: Vec<surface::Surface>,
@@ -280,6 +312,7 @@ impl Viewer {
                 self.point_coverage_visibility = Default::default();
                 self.mark_view = None;
             }
+            SettingsSection::Downloads => {}
             SettingsSection::Observer => {
                 if let Some(observer) = &mut self.observer {
                     observer.eye_offset = 2.;
@@ -295,7 +328,7 @@ impl Viewer {
         match self.settings_section {
             SettingsSection::Surface => {
                 if self.surfaces.is_empty() {
-                    ui.label("地表SQLiteを開くと範囲を確認できます。");
+                    ui.label("地表を開くと範囲を確認できます。");
                 }
                 for surface in &mut self.surfaces {
                     if let Some(bounds) = surface.coverage_menu(ui) {
@@ -309,7 +342,7 @@ impl Viewer {
                         self.coverage_fit = Some(bounds);
                     }
                 } else {
-                    ui.label("地形SQLiteを開くと範囲を確認できます。");
+                    ui.label("地形を開くと範囲を確認できます。");
                 }
             }
             SettingsSection::Points => {
@@ -336,6 +369,54 @@ impl Viewer {
         }
     }
 
+    fn show_cache_path(ui: &mut egui::Ui, path: Option<&std::path::Path>) {
+        ui.label("キャッシュ保存先");
+        if let Some(path) = path {
+            ui.add(egui::Label::new(path.display().to_string()).wrap().selectable(true));
+        } else {
+            ui.label("保存先を取得できません");
+        }
+    }
+
+    fn download_settings(&mut self, ui: &mut egui::Ui) {
+        let range_cache = eframe::storage_dir(APP_ID).map(|root| root.join("range-data"));
+        let map_cache = self.map_source.cache_root();
+        ui.heading("範囲配布");
+        Self::show_cache_path(ui, range_cache.as_deref());
+        if self.range_job.is_some() {
+            ui.spinner();
+            ui.label("範囲データを取得中");
+        } else if !self.range_status.is_empty() {
+            ui.label(&self.range_status);
+        }
+        ui.checkbox(&mut self.show_range_zones, "取得済みの区画を地図に表示");
+        if self.show_range_zones {
+            ui.label("青は粗い区画（z5）、橙は詳細区画（z9）");
+        }
+        self.range_activity.ui(ui);
+        ui.separator();
+        if ui.add_enabled(
+            !self.range_busy() && self.loading.is_none() && self.loading_surface.is_none(),
+            egui::Button::new("範囲キャッシュを消去"),
+        ).clicked() {
+            if let Some(path) = range_cache {
+                self.clear_range_cache(&ui.ctx().clone(), path);
+            } else {
+                self.range_clear_status = "範囲データの保存先がありません".into();
+            }
+        }
+        if self.range_clear_job.is_some() {
+            ui.spinner();
+            ui.label("範囲キャッシュを消去中");
+        } else if !self.range_clear_status.is_empty() {
+            ui.label(&self.range_clear_status);
+        }
+        ui.separator();
+        ui.heading("オンライン地図");
+        Self::show_cache_path(ui, map_cache.as_deref());
+        self.online_activity.lock().unwrap().ui(ui);
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("設定")
@@ -354,12 +435,15 @@ impl Viewer {
                         (SettingsSection::Terrain, "地形"),
                         (SettingsSection::Points, "地点"),
                         (SettingsSection::Observer, "地点視点"),
+                        (SettingsSection::Downloads, "ダウンロード管理"),
                     ] {
                         ui.selectable_value(&mut self.settings_section, section, label);
                     }
                 });
                 ui.separator();
-                if ui.button("このタブを初期値に戻す").clicked() {
+                if self.settings_section != SettingsSection::Downloads
+                    && ui.button("このタブを初期値に戻す").clicked()
+                {
                     self.reset_settings_section();
                 }
                 ui.add_space(6.);
@@ -438,13 +522,14 @@ impl Viewer {
                             ui.separator();
                             terrain.display_controls(ui);
                         } else {
-                            ui.label("地形SQLiteを開くと設定できます。");
+                            ui.label("地形を開くと設定できます。");
                         }
                     }
                     SettingsSection::Points => {
                         ui.checkbox(&mut self.show_point_names, "地点名を常時表示")
                             .on_hover_text("丸印の横に名前を表示します。重なる名前は省きます。");
                     }
+                    SettingsSection::Downloads => self.download_settings(ui),
                     SettingsSection::Observer => {
                         if let Some(observer) = self.observer.as_mut() {
                             if !observer.from_pin {
@@ -559,6 +644,23 @@ impl Viewer {
             marker_popup: false,
             map_pin: None,
             loading: None,
+            loading_from_drop: false,
+            range_sources: Vec::new(),
+            range_enabled: Default::default(),
+            coarse_download_prompt: None,
+            range_events: None,
+            range_activity: Default::default(),
+            online_activity: Default::default(),
+            range_job: None,
+            range_clear_job: None,
+            range_queue: Default::default(),
+            range_loading: None,
+            range_displayed: Default::default(),
+            range_status: String::new(),
+            range_clear_status: String::new(),
+            range_finished_at: None,
+            range_bounds: None,
+            show_range_zones: true,
             show_point_file_info: false,
             source: None,
             surfaces: Vec::new(),
@@ -643,6 +745,8 @@ impl Viewer {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.loading_from_drop = false;
+        self.range_loading = None;
         if self.snapshot_frozen {
             self.resume_snapshot();
         }
@@ -672,6 +776,206 @@ impl Viewer {
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("標高データを開けません: {error:#}")),
+        }
+    }
+
+    fn close_range_source(&mut self, key: &str) {
+        self.range_sources.retain(|source| source.key != key);
+        self.range_enabled.remove(key);
+        self.range_displayed.remove(key);
+        self.range_queue.retain(|(queued, _)| queued != key);
+        if self.coarse_download_prompt.as_deref() == Some(key) {
+            self.coarse_download_prompt = None;
+        }
+        if self.range_loading.as_ref().is_some_and(|(loading, _)| loading == key) {
+            self.loading = None;
+            self.range_loading = None;
+        }
+    }
+
+    fn range_source_for_path(&self, path: &std::path::Path) -> Option<String> {
+        self.range_displayed.iter().find(|(_, shown)| shown.as_path() == path)
+            .map(|(key, _)| key.clone())
+    }
+
+    fn is_range_view_open(&self, path: &std::path::Path) -> bool {
+        self.surfaces.iter().any(|surface| surface.file_path() == path)
+            || self.terrain_info.as_ref().is_some_and(|info| info.file_path() == path)
+    }
+
+    fn range_source_enabled(&self, source: &range_data::Source) -> bool {
+        if let Some(path) = self.range_displayed.get(&source.key) {
+            if source.kind == "terrain" {
+                if self.terrain_info.as_ref().is_some_and(|info| info.file_path() == path) {
+                    return self.show_terrain;
+                }
+            } else if let Some(layer) = self.surfaces.iter().find(|layer| layer.file_path() == path) {
+                return layer.enabled && layer.has_enabled_layers();
+            }
+        }
+        self.range_enabled.get(&source.key).copied().unwrap_or(true)
+    }
+
+    fn show_coarse_download_prompt(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.coarse_download_prompt.as_ref().and_then(|key| {
+            self.range_sources.iter().find(|source| &source.key == key)
+        }) else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("coarse-download-prompt")).show(ctx, |ui| {
+            ui.heading("全国の粗いデータをダウンロードしますか？");
+            ui.label(&source.label);
+            ui.horizontal(|ui| {
+                let later = ui.button("あとで").clicked();
+                let download = ui.add_enabled(!self.range_busy(), egui::Button::new("ダウンロード")).clicked();
+                (download, later)
+            }).inner
+        });
+        let (download, later) = modal.inner;
+        if download {
+            let source = source.clone();
+            self.coarse_download_prompt = None;
+            self.start_range_download(ctx, vec![source], range_data::Selection::NationwideCoarse);
+        } else if later || modal.should_close() {
+            self.coarse_download_prompt = None;
+        }
+    }
+
+    fn current_range(&self) -> [[f64; 2]; 2] {
+        self.range_bounds.unwrap_or_else(|| {
+            let [width, height] = self.last_canvas_size;
+            self.view.area(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height)))
+        })
+    }
+
+    fn range_busy(&self) -> bool {
+        self.range_job.is_some() || self.range_clear_job.is_some() || !self.range_queue.is_empty()
+    }
+
+    fn clear_range_cache(&mut self, ctx: &egui::Context, cache: PathBuf) {
+        if self.range_busy() || self.loading.is_some() || self.loading_surface.is_some() {
+            return;
+        }
+        let count = self.surfaces.len();
+        self.surfaces.retain(|surface| !surface.file_path().starts_with(&cache));
+        if self.surfaces.is_empty() && count != 0 {
+            self.show_online_map = true;
+        }
+        if self.terrain_info.as_ref().is_some_and(|info| info.file_path().starts_with(&cache)) {
+            self.close_terrain();
+        }
+        self.range_displayed.clear();
+        self.range_status.clear();
+        self.range_clear_status.clear();
+        let ctx = ctx.clone();
+        let (send, receive) = mpsc::channel();
+        self.range_clear_job = Some(receive);
+        std::thread::spawn(move || {
+            let _ = send.send(range_data::clear_cache(&cache));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_range_clear(&mut self) {
+        let Some(receiver) = &self.range_clear_job else { return };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("範囲キャッシュの消去が終了しました")),
+        };
+        self.range_clear_job = None;
+        match result {
+            Ok(()) => {
+                self.range_activity.cache_cleared();
+                self.range_clear_status = "範囲キャッシュを消去しました".into();
+            }
+            Err(error) => self.range_clear_status = format!("範囲キャッシュを消去できません: {error:#}"),
+        }
+    }
+
+    fn start_range_download(
+        &mut self,
+        ctx: &egui::Context,
+        sources: Vec<range_data::Source>,
+        selection: range_data::Selection,
+    ) {
+        if self.range_busy() {
+            return;
+        }
+        let sources: Vec<_> = sources.into_iter().filter(|source| {
+            self.range_source_enabled(source) && source.needs_download(selection, &self.range_activity)
+        }).collect();
+        if sources.is_empty() {
+            return;
+        }
+        let Some(root) = eframe::storage_dir(APP_ID) else {
+            self.error = Some("範囲データの保存先がありません".into());
+            return;
+        };
+        let root = root.join("range-data");
+        let ctx = ctx.clone();
+        let client = self.client.clone();
+        let (send, receive) = mpsc::channel();
+        let (events, range_events) = mpsc::channel();
+        self.range_events = Some(range_events);
+        self.range_job = Some(receive);
+        self.range_status.clear();
+        self.error = None;
+        std::thread::spawn(move || {
+            let result = (|| {
+                let mut paths = Vec::new();
+                for source in sources {
+                    let result = source.acquire_reporting(&client, &root, selection, |event| {
+                        let _ = events.send(event);
+                        ctx.request_repaint();
+                    });
+                    let _ = events.send(source.inventory(&root));
+                    if let Some(path) = result? {
+                        paths.push((source.key, path));
+                    }
+                }
+                Ok(paths)
+            })();
+            if let Err(error) = &result {
+                let _ = events.send(range_progress::Event::Message(format!("範囲データを取得できません: {error:#}")));
+            }
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_range_download(&mut self, ctx: &egui::Context) {
+        if let Some(events) = &self.range_events {
+            for event in events.try_iter() {
+                self.range_activity.update(event);
+            }
+        }
+        if let Some(receiver) = &self.range_job {
+            let outcome = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("範囲データの取得が終了しました"))),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = outcome {
+                self.range_job = None;
+                self.range_finished_at = Some(std::time::Instant::now());
+                match result {
+                    Ok(paths) if paths.is_empty() => self.range_status = "取得対象の区画がありません".into(),
+                    Ok(paths) => {
+                        self.range_queue.extend(paths.into_iter().filter(|(key, _)| {
+                            self.range_sources.iter().any(|source| &source.key == key)
+                        }));
+                        self.range_status = "範囲データを保存しました".into();
+                    }
+                    Err(error) => self.error = Some(format!("範囲データを取得できません: {error:#}")),
+                }
+            }
+        }
+        if self.loading.is_none() && self.loading_surface.is_none()
+            && let Some((key, path)) = self.range_queue.pop_front()
+        {
+            self.open(ctx, path.clone());
+            self.range_loading = Some((key, path));
         }
     }
 
@@ -739,7 +1043,33 @@ impl Viewer {
         };
         let path = path.clone();
         self.loading = None;
+        let dropped = std::mem::take(&mut self.loading_from_drop);
         match result {
+            Ok(OpenedFile::Range(source)) => {
+                let cached_view = eframe::storage_dir(APP_ID).and_then(|root| {
+                    let cache = root.join("range-data");
+                    self.range_activity.update(source.inventory(&cache));
+                    match source.cached_view(&cache) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            self.error = Some(format!("保存した範囲を開けません: {error:#}"));
+                            None
+                        }
+                    }
+                });
+                if let Some(path) = cached_view {
+                    if self.range_displayed.get(&source.key) != Some(&path) || !self.is_range_view_open(&path) {
+                        self.range_queue.push_back((source.key.clone(), path));
+                    }
+                } else if dropped && source.has_coarse_sections() {
+                    self.coarse_download_prompt = Some(source.key.clone());
+                }
+                if let Some(existing) = self.range_sources.iter_mut().find(|item| item.key == source.key) {
+                    *existing = source;
+                } else {
+                    self.range_sources.push(source);
+                }
+            }
             Ok(OpenedFile::Snapshot(prepared)) => {
                 if let Err(error) = self.restore_snapshot(ctx, state, *prepared) {
                     self.error = Some(format!("{error:#}"));
@@ -755,8 +1085,11 @@ impl Viewer {
                     std::thread::spawn(move || {
                         let started = std::time::Instant::now();
                         let combined_surface = surface::Source::open(path.clone()).ok();
-                        let result = yamamuki_terrain_view::TerrainView::new(&ctx, &state, path)
-                            .map(|view| OpenedFile::TerrainReady(Box::new(view), combined_surface));
+                        let result = yamamuki_terrain_view::TerrainView::new(&ctx, &state, path.clone())
+                            .map(|view| {
+                                let info = terrain_info::Info::new(&ctx, path);
+                                OpenedFile::TerrainReady(Box::new(view), combined_surface, Box::new(info))
+                            });
                         diagnostics::record(&format!(
                             "地形ファイルの表示準備: {:.2}ms",
                             started.elapsed().as_secs_f64() * 1000.
@@ -768,10 +1101,13 @@ impl Viewer {
                     self.error = Some("地形表示にはGPU描画が必要です".into());
                 }
             }
-            Ok(OpenedFile::TerrainReady(view, combined_surface)) => {
+            Ok(OpenedFile::TerrainReady(view, combined_surface, terrain_info)) => {
+                if let Some((key, _)) = self.range_loading.take() {
+                    self.show_terrain = self.range_enabled.get(&key).copied().unwrap_or(true);
+                    self.range_displayed.insert(key, path.clone());
+                }
                 let mut view = *view;
-                let terrain_info = terrain_info::Info::new(ctx, path);
-                self.terrain_info = Some(terrain_info);
+                self.terrain_info = Some(*terrain_info);
                 if let Some(path) = self.terrain_overlay.take() {
                     self.open_surface(ctx, path);
                 }
@@ -799,7 +1135,31 @@ impl Viewer {
                 }
             }
             Ok(OpenedFile::Surface(source)) => {
-                self.add_surface(ctx, source);
+                if let Some((key, _)) = self.range_loading.take() {
+                    let enabled = self.range_enabled.get(&key).copied().unwrap_or(true);
+                    let previous = self.range_displayed.insert(key, path.clone());
+                    if let Some(surface) = previous.as_ref().and_then(|previous| {
+                        self.surfaces.iter_mut().find(|surface| surface.file_path() == previous)
+                    }) {
+                        if !surface.same_file(&source) {
+                            let mut replacement = surface::Surface::new(ctx, source);
+                            replacement.fit = false;
+                            replacement.palette = self.surface_palette;
+                            replacement.inherit_range_options(surface);
+                            *surface = replacement;
+                        }
+                    } else {
+                        let before = self.surfaces.len();
+                        self.add_surface(ctx, source);
+                        if self.surfaces.len() > before {
+                            let surface = self.surfaces.last_mut().unwrap();
+                            surface.fit = false;
+                            surface.enabled = enabled;
+                        }
+                    }
+                } else {
+                    self.add_surface(ctx, source);
+                }
             }
             Ok(OpenedFile::Points(points)) => {
                 self.source = Some(path);
@@ -830,7 +1190,10 @@ impl Viewer {
                 self.map_pin = None;
                 self.mark_view = None;
             }
-            Err(error) => self.error = Some(format!("{error:#}")),
+            Err(error) => {
+                self.range_loading = None;
+                self.error = Some(format!("{error:#}"));
+            }
         }
     }
 
@@ -979,6 +1342,16 @@ impl Viewer {
         self.marker_popup = false;
         self.mark_view = None;
     }
+    fn close_terrain(&mut self) {
+        self.leave_observer();
+        self.terrain = None;
+        self.terrain_info = None;
+        self.terrain_overlay = None;
+        self.terrain_capture = None;
+        self.mark_view = None;
+        self.marker_mesh = None;
+    }
+
     fn leave_observer(&mut self) {
         self.observer_height_job = None;
         if let Some(observer) = self.observer.take() {
@@ -1161,7 +1534,7 @@ impl Viewer {
                 self.tiles.truncate(1);
                 self.tiles.insert(
                     0,
-                    map::Tiles::new(ctx, self.client.clone(), self.map_source),
+                    map::Tiles::new(ctx, self.client.clone(), self.map_source, self.online_activity.clone()),
                 );
             }
             self.tiles[0].borders = self.map_borders;
@@ -1814,6 +2187,8 @@ impl eframe::App for Viewer {
         self.snapshot_shortcut(ctx);
         self.track_window_geometry(ctx);
         self.poll_file(ctx, frame.wgpu_render_state());
+        self.poll_range_download(ctx);
+        self.poll_range_clear();
         self.poll_surface(ctx);
         if let Some(receiver) = &self.flat_loading {
             match receiver.try_recv() {
@@ -1843,12 +2218,11 @@ impl eframe::App for Viewer {
                 _ => self.location_job = None,
             }
         }
-        if self.loading.is_none() && self.loading_surface.is_none() {
-            if let Some(path) =
-                ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
-            {
-                self.open(ctx, path);
-            }
+        if self.loading.is_none() && self.loading_surface.is_none() && self.coarse_download_prompt.is_none()
+            && let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+        {
+            self.open(ctx, path);
+            self.loading_from_drop = true;
         }
         self.receive_pin_elevation();
         if let Some(reply) = self.map_hit_job.as_ref().and_then(|r| r.try_recv().ok()) {
@@ -1878,7 +2252,7 @@ impl eframe::App for Viewer {
                         .add_enabled(
                             self.loading_surface.is_none(),
                             egui::Button::new(
-                                egui::RichText::new("地表SQLiteを開く")
+                                egui::RichText::new("地表を開く")
                                     .color(Color32::WHITE)
                                     .strong(),
                             )
@@ -1886,15 +2260,19 @@ impl eframe::App for Viewer {
                         )
                         .clicked()
                         && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("地表SQLite", &["sqlite3", "sqlite", "db"])
+                            .add_filter("SQLite・範囲配布", &["sqlite3", "sqlite", "db", "bin", "json"])
                             .pick_file()
                     {
-                        self.open_surface(ctx, path);
+                        if range_data::recognizes(&path) {
+                            self.open(ctx, path);
+                        } else {
+                            self.open_surface(ctx, path);
+                        }
                     }
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("地形SQLiteを開く")
+                                egui::RichText::new("地形を開く")
                                     .color(Color32::WHITE)
                                     .strong(),
                             )
@@ -1902,7 +2280,7 @@ impl eframe::App for Viewer {
                         )
                         .clicked()
                         && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("地形SQLite", &["sqlite3", "sqlite", "db"])
+                            .add_filter("SQLite・範囲配布", &["sqlite3", "sqlite", "db", "bin", "json"])
                             .pick_file()
                     {
                         self.open(ctx, path);
@@ -2007,6 +2385,7 @@ impl eframe::App for Viewer {
                 }
             });
         self.settings_window(ctx);
+        self.show_coarse_download_prompt(ctx);
         egui::TopBottomPanel::bottom("credits")
             .frame(appearance::panel(appearance::CANVAS, 14, 5))
             .show(ctx, |ui| {
@@ -2046,6 +2425,7 @@ impl eframe::App for Viewer {
         };
         let mut close_points = false;
         let mut close_terrain = false;
+        let mut close_range = None;
         egui::SidePanel::left(panel_id)
             .resizable(true)
             .default_width(default_width)
@@ -2085,6 +2465,10 @@ impl eframe::App for Viewer {
                             ui,
                             &mut self.surfaces,
                             &mut self.elevation,
+                            &self.range_sources,
+                            &self.range_displayed,
+                            &mut self.range_enabled,
+                            &mut close_range,
                             point_layer,
                             &mut self.map_source,
                             &mut self.show_online_map,
@@ -2098,12 +2482,25 @@ impl eframe::App for Viewer {
                             self.lod,
                             self.surface_lod,
                         );
-                        if let Some(terrain) = &mut self.terrain {
+                        let active_path = self.terrain_info.as_ref().map(|info| info.file_path().to_owned());
+                        let terrain_sources = self.range_sources.iter().filter(|source| source.kind == "terrain");
+                        let is_active = |source: &range_data::Source| {
+                            active_path.is_some()
+                                && self.range_displayed.get(&source.key).map(PathBuf::as_path) == active_path.as_deref()
+                        };
+                        let ordinary = !terrain_sources.clone().any(is_active);
+                        for source in ordinary.then_some(None).into_iter().chain(terrain_sources.map(Some)) {
+                            let displayed = source.is_none_or(is_active);
+                            let terrain = if displayed { self.terrain.as_mut() } else { None };
+                            let mut terrain = terrain;
+                            if source.is_none() && terrain.is_none() {
+                                continue;
+                            }
                             ui.separator();
                             // 地表と同じ幅の操作列に LOD を置く。
                             let name_column = surface::layer_name_column(ui);
                             egui_extras::TableBuilder::new(ui)
-                                .id_salt("terrain-layer-row")
+                                .id_salt(("terrain-layer-row", source.map(|source| &source.key)))
                                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                                 .column(egui_extras::Column::exact(surface::LAYER_TOGGLE_WIDTH))
                                 .column(name_column)
@@ -2111,42 +2508,58 @@ impl eframe::App for Viewer {
                                 .body(|mut body| {
                                     body.row(24., |mut row| {
                                         row.col(|ui| {
-                                            if ui.checkbox(&mut self.show_terrain, "").changed() {
-                                                self.mark_view = None;
-                                                self.marker_mesh = None;
-                                            }
-                                        });
-                                        row.col(|ui| {
-                                            ui.add(
-                                                egui::Label::new(terrain.label())
-                                                    .truncate()
-                                                    .selectable(false),
-                                            )
-                                            .on_hover_text(terrain.label());
-                                        });
-                                        row.col(|ui| {
-                                            if ui
-                                                .button("i")
-                                                .on_hover_text("地形ファイルの情報")
-                                                .clicked()
-                                            {
-                                                if let Some(info) = &mut self.terrain_info {
-                                                    info.open = true;
+                                            if displayed {
+                                                if ui.checkbox(&mut self.show_terrain, "").changed() {
+                                                    if let Some(source) = source {
+                                                        self.range_enabled.insert(source.key.clone(), self.show_terrain);
+                                                    }
+                                                    self.mark_view = None;
+                                                    self.marker_mesh = None;
+                                                }
+                                            } else if let Some(source) = source {
+                                                let mut enabled = self.range_enabled.get(&source.key).copied().unwrap_or(true);
+                                                if ui.checkbox(&mut enabled, "").on_hover_text("範囲配布を有効にする").changed() {
+                                                    self.range_enabled.insert(source.key.clone(), enabled);
                                                 }
                                             }
-                                            close_terrain = ui
-                                                .button("閉じる")
-                                                .on_hover_text("地形データを閉じる")
-                                                .clicked();
+                                        });
+                                        row.col(|ui| {
+                                            if let Some(terrain) = terrain.as_ref() {
+                                                ui.add(egui::Label::new(terrain.label()).truncate().selectable(false))
+                                                    .on_hover_text(terrain.label());
+                                            } else if let Some(source) = source {
+                                                ui.add(egui::Label::new(source.title()).truncate().selectable(false))
+                                                    .on_hover_text(&source.label);
+                                            }
+                                        });
+                                        row.col(|ui| {
+                                            if displayed {
+                                                if ui.button("i").on_hover_text("地形ファイルの情報").clicked()
+                                                    && let Some(info) = &mut self.terrain_info
+                                                {
+                                                    info.open = true;
+                                                }
+                                                close_terrain |= ui.button("閉じる")
+                                                    .on_hover_text("地形データを閉じる").clicked();
+                                            } else if let Some(source) = source {
+                                                source.info_button(ui, None);
+                                                if ui.button("閉じる").clicked() {
+                                                    close_range = Some(source.key.clone());
+                                                }
+                                            }
                                         });
                                     });
                                     body.row(24., |mut row| {
                                         row.col(|_| {});
                                         row.col(|_| {});
                                         row.col(|ui| {
-                                            ui.add_enabled_ui(self.show_terrain, |ui| {
-                                                terrain.layer_lod(ui)
-                                            });
+                                            if let Some(terrain) = &mut terrain {
+                                                ui.add_enabled_ui(self.show_terrain, |ui| terrain.layer_lod(ui));
+                                            } else if let Some(source) = source {
+                                                ui.add_enabled_ui(false, |ui| {
+                                                    surface::layer_lod_combo(ui, &source.key, &mut None, None, []);
+                                                }).response.on_disabled_hover_text("区画を取得すると LOD を変更できます");
+                                            }
                                         });
                                     });
                                 });
@@ -2161,9 +2574,11 @@ impl eframe::App for Viewer {
                         close_surface
                     });
                 if let Some(index) = layers.body_returned.flatten() {
-                    self.surfaces
-                        .remove(index)
-                        .save_elevation_preferences(&mut self.elevation_preferences);
+                    let surface = self.surfaces.remove(index);
+                    surface.save_elevation_preferences(&mut self.elevation_preferences);
+                    if let Some(key) = self.range_source_for_path(surface.file_path()) {
+                        self.close_range_source(&key);
+                    }
                     if self.surfaces.is_empty() {
                         self.show_online_map = true;
                     }
@@ -2172,14 +2587,17 @@ impl eframe::App for Viewer {
                 if close_points {
                     self.close_points();
                 }
+                if let Some(key) = close_range.take() {
+                    self.close_range_source(&key);
+                    ctx.request_repaint();
+                }
                 if close_terrain {
-                    self.leave_observer();
-                    self.terrain = None;
-                    self.terrain_info = None;
-                    self.terrain_overlay = None;
-                    self.terrain_capture = None;
-                    self.mark_view = None;
-                    self.marker_mesh = None;
+                    if let Some(key) = self.terrain_info.as_ref()
+                        .and_then(|info| self.range_source_for_path(info.file_path()))
+                    {
+                        self.close_range_source(&key);
+                    }
+                    self.close_terrain();
                     ctx.request_repaint();
                 }
                 if let Some(points) = &self.points {
@@ -2336,6 +2754,50 @@ impl eframe::App for Viewer {
                         });
                     }
                 }
+                let active_ranges: std::collections::HashSet<_> = self.range_sources.iter()
+                    .filter(|source| self.range_source_enabled(source))
+                    .map(|source| source.key.clone())
+                    .collect();
+                let download_actions = (!self.range_sources.is_empty()).then(|| {
+                    let viewport_selection = range_data::Selection::Viewport(self.current_range());
+                    let nationwide_selection = range_data::Selection::NationwideCoarse;
+                    let can_download = |selection| {
+                        !self.range_busy() && self.range_sources.iter()
+                            .any(|source| active_ranges.contains(&source.key) && source.needs_download(selection, &self.range_activity))
+                    };
+                    let viewport_enabled = can_download(viewport_selection);
+                    let nationwide_enabled = can_download(nationwide_selection);
+                    let map_layer = ui.layer_id();
+                    let actions_layer = egui::LayerId::new(map_layer.order, ui.id().with("map-download-actions"));
+                    ctx.set_sublayer(map_layer, actions_layer);
+                    egui::Area::new(actions_layer.id)
+                        .order(actions_layer.order)
+                        .movable(false)
+                        .default_size(egui::Vec2::ZERO)
+                        .fixed_pos(response.rect.left_top() + egui::vec2(8., 8.))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                let (viewport, nationwide) = ui.horizontal(|ui| {
+                                    let viewport = ui
+                                        .add_enabled(viewport_enabled, egui::Button::new("表示範囲をダウンロード"))
+                                        .on_disabled_hover_text("有効な範囲配布に未取得の区画があるときに使用できます")
+                                        .clicked();
+                                    let nationwide = ui
+                                        .add_enabled(nationwide_enabled, egui::Button::new("全国の粗いデータをダウンロード"))
+                                        .on_disabled_hover_text("有効な範囲配布に未取得の粗い区画があるときに使用できます")
+                                        .on_hover_text("有効な地表・地形の z5 区画を全国分取得します")
+                                        .clicked();
+                                    (viewport, nationwide)
+                                }).inner;
+                                if viewport {
+                                    self.start_range_download(ctx, self.range_sources.clone(), viewport_selection);
+                                } else if nationwide {
+                                    self.start_range_download(ctx, self.range_sources.clone(), nationwide_selection);
+                                }
+                            });
+                        })
+                        .response.rect
+                });
                 let compass_rect = Rect::from_center_size(
                     rect.right_top() + egui::vec2(-32., 32.),
                     egui::vec2(48., 48.),
@@ -2641,10 +3103,19 @@ impl eframe::App for Viewer {
                         coverage_projection.as_ref(),
                     );
                 }
+                let bounds = coverage_projection.as_ref().map_or_else(|| self.view.area(rect), |projection| {
+                    let [west, north, east, south] = projection.material_bounds(rect);
+                    [[west, north], [east, south]]
+                });
+                self.range_bounds = Some(bounds);
+                if self.show_range_zones {
+                    self.range_activity.paint(&painter, rect, &self.view, coverage_projection.as_ref(), bounds, &active_ranges);
+                }
                 let click_position = response.interact_pointer_pos().filter(|pos| {
                     !self.snapshot_frozen
                         && response.clicked()
                         && !compass_rect.contains(*pos)
+                        && !download_actions.is_some_and(|rect| rect.contains(*pos))
                         && !view_actions
                             .as_ref()
                             .is_some_and(|actions| actions.response.rect.contains(*pos))
@@ -2653,6 +3124,7 @@ impl eframe::App for Viewer {
                     pointer.filter(|pos| {
                         !dragging
                             && !compass_rect.contains(*pos)
+                            && !download_actions.is_some_and(|rect| rect.contains(*pos))
                             && !view_actions
                                 .as_ref()
                                 .is_some_and(|actions| actions.response.rect.contains(*pos))
@@ -2716,7 +3188,9 @@ impl eframe::App for Viewer {
                 }
                 if failed {
                     painter.text(
-                        rect.left_top() + egui::vec2(8., 8.),
+                        download_actions.map_or(rect.left_top() + egui::vec2(8., 8.), |actions| {
+                            egui::pos2(rect.left() + 8., actions.bottom() + 8.)
+                        }),
                         egui::Align2::LEFT_TOP,
                         "一部の地図タイルを取得できません。再試行します。",
                         egui::FontId::proportional(13.),
@@ -2817,6 +3291,48 @@ impl eframe::App for Viewer {
                                 });
                         });
                 }
+                let latest_download = {
+                    let online = self.online_activity.lock().unwrap();
+                    let now = std::time::Instant::now();
+                    let visible_for = std::time::Duration::from_secs(5);
+                    let range = self.range_activity.latest_log().map(|(at, line)| {
+                        let finished = self.range_finished_at.map_or(at, |finished| finished.max(at));
+                        let hide_at = self.range_job.is_none().then_some(finished + visible_for);
+                        (at, "範囲配布", line, hide_at)
+                    });
+                    let online = online.latest_log().map(|(at, line)| {
+                        (at, "オンライン地図", line, Some(at + visible_for))
+                    });
+                    [range, online]
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, _, _, hide_at)| hide_at.is_none_or(|deadline| deadline > now))
+                        .max_by_key(|(at, _, _, _)| *at)
+                        .map(|(_, source, line, hide_at)| {
+                            if let Some(deadline) = hide_at {
+                                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+                            }
+                            format!("{source} · {line}")
+                        })
+                };
+                let latest_download_rect = latest_download.map(|line| {
+                    egui::Area::new(ui.id().with("map-latest-download"))
+                        .order(egui::Order::Foreground)
+                        .interactable(false)
+                        .pivot(egui::Align2::LEFT_BOTTOM)
+                        .fixed_pos(rect.left_bottom() + egui::vec2(10., -10.))
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(appearance::PAPER)
+                                .corner_radius(5)
+                                .inner_margin(6)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((rect.width() * 0.75 - 22.).max(1.));
+                                    ui.add(egui::Label::new(line).truncate());
+                                });
+                        })
+                        .response.rect
+                });
                 if let Some(terrain) = self.active_terrain() {
                     let pending = terrain.interpolation_pending();
                     let error = terrain.interpolation_error();
@@ -2824,7 +3340,11 @@ impl eframe::App for Viewer {
                         egui::Area::new(ui.id().with("interpolation-preparing"))
                             .order(egui::Order::Foreground)
                             .interactable(false)
-                            .fixed_pos(rect.left_bottom() + egui::vec2(10., -34.))
+                            .pivot(egui::Align2::LEFT_BOTTOM)
+                            .fixed_pos(egui::pos2(
+                                rect.left() + 10.,
+                                latest_download_rect.map_or(rect.bottom() - 10., |badge| badge.top() - 6.),
+                            ))
                             .show(ctx, |ui| {
                                 egui::Frame::new()
                                     .fill(appearance::PAPER)

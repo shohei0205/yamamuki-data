@@ -10,7 +10,7 @@ $layerIds = if ($Kind -eq 'terrain') { @('terrain') } else { @('forest','hillsha
 . (Join-Path $scripts 'release_config.ps1')
 $config = Read-SurfaceReleaseConfig $datasetName 'all' $Kind
 $variants = @($config) + @($config.splitPackages)
-$assetCount = 2 * $variants.Count + 1
+$assetCount = 2 * $variants.Count + 3
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('surface-publish-test-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $inputDir = Join-Path $testRoot 'input'
@@ -140,6 +140,14 @@ try {
     if (!$state.created -or !$state.started) { throw '受け渡しDraftまたは加工Actionが作成されませんでした。' }
     Get-ChildItem -LiteralPath $inputDir -File | ForEach-Object { Add-TestAsset $_ }
     $manifest = Get-Content -LiteralPath (Join-Path $inputDir $config.manifestName) -Raw | ConvertFrom-Json
+    if ($Kind -eq 'surface') {
+        $surfaceLayers = @($manifest.surface_layers | ForEach-Object { "$($_.id):$($_.role)" })
+        if (($surfaceLayers -join ',') -cne 'forest:mask,hillshade:hillshade,water:mask') {
+            throw '単一SQLiteのmanifestの地表レイヤーまたは描画順が不正です。'
+        }
+    } elseif ($manifest.PSObject.Properties['surface_layers']) {
+        throw '地形のmanifestに地表レイヤーが含まれています。'
+    }
     $suffix = if ($IsWindows) { ".exe" } else { "" }
     $tool = Join-Path (Split-Path $PSScriptRoot -Parent) "target/release/surface-tool$suffix"
     $tag = "$releasePrefix-$($manifest.version)"
@@ -172,6 +180,30 @@ try {
     if ($state.body.Contains('共通Actionで試用公開できます') -or
         !$state.body.Contains('## 配布ファイル') -or !$state.body.Contains('## 出典')) {
         throw '配布向け説明に置き換わっていません。'
+    }
+    $stem = [IO.Path]::GetFileNameWithoutExtension($config.fileName)
+    $archive = "$stem.range.bin"
+    $index = "$stem.range.manifest.json"
+    $range = Get-Content -LiteralPath (Join-Path $inputDir $index) -Raw | ConvertFrom-Json
+    if ($range.schemaFormat -cne 'yamamuki-manifest' -or $range.schemaVersion -ne 6 -or
+        $range.dataSchemaFormat -cne "yamamuki-$Kind-range" -or $range.dataSchemaVersion -ne 1 -or
+        $range.fileName -cne $archive -or $range.sizeBytes -ne $range.uncompressedSizeBytes -or
+        $range.sizeBytes -ne $state.assets[$archive].size -or
+        $range.name -cne $manifest.name -or $range.dataTimestamp -ne $manifest.dataTimestamp -or
+        (ConvertTo-Json $range.metadata -Depth 32 -Compress) -cne (ConvertTo-Json $manifest.metadata -Depth 32 -Compress) -or
+        $range.downloadUrl -cne "https://github.com/$repo/releases/download/$tag/$archive" -or
+        $range.version -cne $manifest.version -or $null -ne $range.rangeSectionGroups -or
+        $range.rangeIndex.encoding -cne 'gzip' -or $range.rangeIndex.sizeBytes -le 0 -or
+        ($range.rangeIndex.offset + $range.rangeIndex.sizeBytes + 16) -ne $range.sizeBytes -or
+        $range.rangeIndex.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $range.sha256 -cne $state.assets[$archive].digest.Substring(7) -or
+        !$state.body.Contains($index) -or !$state.body.Contains($archive)) {
+        throw '範囲配布の添付または配布本文が不正です。'
+    }
+    if ($Kind -eq 'surface' -and
+        (ConvertTo-Json -InputObject $range.surface_layers -Depth 8 -Compress) -cne
+        (ConvertTo-Json -InputObject $manifest.surface_layers -Depth 8 -Compress)) {
+        throw '範囲配布と単一SQLiteの地表レイヤーが一致しません。'
     }
     $previousRowPosition = -1
     foreach ($z in @($variants | ForEach-Object { ($_.selection[$layerIds[0]] | Measure-Object -Maximum).Maximum } | Sort-Object)) {

@@ -85,6 +85,10 @@ impl Source {
         Self::OSM_LAYERS.contains(&self)
     }
 
+    pub fn cache_root(self) -> Option<PathBuf> {
+        Some(eframe::storage_dir(crate::APP_ID)?.join(self.cache_directory()))
+    }
+
     fn cache_directory(self) -> &'static str {
         match self {
             Self::Gsi => "gsi-std-tiles",
@@ -258,10 +262,9 @@ impl Tile {
         format!("{base}/{}/{}/{}.{extension}", self.z, self.x, self.y)
     }
 
-    fn cache_path(self, directory: &str) -> Option<PathBuf> {
+    fn cache_path(self, source: Source) -> Option<PathBuf> {
         Some(
-            eframe::storage_dir(crate::APP_ID)?
-                .join(directory)
+            source.cache_root()?
                 .join(self.z.to_string())
                 .join(self.x.to_string())
                 .join(format!("{}.tile", self.y)),
@@ -283,14 +286,20 @@ fn fetch(
     client: &reqwest::blocking::Client,
     tile: Tile,
     source: Source,
+    observe: impl FnMut(tile_cache::Transfer),
 ) -> Result<Option<LoadedTile>> {
     let url = tile.url(source);
     let path = tile
-        .cache_path(source.cache_directory())
+        .cache_path(source)
         .context("地図のタイルキャッシュを利用できません")?;
-    Ok(tile_cache::load(client, &url, &path, USER_AGENT, |bytes| {
-        decode_tile(source, bytes)
-    })?
+    Ok(tile_cache::load_observed(
+        client,
+        &url,
+        &path,
+        USER_AGENT,
+        |bytes| decode_tile(source, bytes),
+        observe,
+    )?
     .map(|(image, ttl)| {
         (
             image,
@@ -356,8 +365,8 @@ pub fn check() -> Result<()> {
         x: 226,
         y: 101,
     };
-    let (image, _) =
-        fetch(&client()?, tile, Source::Gsi)?.context("確認用の地理院タイルが見つかりません")?;
+    let (image, _) = fetch(&client()?, tile, Source::Gsi, |_| {})?
+        .context("確認用の地理院タイルが見つかりません")?;
     println!(
         "地理院タイル {}×{} を取得しました",
         image.size[0], image.size[1]
@@ -645,7 +654,12 @@ pub struct Tiles {
 }
 
 impl Tiles {
-    pub fn new(ctx: &egui::Context, client: reqwest::blocking::Client, source: Source) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        client: reqwest::blocking::Client,
+        source: Source,
+        activity: Arc<Mutex<crate::online_progress::Activity>>,
+    ) -> Self {
         let (queue, jobs) = mpsc::channel();
         let (send, replies) = mpsc::channel();
         let jobs = Arc::new(Mutex::new(jobs));
@@ -654,6 +668,7 @@ impl Tiles {
             let (jobs, send, ctx, client) =
                 (jobs.clone(), send.clone(), ctx.clone(), client.clone());
             let cancelled = Arc::clone(&cancelled);
+            let activity = Arc::clone(&activity);
             std::thread::spawn(move || {
                 loop {
                     let job = jobs.lock().expect("tile queue").recv();
@@ -661,7 +676,25 @@ impl Tiles {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
                     }
-                    if send.send((tile, fetch(&client, tile, source))).is_err() {
+                    let mut request = None;
+                    let mut status = None;
+                    let mut bytes = 0;
+                    let result = fetch(&client, tile, source, |event| match event {
+                        tile_cache::Transfer::Cached => activity.lock().unwrap().cached += 1,
+                        tile_cache::Transfer::Started => {
+                            request = Some(activity.lock().unwrap().start(tile.url(source)));
+                            ctx.request_repaint();
+                        }
+                        tile_cache::Transfer::Response(code) => status = Some(code),
+                        tile_cache::Transfer::Received(size) => bytes = size,
+                    });
+                    if let Some(id) = request {
+                        activity
+                            .lock()
+                            .unwrap()
+                            .finish(id, status, bytes, result.as_ref().err());
+                    }
+                    if send.send((tile, result)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -1480,7 +1513,7 @@ mod tests {
                 x: 226,
                 y: 101,
             };
-            let (image, _) = fetch(&client, tile, source)
+            let (image, _) = fetch(&client, tile, source, |_| {})
                 .unwrap_or_else(|error| panic!("{source:?}: {error:#}"))
                 .unwrap_or_else(|| panic!("{source:?}"));
             assert_eq!(image.size, [TILE_SIZE; 2], "{source:?}");

@@ -124,6 +124,30 @@ impl SqliteSource {
         })
     }
 
+    pub(crate) fn levels(&self) -> &[db::SurfaceLevel] {
+        &self.levels
+    }
+
+    pub(crate) fn append(&mut self, other: Self) -> Result<()> {
+        ensure!(
+            self.dataset == other.dataset && self.layer == other.layer && self.encoding == other.encoding,
+            "標高区画のレイヤー番号または変換設定が一致しません"
+        );
+        for level in other.levels {
+            if let Some(existing) = self.levels.iter().find(|existing| existing.z == level.z) {
+                ensure!(existing == &level, "標高区画のレベル定義が一致しません");
+            } else {
+                self.levels.push(level);
+            }
+        }
+        self.levels.sort_by_key(|level| level.z);
+        self.tiles.extend(other.tiles);
+        if self.image_format != other.image_format {
+            self.image_format = "8 ビット PNG・可逆 WebP";
+        }
+        Ok(())
+    }
+
     pub fn bounds(&self) -> [[f64; 2]; 2] {
         tile_bounds(&self.tiles)
     }
@@ -158,6 +182,7 @@ enum Input {
     Files(PathBuf),
     Sqlite {
         path: PathBuf,
+        shards: Option<Arc<crate::surface::shards::Catalog>>,
         dataset: i64,
         layer: i64,
     },
@@ -165,7 +190,7 @@ enum Input {
 enum Reader {
     Files(PathBuf),
     Sqlite {
-        connection: db::rusqlite::Connection,
+        connection: Box<dyn crate::surface::TileReader>,
         dataset: i64,
         layer: i64,
     },
@@ -176,10 +201,14 @@ impl Input {
             Self::Files(path) => Reader::Files(path),
             Self::Sqlite {
                 path,
+                shards,
                 dataset,
                 layer,
             } => Reader::Sqlite {
-                connection: db::open(&path)?,
+                connection: match shards {
+                    Some(catalog) => Box::new(crate::surface::shards::Reader::new(catalog)),
+                    None => Box::new(db::open(&path)?),
+                },
                 dataset,
                 layer,
             },
@@ -199,6 +228,7 @@ pub struct Layer {
     pub vector_lines: bool,
     pub error: Option<String>,
     pub fixed_lod: Option<u32>,
+    partial_range: bool,
     encoding: db::ElevationEncoding,
     levels: Vec<db::SurfaceLevel>,
     tiles: HashSet<map::Tile>,
@@ -335,9 +365,16 @@ impl Layer {
         ))
     }
 
-    pub fn from_sqlite(path: PathBuf, source: &SqliteSource, ctx: &egui::Context) -> Self {
+    pub fn from_sqlite(
+        path: PathBuf,
+        shards: Option<Arc<crate::surface::shards::Catalog>>,
+        source: &SqliteSource,
+        ctx: &egui::Context,
+    ) -> Self {
+        let partial_range = shards.is_some();
         let input = Input::Sqlite {
             path: path.clone(),
+            shards,
             dataset: source.dataset,
             layer: source.layer,
         };
@@ -351,6 +388,7 @@ impl Layer {
             ctx,
         );
         layer.enabled = false;
+        layer.partial_range = partial_range;
         layer
     }
 
@@ -392,6 +430,7 @@ impl Layer {
             vector_lines: false,
             error: None,
             fixed_lod: None,
+            partial_range: false,
             encoding,
             levels,
             tiles,
@@ -524,6 +563,20 @@ impl Layer {
             .map_or(base, |level| level.z)
     }
 
+    fn available_lod(&self, target: u32, rect: Rect, view: &map::View) -> u32 {
+        if !self.partial_range || self.fixed_lod.is_some() {
+            return target;
+        }
+        self.levels
+            .iter()
+            .rev()
+            .filter(|level| level.z <= target)
+            .find(|level| self.tiles.iter().any(|&tile| {
+                tile.z == level.z && Rect::from_points(&view.tile_corners(rect, tile)).intersects(rect)
+            }))
+            .map_or(target, |level| level.z)
+    }
+
     fn visible_tiles(&self, zoom: u32, rect: Rect, view: &map::View) -> Vec<map::Tile> {
         let side = f64::from(1u32 << zoom);
         let mut visible: Vec<_> = self
@@ -551,6 +604,7 @@ impl Layer {
         view: &map::View,
         contours: bool,
     ) -> (Vec<RasterQuad>, u32) {
+        let zoom = self.available_lod(zoom, rect, view);
         let visible = self.visible_tiles(zoom, rect, view);
         let pixels = self
             .levels
@@ -947,7 +1001,7 @@ fn read_source(
             connection,
             dataset,
             layer,
-        } => db::surface_tile(connection, *dataset, *layer, tile.z, tile.x, tile.y)?
+        } => connection.read_tile(*dataset, *layer, tile)?
             .map(|image| Arc::from(image.into_luma8().into_raw())),
     };
     if cache.len() >= SOURCE_CACHE_TILES {
@@ -1149,7 +1203,7 @@ mod tests {
             &dataset,
             db::surface_layers(&conn, dataset.key)?.remove(0),
         )?;
-        let mut layer = Layer::from_sqlite(path.clone(), &source, &egui::Context::default());
+        let mut layer = Layer::from_sqlite(path.clone(), None, &source, &egui::Context::default());
         assert_eq!(source.image_format, "8 ビット PNG・可逆 WebP");
         assert_eq!(
             (layer.encoding.meters_per_code, layer.encoding.offset_meters),
@@ -1165,6 +1219,7 @@ mod tests {
         assert_eq!(layer.level(12., map::Lod::default()).z, 7);
         assert_eq!(layer.contour_lod(12., map::Lod::default()), 7);
         let reader = Input::Sqlite {
+            shards: None,
             path: path.clone(),
             dataset: 1,
             layer: 1,

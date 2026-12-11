@@ -15,6 +15,7 @@
       "uncompressedSizeBytes",
       "dataTimestamp",
       "metadata",
+      "surface_layers",
       "coverageSource",
       "pointCount",
       "latestPointTimestamp",
@@ -22,7 +23,9 @@
       "sourceUrl",
       "license",
       "attribution",
-      "supplementSources"
+      "supplementSources",
+      "datasetId",
+      "rangeIndex"
     ],
     "document": [
       "schemaFormat",

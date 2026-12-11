@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "範囲配布アーカイブの内蔵索引",
+  "type": "object",
+  "required": ["schemaFormat", "schemaVersion", "datasetId", "version", "downloadUrl", "rangeSectionGroups"],
+  "properties": {
+    "schemaFormat": {"enum": ["yamamuki-surface-range", "yamamuki-terrain-range"]},
+    "schemaVersion": {"const": 1},
+    "datasetId": {"type": "string", "minLength": 1},
+    "version": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+    "title": {"type": "string"},
+    "downloadUrl": {"type": "string", "format": "uri"},
+    "surface_layers": {"$ref": "manifest-v6.schema.json#/properties/surface_layers"},
+    "rangeSectionGroups": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/group"}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"schemaFormat": {"const": "yamamuki-terrain-range"}}},
+      "then": {
+        "properties": {
+          "rangeSectionGroups": {
+            "items": {
+              "properties": {
+                "encoding": {"const": "gzip"},
+                "sections": {"items": {"required": ["uncompressedSizeBytes", "uncompressedSha256"]}}
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "rangeSectionGroups": {
+            "items": {
+              "properties": {
+                "encoding": {"const": "raw"},
+                "sections": {
+                  "items": {
+                    "not": {"anyOf": [{"required": ["uncompressedSizeBytes"]}, {"required": ["uncompressedSha256"]}]}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "section": {
+      "type": "object",
+      "required": ["x", "y", "offset", "sizeBytes", "sha256"],
+      "properties": {
+        "x": {"type": "integer", "minimum": 0},
+        "y": {"type": "integer", "minimum": 0},
+        "offset": {"type": "integer", "minimum": 0},
+        "sizeBytes": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "uncompressedSizeBytes": {"type": "integer", "minimum": 1},
+        "uncompressedSha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "group": {
+      "type": "object",
+      "required": ["z", "levels", "encoding", "sections"],
+      "properties": {
+        "z": {"enum": [5, 9]},
+        "levels": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "integer"}
+        },
+        "encoding": {"enum": ["raw", "gzip"]},
+        "sections": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/section"}}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"z": {"const": 5}}},
+          "then": {
+            "properties": {
+              "levels": {"items": {"minimum": 5, "maximum": 8}},
+              "sections": {"items": {"properties": {"x": {"maximum": 31}, "y": {"maximum": 31}}}}
+            }
+          },
+          "else": {
+            "properties": {
+              "levels": {"items": {"minimum": 9, "maximum": 13}},
+              "sections": {"items": {"properties": {"x": {"maximum": 511}, "y": {"maximum": 511}}}}
+            }
+          }
+        }
+      ]
+    }
+  }
+}
