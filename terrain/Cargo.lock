@@ -846,6 +846,7 @@ name = "surface-tool"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "serde_json",
  "sha2",
  "tempfile",
@@ -901,6 +902,7 @@ name = "terrain-tool"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "serde_json",
  "sha2",
  "surface-tool",

@@ -9,7 +9,13 @@ use surface_tool::{
 };
 use yamamuki_data_sqlite::{self as container, rusqlite::params};
 
-pub fn write(input: &Path, archive: &Path, manifest: &Path, url: &str) -> Result<()> {
+pub fn write(
+    input: &Path,
+    archive: &Path,
+    manifest: &Path,
+    url: &str,
+    timestamp: &str,
+) -> Result<()> {
     let source = container::open(input)?;
     let datasets = container::datasets(&source)?;
     ensure!(
@@ -54,12 +60,15 @@ pub fn write(input: &Path, archive: &Path, manifest: &Path, url: &str) -> Result
         .collect();
     let header = serde_json::json!({
         "schemaFormat":"yamamuki-surface-range", "datasetId":dataset.id,
-        "version":dataset.data_version, "downloadUrl":url, "title":dataset.title, "layers":layers
+        "version":dataset.data_version, "downloadUrl":url, "title":dataset.title, "surface_layers":layers
     });
     range_archive::write(
         archive,
         manifest,
         header,
+        dataset.metadata.clone(),
+        timestamp,
+        range_archive::SectionEncoding::Sqlite,
         groups.into_iter().collect(),
         |scratch, (z, x, y), layers| {
             write_database(scratch, true, |db| {

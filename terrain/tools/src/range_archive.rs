@@ -7,7 +7,13 @@ use surface_tool::range_archive::{self, section};
 use yamamuki_data_sqlite::{self as container, rusqlite::params};
 use yamamuki_terrain::sqlite::{Database, ENCODING, Key};
 
-pub fn write(input: &Path, archive: &Path, manifest: &Path, url: &str) -> Result<()> {
+pub fn write(
+    input: &Path,
+    archive: &Path,
+    manifest: &Path,
+    url: &str,
+    timestamp: &str,
+) -> Result<()> {
     ensure!(
         !archive.exists() && !manifest.exists(),
         "出力先が既に存在します"
@@ -44,6 +50,9 @@ pub fn write(input: &Path, archive: &Path, manifest: &Path, url: &str) -> Result
         archive,
         manifest,
         header,
+        serde_json::from_str(&metadata)?,
+        timestamp,
+        range_archive::SectionEncoding::Gzip,
         groups.into_iter().collect(),
         |scratch, region, mut keys| {
             let (z, _, _) = region;
@@ -103,34 +112,59 @@ mod tests {
     fn sections_are_contiguous_standalone_sqlite_files() -> Result<()> {
         let dir = tempdir()?;
         let input = dir.path().join("input.sqlite3");
-        let archive = dir.path().join("archive");
+        let archive = dir.path().join("archive.range.bin");
         let manifest = dir.path().join("manifest.json");
         surface_tool::write_database(&input, true, yamamuki_terrain::fixture::create)?;
-        write(&input, &archive, &manifest, "https://example.com/archive")?;
+        write(
+            &input,
+            &archive,
+            &manifest,
+            "https://example.com/archive.range.bin",
+            "2000-01-01T00:00:00Z",
+        )?;
         let index: serde_json::Value = serde_json::from_slice(&fs::read(manifest)?)?;
         let data = fs::read(archive)?;
-        let sections = index["sections"].as_array().unwrap();
-        assert_eq!(sections.len(), 2);
+        assert_eq!(index["dataSchemaVersion"], 1);
+        assert!(index.get("rangeSectionGroups").is_none());
+        assert_eq!(&data[data.len() - 8..], b"YMRANGE1");
+        let length = u64::from_le_bytes(data[data.len() - 16..data.len() - 8].try_into()?) as usize;
+        let index_start = data.len() - 16 - length;
+        let compressed = &data[index_start..data.len() - 16];
+        assert_eq!(index["rangeIndex"]["encoding"], "gzip");
+        assert_eq!(index["rangeIndex"]["offset"], index_start);
+        assert_eq!(index["rangeIndex"]["sizeBytes"], length);
+        assert_eq!(
+            index["rangeIndex"]["sha256"],
+            format!("{:x}", Sha256::digest(compressed))
+        );
+        let embedded: serde_json::Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(compressed))?;
+        let groups = embedded["rangeSectionGroups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
         let mut offset = 0;
-        for (part, zoom) in sections.iter().zip([5, 9]) {
-            assert_eq!(part["z"], zoom);
+        for (group, zoom) in groups.iter().zip([5, 9]) {
+            assert_eq!(group["z"], zoom);
+            assert_eq!(group["encoding"], "gzip");
+            let sections = group["sections"].as_array().unwrap();
+            assert_eq!(sections.len(), 1);
+            let part = &sections[0];
             assert_eq!(part["offset"], offset);
             let end = offset + part["sizeBytes"].as_u64().unwrap() as usize;
-            let bytes = &data[offset..end];
-            assert_eq!(part["sha256"], format!("{:x}", Sha256::digest(bytes)));
+            assert_eq!(part["sha256"], format!("{:x}", Sha256::digest(&data[offset..end])));
             let path = dir.path().join("extracted.sqlite3");
-            fs::write(&path, bytes)?;
+            let mut restored = Vec::new();
+            use std::io::Read;
+            flate2::read::GzDecoder::new(&data[offset..end]).read_to_end(&mut restored)?;
+            assert_eq!(part["uncompressedSizeBytes"], restored.len());
+            assert_eq!(part["uncompressedSha256"], format!("{:x}", Sha256::digest(&restored)));
+            fs::write(&path, &restored)?;
             assert_eq!(
                 Database::open(&path)?.validate_all()?,
                 if zoom == 5 { 3 } else { 5 }
             );
             offset = end;
         }
-        assert_eq!(&data[data.len() - 8..], b"YMRANGE1");
-        let length = u64::from_le_bytes(data[data.len() - 16..data.len() - 8].try_into()?) as usize;
-        assert_eq!(offset + length + 16, data.len());
-        let embedded: serde_json::Value = serde_json::from_slice(&data[offset..offset + length])?;
-        assert_eq!(embedded["sections"], index["sections"]);
+        assert_eq!(offset, index_start);
         assert_eq!(index["sha256"], format!("{:x}", Sha256::digest(&data)));
         Ok(())
     }

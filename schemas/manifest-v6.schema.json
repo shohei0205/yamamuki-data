@@ -84,6 +84,29 @@
         }
       }
     },
+    "surface_layers": {
+      "type": "array",
+      "description": "単一SQLite版または範囲配布版の地表レイヤーを描画順に並べた配列。",
+      "items": {
+        "type": "object",
+        "required": ["id", "role"],
+        "properties": {
+          "id": {"type": "string"},
+          "role": {"type": "string"}
+        }
+      }
+    },
+    "rangeIndex": {
+      "type": "object",
+      "description": "範囲配布アーカイブに内蔵した gzip 索引の位置と検証情報。",
+      "required": ["offset", "sizeBytes", "sha256", "encoding"],
+      "properties": {
+        "offset": {"type": "integer", "minimum": 1},
+        "sizeBytes": {"type": "integer", "minimum": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "encoding": {"const": "gzip"}
+      }
+    },
     "dataTimestamp": {
       "type": "string",
       "format": "date-time",
@@ -114,6 +137,20 @@
     }
   },
   "allOf": [
+    {
+      "if": {
+        "required": ["dataSchemaFormat", "dataSchemaVersion"],
+        "properties": {
+          "dataSchemaFormat": {"enum": ["yamamuki-surface-range", "yamamuki-terrain-range"]},
+          "dataSchemaVersion": {"const": 1}
+        }
+      },
+      "then": {
+        "required": ["datasetId", "rangeIndex"],
+        "properties": {"datasetId": {"type": "string", "minLength": 1}},
+        "not": {"anyOf": [{"required": ["sections"]}, {"required": ["rangeSectionGroups"]}]}
+      }
+    },
     {
       "not": {
         "required": [

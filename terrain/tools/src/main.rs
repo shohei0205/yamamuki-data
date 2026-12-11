@@ -20,8 +20,8 @@ fn main() -> Result<()> {
         [command,input,output] if command=="recompress" => {
             surface_tool::write_database(Path::new(output),false,|db|yamamuki_terrain::recompress::copy(db,Path::new(input)))
         }
-        [command,input,archive,manifest,url] if command=="pack-range" => {
-            range_archive::write(Path::new(input),Path::new(archive),Path::new(manifest),url)
+        [command,input,archive,manifest,url,timestamp] if command=="pack-range" => {
+            range_archive::write(Path::new(input),Path::new(archive),Path::new(manifest),url,timestamp)
         }
         [command,output] if command=="fixture" => surface_tool::write_database(Path::new(output),true,yamamuki_terrain::fixture::create),
         [command,input] if command=="validate" => {
@@ -29,6 +29,6 @@ fn main() -> Result<()> {
             yamamuki_data_sqlite::validate(&db.connection)?;
             println!("地形{}タイルの全XYZと親依存を確認しました",db.validate_all()?);Ok(())
         }
-        _=>anyhow::bail!("使い方: terrain-tool import-shared <入力共有曲面SQLite> <新規出力SQLite> <日時識別子> | recompress <入力SQLite> <新規出力SQLite> | validate <SQLite> | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> | fixture <新規出力SQLite> | select-levels <入力> <新規出力> <ズーム配列JSON>"),
+        _=>anyhow::bail!("使い方: terrain-tool import-shared <入力共有曲面SQLite> <新規出力SQLite> <日時識別子> | recompress <入力SQLite> <新規出力SQLite> | validate <SQLite> | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> <生成日時UTC> | fixture <新規出力SQLite> | select-levels <入力> <新規出力> <ズーム配列JSON>"),
     }.context("地形データの処理に失敗しました")
 }

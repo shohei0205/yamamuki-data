@@ -170,6 +170,9 @@ try {
         throw 'SQLiteのデータセット・版がタグと一致しません。'
     }
     $expected.licenseUrl = "$releaseRoot/$Tag/LICENSE.txt"
+    # 旧版の添付は layers がなくても公開できる。
+    $legacySurfaceManifest = $Kind -eq 'surface' -and !$manifest.Contains('surface_layers')
+    if ($legacySurfaceManifest) { $expected.Remove('surface_layers') }
     if ($manifest.Contains('surface') -or $manifest.Contains('surfaceLayerIds') -or $manifest.Contains('surfaceLevels')) {
         throw '公開準備をやり直し、現行形式のmanifestを作成してください。'
     }
@@ -223,6 +226,7 @@ try {
             throw "分割SQLiteの配布情報が一致しません: $($split.fileName)"
         }
         $splitManifest.licenseUrl = $expected.licenseUrl
+        if ($legacySurfaceManifest) { $splitManifest.Remove('surface_layers') }
         $variants += @{
             manifest = $splitManifest; levels = $actualLevels; manifestName = $split.manifestName
             manifestUrl = "$releaseRoot/$Tag/$($split.manifestName)"
@@ -236,7 +240,7 @@ try {
         $archive = Join-Path $download $rangeFiles[0]
         $index = Join-Path $download $rangeFiles[1]
         $rangeTool = $terrainTool ?? $tool
-        & $rangeTool pack-range $database $archive $index "$releaseRoot/$Tag/$($rangeFiles[0])"
+        & $rangeTool pack-range $database $archive $index "$releaseRoot/$Tag/$($rangeFiles[0])" $timestamp
         foreach ($name in $rangeFiles) {
             $splitHashes[$name] = (Get-FileHash -LiteralPath (Join-Path $download $name) -Algorithm SHA256).Hash
         }
