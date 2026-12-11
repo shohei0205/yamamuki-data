@@ -76,12 +76,40 @@ impl<'de> serde::Deserialize<'de> for Interpolation {
     }
 }
 
+// 国土地理院の凡例を基にした陸上の色。3000 m より上は茶色の明度差を広げる。
+pub const GSI_RELIEF: [(u16, [u8; 3]); 14] = [
+    (0, [45, 180, 180]),
+    (25, [48, 180, 45]),
+    (50, [84, 180, 45]),
+    (75, [98, 180, 45]),
+    (100, [113, 180, 45]),
+    (200, [153, 180, 45]),
+    (250, [174, 180, 45]),
+    (275, [180, 177, 45]),
+    (300, [180, 167, 45]),
+    (500, [180, 144, 45]),
+    (1000, [180, 86, 45]),
+    (2000, [180, 73, 27]),
+    (3000, [180, 67, 18]),
+    (4000, [104, 38, 9]),
+];
+
+pub fn elevation_shader() -> String {
+    let colors = GSI_RELIEF
+        .map(|(height, [r, g, b])| format!("vec4<f32>({height}.0,{r}.0,{g}.0,{b}.0)"))
+        .join(",");
+    format!(
+        "const gsi_relief = array<vec4<f32>, 14>({colors});\n{}",
+        include_str!("elevation.wgsl")
+    )
+}
 /// 合成済みの地表色に対応する、オンライン背景への乗算係数。
 #[derive(Clone)]
 pub struct SurfaceBlend {
     pub textures: [Option<wgpu::TextureView>; 2],
     pub uv: [egui::Rect; 2],
     pub group: usize,
+    pub restore_water: bool,
 }
 fn texture_key(c: &Quad) -> [Option<wgpu::TextureView>; 4] {
     let gains = c
@@ -110,6 +138,7 @@ pub struct Quad {
     pub surface: Option<SurfaceBlend>,
     pub edge_filter: Interpolation,
     pub border: bool,
+    pub elevation: Option<[f32; 7]>,
 }
 /// 3D用の描画収集時だけ使うマーカー。通常の2D描画へは渡さない。
 pub struct Capture {
@@ -142,6 +171,8 @@ struct Params {
     gain_uv0: [f32; 4],
     gain_uv1: [f32; 4],
     visibility: [f32; 4],
+    elevation: [f32; 4],
+    elevation_extra: [f32; 4],
 }
 #[derive(Default)]
 struct Cache {
@@ -149,6 +180,7 @@ struct Cache {
     capacity: usize,
     positions: Option<wgpu::TextureView>,
     lighting: Option<(wgpu::Texture, wgpu::TextureView)>,
+    water_base: Option<(wgpu::Texture, wgpu::TextureView)>,
     groups: std::collections::HashMap<[Option<wgpu::TextureView>; 4], wgpu::BindGroup>,
     groups_created: u64,
     buffers_created: u64,
@@ -272,8 +304,9 @@ impl Renderer {
     // GPUを用意せず、実際に使用する基本版・高品質版の構文も検査できるよう共用する。
     fn shader_source(basic: bool) -> String {
         format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             include_str!("direct_material.wgsl"),
+            elevation_shader(),
             include_str!("globe.wgsl"),
             include_str!("atmosphere.wgsl"),
             if basic {
@@ -321,6 +354,7 @@ impl Renderer {
                 texture(5, true),
                 texture(6, false),
                 texture(7, false),
+                texture(8, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -696,6 +730,10 @@ impl Renderer {
             device.limits().min_uniform_buffer_offset_alignment,
         )) * u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let count = commands.len() + 1;
+        let water_base_index = commands.iter()
+            .any(|c| c.surface.as_ref().is_some_and(|surface| surface.restore_water))
+            .then(|| commands.iter().position(|c| c.elevation.is_some()))
+            .flatten();
         let use_occlusion = heights != [0., 0.]
             && std::env::var_os("YAMAMUKI_DISABLE_MATERIAL_OCCLUSION").is_none()
             && opaque_overlap(&commands);
@@ -729,6 +767,25 @@ impl Renderer {
         }
         let uniform = cache.uniform.as_ref().unwrap().clone();
         let lighting_view = cache.lighting.as_ref().unwrap().1.clone();
+        if water_base_index.is_some()
+            && cache.water_base.as_ref().is_none_or(|(texture, _)| texture.size() != target_texture.size())
+        {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("標高表示前の水域色"),
+                size: target_texture.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target_texture.format(),
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            cache.water_base = Some((texture, view));
+            cache.groups.clear();
+        }
+        let water_base = cache.water_base.clone();
+        let water_base_view = water_base.as_ref().map_or(&lighting_view, |(_, view)| view);
         let mut bytes = vec![0u8; count * stride as usize];
         let mut draws = Vec::with_capacity(count);
         let active: std::collections::HashSet<_> = commands
@@ -783,6 +840,8 @@ impl Renderer {
                 }),
                 visibility: [(i + 1) as f32 / count as f32, 0., 0., 0.],
                 tint: c.tint,
+                elevation: c.elevation.map_or([0.; 4], |s| [s[0], s[1], s[2], s[3]]),
+                elevation_extra: c.elevation.map_or([0.; 4], |s| [s[4], s[5], s[6], 0.]),
                 settings: [
                     c.amount,
                     f32::from(c.textures[0].is_some()),
@@ -798,6 +857,8 @@ impl Renderer {
                             * f32::from(
                                 c.surface.as_ref().is_some_and(|s| s.textures[0].is_some()),
                             )
+                        + 2048. * f32::from(c.elevation.is_some())
+                        + 4096. * f32::from(c.surface.as_ref().is_some_and(|s| s.restore_water))
                         + 1024.
                             * f32::from(
                                 c.surface.as_ref().is_some_and(|s| s.textures[1].is_some()),
@@ -861,6 +922,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(&lighting_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(water_base_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
@@ -1097,21 +1162,29 @@ impl Renderer {
             });
             let color_pipeline = programs.map_or(&self.color, |p| &p.color);
             let shade_pipeline = programs.map_or(&self.shade, |p| &p.shade);
-            let surface = commands
+            let surface_blend = commands
                 .get(draw_index)
-                .and_then(|c| c.surface.as_ref())
-                .map(|s| s.group);
-            if surface.is_some() && surface != last_surface {
+                .and_then(|c| c.surface.as_ref());
+            if surface_blend.is_some_and(|surface| surface.restore_water) && water_base_index.is_none() {
+                continue;
+            }
+            let surface = surface_blend.map(|s| s.group);
+            let capture_water = water_base_index == Some(draw_index);
+            let capture_background = surface.is_some() && surface != last_surface;
+            if capture_water || capture_background {
                 drop(pass);
-                encoder.copy_texture_to_texture(
-                    target_texture.as_image_copy(),
-                    lighting_source.as_image_copy(),
-                    wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                );
+                if capture_water {
+                    encoder.copy_texture_to_texture(
+                        target_texture.as_image_copy(), water_base.as_ref().unwrap().0.as_image_copy(),
+                        target_texture.size(),
+                    );
+                }
+                if capture_background {
+                    encoder.copy_texture_to_texture(
+                        target_texture.as_image_copy(), lighting_source.as_image_copy(),
+                        target_texture.size(),
+                    );
+                }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("元タイルを地形ピクセルへ合成"),
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1842,6 +1915,7 @@ mod tests {
                     surface: None,
                     edge_filter: Interpolation::Bilinear,
                     border: false,
+                    elevation: None,
                 });
             }
         }
@@ -2011,6 +2085,7 @@ mod tests {
                     surface: None,
                     edge_filter: Interpolation::Bilinear,
                     border: false,
+                    elevation: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -2188,6 +2263,7 @@ mod tests {
             surface: None,
             edge_filter: Interpolation::Bilinear,
             border: false,
+            elevation: None,
         };
         let shade = texture(
             wgpu::TextureFormat::Rg8Unorm,
@@ -2206,7 +2282,7 @@ mod tests {
         let shade_view = shade.create_view(&Default::default());
         let gray = source((0..width).flat_map(|_| [64, 64, 64, 255]).collect());
         let mid = source((0..width).flat_map(|_| [188, 188, 188, 255]).collect());
-        for mode in (0..29).filter(|mode| *mode != 15) {
+        for mode in (0..35).filter(|mode| *mode != 15) {
             if background && mode == 16 {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                 while renderer.interpolation_pending() && std::time::Instant::now() < deadline {
@@ -2378,6 +2454,7 @@ mod tests {
                     textures: gains.map(|g| Some(coefficient(g))),
                     uv: merged.uv,
                     group: 1,
+                    restore_water: false,
                 });
                 if mode == 25 {
                     merged.edge_filter = Interpolation::Nearest;
@@ -2394,7 +2471,7 @@ mod tests {
             }
 
             // 高さのある元画像で、隠面省略を実際に有効にした状態を検査する。
-            if mode >= 27 {
+            if (27..=28).contains(&mode) {
                 let tall = |rgba: [u8; 4]| {
                     let size = wgpu::Extent3d {
                         height: 8,
@@ -2435,6 +2512,98 @@ mod tests {
                     let transparent = tall([0, 0, 0, 128]);
                     commands.push(quad(transparent.clone(), transparent, 1.));
                 }
+            }
+            if (29..=32).contains(&mode) || mode == 34 {
+                let size = wgpu::Extent3d {
+                    width: 46,
+                    height: 46,
+                    depth_or_array_layers: 1,
+                };
+                let heights = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("標高貼付の試験用"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let codes: Vec<_> = if (31..=32).contains(&mode) {
+                    let row: Vec<u8> = (0..size.width)
+                        .map(|x| if x < size.width / 2 { 2 } else { 18 })
+                        .collect();
+                    row.repeat(size.height as usize)
+                } else {
+                    vec![6; (size.width * size.height) as usize]
+                };
+                queue.write_texture(
+                    heights.as_image_copy(),
+                    &codes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.width),
+                        rows_per_image: None,
+                    },
+                    size,
+                );
+                let mut elevation = commands[0].clone();
+                elevation.uv = [egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)); 2];
+                elevation.textures = [Some(heights.create_view(&Default::default())), None];
+                if (31..=32).contains(&mode) {
+                    let forest = source((0..width).flat_map(|_| [77, 128, 51, 255]).collect());
+                    commands[0] = quad(forest.clone(), forest, 1.);
+                    elevation.shade = true;
+                    elevation.elevation = Some([
+                        25.,
+                        -50.,
+                        0.,
+                        0.,
+                        400.,
+                        if mode == 31 { 0. } else { 1. },
+                        120.,
+                    ]);
+                } else {
+                    elevation.elevation = Some([25., -50., 1., 0., 0., 0., 0.]);
+                }
+                commands.push(elevation);
+                if mode == 30 {
+                    let water = source((0..width).flat_map(|_| [114, 172, 204, 255]).collect());
+                    commands.push(quad(water.clone(), water, 1.));
+                }
+                if mode == 34 {
+                    let base = source((0..width).flat_map(|_| [114, 172, 204, 255]).collect());
+                    commands[0] = quad(base.clone(), base, 1.);
+                    let mask = source((0..width).flat_map(|x| {
+                        if x < width / 2 { [0, 0, 0, 128] } else { [0; 4] }
+                    }).collect());
+                    let mut water = quad(mask.clone(), mask, 1.);
+                    water.edge_filter = Interpolation::Nearest;
+                    water.surface = Some(SurfaceBlend {
+                        textures: [None, None],
+                        uv: water.uv,
+                        group: 1,
+                        restore_water: true,
+                    });
+                    commands.push(water);
+                }
+            }
+
+            if mode == 33 {
+                let land = source((0..width).flat_map(|_| [77, 128, 51, 255]).collect());
+                commands[0] = quad(land.clone(), land, 1.);
+                let water = source((0..width).flat_map(|_| [114, 172, 204, 255]).collect());
+                let mut coarse = quad(water.clone(), water, 1.);
+                coarse.surface = Some(SurfaceBlend {
+                    textures: [None, None],
+                    uv: coarse.uv,
+                    group: 1,
+                    restore_water: false,
+                });
+                let mut fine = coarse.clone();
+                fine.bounds[2] = (fine.bounds[0] + fine.bounds[2]) * 0.5;
+                fine.textures = [None, None];
+                commands.extend([coarse, fine]);
             }
 
             if (4..=5).contains(&mode) {
@@ -2488,6 +2657,62 @@ mod tests {
                         pixel[0] < 248 && pixel[2] > pixel[0] + 3,
                         "遠景が青い霞になっていない: {pixel:?}"
                     );
+                    continue;
+                }
+                if (29..=30).contains(&mode) {
+                    let expected = if mode == 29 {
+                        [113, 180, 45, 255]
+                    } else {
+                        [114, 172, 204, 255]
+                    };
+                    assert!(
+                        pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
+                        "地形の標高色と水域の重ね順が不正: mode={mode}, {pixel:?}"
+                    );
+                    continue;
+                }
+                if mode == 33 {
+                    let expected = if x < width as usize / 2 {
+                        [77, 128, 51, 255]
+                    } else {
+                        [114, 172, 204, 255]
+                    };
+                    assert!(
+                        pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
+                        "詳細タイルの陸地に粗い水域が残る: x={x}, {pixel:?}"
+                    );
+                    continue;
+                }
+                if mode == 34 {
+                    let expected = if x < width as usize / 2 {
+                        [114, 172, 204, 255]
+                    } else {
+                        [113, 180, 45, 255]
+                    };
+                    assert!(
+                        pixel.iter().zip(expected).all(|(a,b)| a.abs_diff(b) <= 2),
+                        "標高を表示したときに水域の色が変わった: x={x}, {pixel:?}"
+                    );
+                    continue;
+                }
+                if mode >= 31 {
+                    assert!(
+                        pixel[1] > pixel[0] && pixel[0] > pixel[2] && pixel[3] == 255,
+                        "陰影で森林の色が失われた: {pixel:?}"
+                    );
+                    if mode == 31 || x == 0 {
+                        assert!(
+                            pixel
+                                .iter()
+                                .zip([77, 128, 51, 255])
+                                .all(|(a, b)| a.abs_diff(b) <= 2)
+                        );
+                    } else if x == width as usize / 2 {
+                        assert!(
+                            pixel[1] > 132,
+                            "陰影が地表の明るさに反映されていない: {pixel:?}"
+                        );
+                    }
                     continue;
                 }
                 let expected = match mode {

@@ -10,6 +10,8 @@ pub(crate) struct SurfaceState {
     pub enabled: bool,
     pub options: Vec<(bool, Option<u32>)>,
     pub palette: surface_palette::Palette,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<elevation::DisplayOptions>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -350,7 +352,9 @@ impl Viewer {
         self.terrain = terrain;
         self.terrain_info = None;
         self.flat_terrain = None;
-        self.surfaces.clear();
+        for surface in self.surfaces.drain(..) {
+            surface.save_elevation_preferences(&mut self.elevation_preferences);
+        }
         for (source, options) in surfaces.into_iter().zip(&s.surfaces) {
             let mut surface = surface::Surface::new(ctx, source);
             surface.restore_options(options)?;

@@ -1,6 +1,28 @@
-﻿# 地表画像のSQLite形式 版1
+﻿# 地表画像のSQLite形式
 
-この仕様は `datasets.kind = 'surface'` かつ `datasets.format_version = 1` のデータセットに適用する。ファイルの識別、データセット台帳、共通メタデータ、配布manifestは [山むきSQLiteコンテナ仕様](../../formats/sqlite.md) に従う。
+この仕様は `datasets.kind = 'surface'` のデータセットに適用する。ファイルの識別、データセット台帳、共通メタデータ、配布 manifest は [山むき SQLite コンテナ仕様](../../formats/sqlite.md) に従う。
+
+## 版について
+
+地表データセットの版は SQLite の `datasets.format_version` で確認する。配布 manifest にデータセットの一覧を載せる場合は、対応する `datasets[].formatVersion` に同じ値を記載する。コンテナの版を表す `PRAGMA user_version` と manifest の `dataSchemaVersion` は、地表の版1・版2ともに `1`。
+
+| 地表の版 | 収録できる地表レイヤー | タイル画像の幅・高さ |
+| --- | --- | --- |
+| [版1](#版1) | `rgb`、`mask`、`hillshade` | `tile_pixels` |
+| [版2](#版2) | 版1のレイヤーに加え、標高コードを格納する `elevation` | 標高は `tile_pixels + 2`、その他は `tile_pixels` |
+
+## 変更履歴
+
+### 版2
+
+- `id = 'elevation'`、`role = 'elevation'` のレイヤーを追加。画素は標高コードを表し、`settings_json` の `metersPerCode`、`offsetMeters`、`noData` で実標高と欠損を判定する。
+- 標高タイルは 8 ビットグレースケール PNG または可逆 WebP。補間用に四辺へ 1 画素ずつ加えるため、格納画像の一辺は `tile_pixels + 2`。標高レイヤーには少なくとも 1 レベルを収録し、`tile_pixels` は最大 4094。詳細は[標高の画素と変換式](#標高の画素と変換式)を参照。
+- 標高だけのデータセットも、版1のレイヤーを併せて収録したデータセットも格納できる。既存レイヤーの復号と合成は版1と同じ。
+
+### 版1
+
+- `surface_layers`、`surface_levels`、`surface_tiles` で、XYZ の地表画像をレイヤー別・レベル別に収録する。
+- `rgb` は地図画像、`mask` は森林・水域などの被覆濃度、`hillshade` は計算済みの陰影を表す。PNG・WebP・JPEG の画像寸法は、幅・高さともに `tile_pixels`。
 
 ## レイヤーとレベルを読み込む
 
@@ -18,7 +40,7 @@ ORDER BY z;
 
 | テーブル | キーと列の意味 |
 | --- | --- |
-| `surface_layers` | 主キーは整数の `(dataset_key, layer_key)`。`id` はデータセット内で一意の文字列。`role` は `rgb`・`mask`・`hillshade`。`draw_order` は整数。`source_names_json` は文字列配列、`settings_json` はオブジェクト |
+| `surface_layers` | 主キーは整数の `(dataset_key, layer_key)`。`id` はデータセット内で一意の文字列。`role` は `rgb`・`mask`・`hillshade`・`elevation`（版2）。`draw_order` は整数。`source_names_json` は文字列配列、`settings_json` はオブジェクト |
 | `surface_levels` | 主キーは `(dataset_key, layer_key, z)`。`z` は実XYZズームで整数0～30。`lod` は互換性のために残す文字列で、同じレイヤー内で一意。`tile_pixels` は正方形タイルの一辺で整数1～4096 |
 | `surface_tiles` | 主キーは整数の `(dataset_key, layer_key, z, x, y)`。`encoding` は画像形式ID、`payload` は画像ファイル全体のBLOB |
 
@@ -28,13 +50,14 @@ ORDER BY z;
 
 ## レイヤーの種類を判別する
 
-`surface_layers.id` はレイヤーが表す内容を識別する機械可読のID。以下のIDは地表形式の版1で予約し、データセットや配色が変わっても同じ意味で使う。アプリは大文字・小文字を区別して完全一致で比較する。
+`surface_layers.id` はレイヤーが表す内容を識別する機械可読のID。以下のIDを予約し、データセットや配色が変わっても同じ意味で使う。アプリは大文字・小文字を区別して完全一致で比較する。
 
 | `id` | 必須の `role` | 内容 |
 | --- | --- | --- |
 | `forest` | `mask` | 森林の被覆濃度。0は森林なし、255は全面が森林 |
 | `water` | `mask` | 水域の被覆濃度。0は水域なし、255は全面が水域。海・河川・湖沼を含む |
 | `hillshade` | `hillshade` | 標高から作った陰影。画素値と `neutral` の差から、下に描いた色の明るさを調整する |
+| `elevation` | `elevation` | 画素に標高コードを収録した地図（版2） |
 
 `id` で表示名・表示スイッチ・アプリ独自の配色を選び、`role` で画素の読み方と合成方法を選ぶ。`layer_key` は同じデータセット内でレベルやタイルを引くためのキー。`draw_order` は描画順だけを示す。色・描画順・キーの数値・データセット名からレイヤーの種類を推定しない。
 
@@ -82,7 +105,23 @@ WHERE t.dataset_key = :dataset AND t.layer_key = :layer
 | 2 | WebP。グレースケール相当のマスクと陰影は復号後のGチャンネルを使う |
 | 3 | JPEG。RGB画像として復号する |
 
-幅と高さが両方とも `tile_pixels` に一致することを確認する。未知のエンコーディング、破損BLOB、寸法不一致は復号エラーとして扱う。行が存在しない場合は、読み込み中や復号失敗と区別して扱う。初回は台帳・レイヤー・レベルだけ読み、可視タイルのBLOBを必要になったときに取得する。タイルキャッシュのキーには少なくともファイル、データセット、レイヤー、`z/x/y` を含める。
+幅と高さが両方とも `tile_pixels` に一致することを確認する。標高の画像寸法は次節に従う。未知のエンコーディング、破損BLOB、寸法不一致は復号エラーとして扱う。行が存在しない場合は、読み込み中や復号失敗と区別して扱う。初回は台帳・レイヤー・レベルだけ読み、可視タイルのBLOBを必要になったときに取得する。タイルキャッシュのキーには少なくともファイル、データセット、レイヤー、`z/x/y` を含める。
+
+## 標高の画素と変換式
+
+標高の `encoding` は `1`（8 ビットグレースケール PNG）または `2`（可逆 WebP）。WebP の RGB 各チャンネルには同じ 8 ビット値を格納する。外周に同じズームの隣接タイルの値を 1 画素分含む。画像の幅・高さは `tile_pixels + 2`。余白は XYZ タイルの地理範囲に含めない。隣接する値が無い場合は欠損とする。
+
+`surface_layers.settings_json` に、すべての収録レベルで共通の変換を記録する。 `metersPerCode` は有限かつ正の係数、`offsetMeters` は有限の基準標高、`noData` は `255`。
+
+```json
+{"metersPerCode": 25, "offsetMeters": -50, "noData": 255}
+```
+
+```text
+標高（m） = 画素値 × metersPerCode + offsetMeters
+```
+
+式は有効値の 0〜254 に適用する。欠損は縮小・補間の平均に含めない。複数のズームを収録でき、各レベルの `tile_pixels` は余白を除いた画素数。陰影、色別標高、等高線は表示側の設定で切り替える。
 
 ## レイヤーを合成する
 
@@ -108,4 +147,7 @@ shaded = clamp(round(out * gain), 0, 255)
 
 格納済みの森林タイルでは全画素を描き、森林濃度0の箇所に地色を表示する。ESAデータセットで `completeTileExtent` が `true` の場合、森林・水域・陰影の収録タイル全域を同じ地理範囲として生成済み。粗いレベルの描画範囲を細かいレベルから推定する必要はない。タイル行がない場所はレイヤー単位の欠損規則に従う。既存の版1ファイルに補助レイヤーの `coverage` があれば読み飛ばす。
 
-全国データの照合例は [データセットのREADME](../esa_worldcover/README.md#全国データの収録内容) を参照する。
+## 全国データの収録例
+
+- [ESA WorldCover の全国データ](../esa_worldcover/README.md#全国データの収録内容)は、森林・水域・陰影のレイヤーを z5〜z12 に収録する。
+- [国土地理院の全国標高データ](../gsi_elevation/README.md#全国標高-sqlite-の生成と配布)は、標高レイヤーを可逆 WebP で z5〜z12 に収録する。

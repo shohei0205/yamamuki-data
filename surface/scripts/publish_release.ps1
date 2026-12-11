@@ -231,9 +231,16 @@ try {
             manifest = $splitManifest; levels = $actualLevels; manifestName = $split.manifestName
             manifestUrl = "$releaseRoot/$Tag/$($split.manifestName)"
         }
-        $splitManifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath (Join-Path $download $split.manifestName) -Encoding utf8NoBOM
+        $splitManifestPath = Join-Path $download $split.manifestName
+        $splitManifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $splitManifestPath -Encoding utf8NoBOM
+        # 整形導入前に検査済みの添付は、公開操作時に記録済みのハッシュと照合する。
+        $legacyHash = (Get-FileHash -LiteralPath $splitManifestPath -Algorithm SHA256).Hash
+        if ($Operation -eq 'Prepare' -or !(Test-SplitAsset $assets[$split.manifestName] (Get-Item -LiteralPath $splitManifestPath) $legacyHash)) {
+            $formattedManifest = & $tool format-json $splitManifestPath
+            $formattedManifest | Set-Content -LiteralPath $splitManifestPath -Encoding utf8NoBOM
+        }
         $splitHashes[$split.fileName] = $splitManifest.sha256
-        $splitHashes[$split.manifestName] = (Get-FileHash -LiteralPath (Join-Path $download $split.manifestName) -Algorithm SHA256).Hash
+        $splitHashes[$split.manifestName] = (Get-FileHash -LiteralPath $splitManifestPath -Algorithm SHA256).Hash
     }
 
     if ($rangeFiles.Count) {

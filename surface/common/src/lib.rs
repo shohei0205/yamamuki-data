@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, io::Cursor, path::Path};
 
@@ -19,6 +19,30 @@ pub use tile_coverage::{
 
 const APPLICATION_ID: i64 = 1498235970;
 const CONTAINER_VERSION: i64 = 1;
+pub const SURFACE_ELEVATION_VERSION: i64 = 2;
+pub const ELEVATION_BORDER: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElevationEncoding {
+    pub meters_per_code: f32,
+    pub offset_meters: f32,
+    pub no_data: u8,
+}
+
+impl ElevationEncoding {
+    pub fn validate(self) -> Result<Self> {
+        ensure!(
+            self.meters_per_code > 0.
+                && self.meters_per_code.is_finite()
+                && self.offset_meters.is_finite()
+                && (self.offset_meters + self.meters_per_code * 254.).is_finite()
+                && self.no_data == 255,
+            "標高コードの変換設定が不正です"
+        );
+        Ok(self)
+    }
+}
 
 pub fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA page_size=512;")?;
@@ -99,7 +123,7 @@ pub fn surface_layers(db: &Connection, dataset: i64) -> Result<Vec<SurfaceLayer>
     Ok(layers)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceLevel {
     pub z: u32,
     pub lod: String,
@@ -131,8 +155,9 @@ pub fn surface_tile(
 ) -> Result<Option<DynamicImage>> {
     let row = db
         .query_row(
-            "SELECT t.encoding,t.payload,l.tile_pixels FROM surface_tiles AS t
+            "SELECT t.encoding,t.payload,l.tile_pixels,s.role FROM surface_tiles AS t
          JOIN surface_levels AS l USING(dataset_key,layer_key,z)
+         JOIN surface_layers AS s USING(dataset_key,layer_key)
          WHERE t.dataset_key=?1 AND t.layer_key=?2 AND t.z=?3 AND t.x=?4 AND t.y=?5",
             params![dataset, layer, z, x, y],
             |row| {
@@ -140,12 +165,19 @@ pub fn surface_tile(
                     row.get::<_, i64>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, u32>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(encoding, payload, pixels)| decode_tile(encoding, &payload, pixels))
-        .transpose()
+    row.map(|(encoding, payload, pixels, role)| {
+        if role == "elevation" {
+            decode_elevation_tile(encoding, &payload, pixels).map(DynamicImage::ImageLuma8)
+        } else {
+            decode_tile(encoding, &payload, pixels)
+        }
+    })
+    .transpose()
 }
 
 pub fn decode_tile(encoding: i64, bytes: &[u8], pixels: u32) -> Result<DynamicImage> {
@@ -210,6 +242,27 @@ pub fn validate(db: &Connection) -> Result<()> {
         if dataset.kind == "terrain" {
             terrain_zooms(db, dataset.key)
                 .with_context(|| format!("地形データセット {}", dataset.id))?;
+        }
+        if dataset.kind == "surface" {
+            for layer in surface_layers(db, dataset.key)? {
+                if layer.id == "elevation" || layer.role == "elevation" {
+                    ensure!(
+                        dataset.format_version == SURFACE_ELEVATION_VERSION
+                            && layer.id == "elevation"
+                            && layer.role == "elevation",
+                        "標高レイヤーの版・ID・種別が一致しません"
+                    );
+                    serde_json::from_value::<ElevationEncoding>(layer.settings)?.validate()?;
+                    let levels = surface_levels(db, dataset.key, layer.key)?;
+                    ensure!(
+                        !levels.is_empty()
+                            && levels
+                                .iter()
+                                .all(|level| level.pixels <= 4096 - 2 * ELEVATION_BORDER),
+                        "標高レイヤーのレベル定義が不正です"
+                    );
+                }
+            }
         }
         if let Some(expected) = dataset.metadata.get("pointCount") {
             let actual: u64 = db.query_row(
@@ -296,25 +349,84 @@ pub fn validate(db: &Connection) -> Result<()> {
 
 pub fn validate_surface_images(db: &Connection) -> Result<usize> {
     let mut query = db.prepare(
-        "SELECT t.dataset_key,t.layer_key,t.z,t.x,t.y,t.encoding,t.payload,l.tile_pixels
-         FROM surface_tiles t JOIN surface_levels l USING(dataset_key,layer_key,z)",
+        "SELECT t.dataset_key,t.layer_key,t.z,t.x,t.y,t.encoding,t.payload,l.tile_pixels,s.role
+         FROM surface_tiles t JOIN surface_levels l USING(dataset_key,layer_key,z)
+         JOIN surface_layers s USING(dataset_key,layer_key)",
     )?;
     let mut rows = query.query([])?;
     let mut count = 0;
     while let Some(row) = rows.next()? {
-        decode_tile(row.get(5)?, row.get_ref(6)?.as_blob()?, row.get(7)?).with_context(|| {
-            format!(
-                "画像タイル {}/{}/{}/{}/{}",
-                row.get::<_, i64>(0).unwrap_or(-1),
-                row.get::<_, i64>(1).unwrap_or(-1),
-                row.get::<_, i64>(2).unwrap_or(-1),
-                row.get::<_, i64>(3).unwrap_or(-1),
-                row.get::<_, i64>(4).unwrap_or(-1)
-            )
-        })?;
+        let encoding: i64 = row.get(5)?;
+        let payload = row.get_ref(6)?.as_blob()?;
+        let pixels: u32 = row.get(7)?;
+        if row.get_ref(8)?.as_str()? == "elevation" {
+            decode_elevation_tile(encoding, payload, pixels)?;
+        } else {
+            decode_tile(encoding, payload, pixels).with_context(|| {
+                format!(
+                    "画像タイル {}/{}/{}/{}/{}",
+                    row.get::<_, i64>(0).unwrap_or(-1),
+                    row.get::<_, i64>(1).unwrap_or(-1),
+                    row.get::<_, i64>(2).unwrap_or(-1),
+                    row.get::<_, i64>(3).unwrap_or(-1),
+                    row.get::<_, i64>(4).unwrap_or(-1)
+                )
+            })?;
+        }
         count += 1;
     }
     Ok(count)
+}
+
+pub fn decode_elevation_tile(
+    encoding: i64,
+    payload: &[u8],
+    pixels: u32,
+) -> Result<image::GrayImage> {
+    let side = pixels + 2 * ELEVATION_BORDER;
+    if encoding == 1 {
+        ensure!(
+            payload.get(24..26) == Some(&[8, 0]),
+            "標高 PNG には 8 ビットのグレースケールが必要です"
+        );
+        let DynamicImage::ImageLuma8(image) = decode_tile(encoding, payload, side)? else {
+            anyhow::bail!("標高 PNG の画素形式が不正です");
+        };
+        return Ok(image);
+    }
+    ensure!(
+        encoding == 2 && payload.get(12..16) == Some(b"VP8L"),
+        "標高タイルには 8 ビット PNG または可逆 WebP が必要です"
+    );
+    let image = decode_tile(encoding, payload, side)?.into_rgb8();
+    ensure!(
+        image.pixels().all(|p| p[0] == p[1] && p[1] == p[2]),
+        "標高タイルに色が含まれています"
+    );
+    let (width, height) = image.dimensions();
+    let codes = image.pixels().map(|pixel| pixel[0]).collect();
+    image::GrayImage::from_raw(width, height, codes).context("標高タイルの画素数が一致しません")
+}
+
+#[cfg(test)]
+mod elevation_tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    #[test]
+    fn elevation_png_preserves_every_sample_code() -> Result<()> {
+        let codes: Vec<_> = (0..=255).collect();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+            &codes,
+            16,
+            16,
+            image::ExtendedColorType::L8,
+        )?;
+        assert_eq!(decode_elevation_tile(1, &bytes, 14)?.into_raw(), codes);
+        assert!(decode_elevation_tile(1, &bytes, 13).is_err());
+        Ok(())
+    }
 }
 
 pub fn merge_from(db: &mut Connection, source: &Connection) -> Result<()> {

@@ -824,10 +824,11 @@ mod tests {
             let conn = Connection::open(&path)?;
             db::initialize(&conn)?;
             conn.execute_batch(
-                "INSERT INTO datasets VALUES(1,'surface-fixture','surface','地表','1',1,'{}');
-                 INSERT INTO surface_layers VALUES(1,1,'rgb','rgb',0,'[]','{}');",
+                "INSERT INTO datasets VALUES(1,'surface-fixture','surface','地表','1',2,'{}');
+                 INSERT INTO surface_layers VALUES(1,1,'rgb','rgb',0,'[]','{}'),
+                 (1,2,'elevation','elevation',1,'[]','{\"metersPerCode\":25,\"offsetMeters\":-50,\"noData\":255}');",
             )?;
-            conn.execute("INSERT INTO surface_levels VALUES(1,1,?1,'level',1)", [z])?;
+            conn.execute("INSERT INTO surface_levels VALUES(1,1,?1,'level',1),(1,2,?1,'level',1)", [z])?;
             let mut png = std::io::Cursor::new(Vec::new());
             image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
                 1,
@@ -838,6 +839,13 @@ mod tests {
             conn.execute(
                 "INSERT INTO surface_tiles VALUES(1,1,?1,?2,?3,1,?4)",
                 yamamuki_data_sqlite::rusqlite::params![z, x, y, png.get_ref()],
+            )?;
+            let mut elevation = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 3, image::Luma([red])))
+                .write_to(&mut elevation, image::ImageFormat::Png)?;
+            conn.execute(
+                "INSERT INTO surface_tiles VALUES(1,2,?1,?2,?3,1,?4)",
+                yamamuki_data_sqlite::rusqlite::params![z, x, y, elevation.get_ref()],
             )?;
             let band = if z < 9 { 5 } else { 9 };
             drop(conn);
@@ -858,7 +866,7 @@ mod tests {
         let mut index = serde_json::json!({
             "schemaFormat":"yamamuki-surface-range", "schemaVersion":1,
             "datasetId":"surface-fixture", "version":"1", "title":"テスト地表",
-            "surface_layers":[{"id":"rgb","role":"rgb"}],
+            "surface_layers":[{"id":"rgb","role":"rgb"},{"id":"elevation","role":"elevation"}],
             "downloadUrl":"https://example.invalid/archive.range.bin", "rangeSectionGroups":groups
         });
         let path = dir.path().join("surface.range.bin");
@@ -882,7 +890,7 @@ mod tests {
         fs::write(&path, archive)?;
         let source = Source::open(path)?;
         assert_eq!(source.title(), "テスト地表");
-        assert_eq!(source.layer_names(), Some(vec!["rgb"]));
+        assert_eq!(source.layer_names(), Some(vec!["rgb", "標高"]));
         let cache = dir.path().join("cache");
         let client = Client::new();
         assert!(source.cached_view(&cache)?.is_none());
@@ -906,6 +914,17 @@ mod tests {
         assert_eq!(render(&coarse, 450)?, Some(40));
         activity.update(source.inventory(&cache));
         assert!(!source.needs_download(Selection::NationwideCoarse, &activity));
+        assert!(source.needs_download(Selection::Viewport(bounds(450)), &activity));
+        let ctx = eframe::egui::Context::default();
+        let mut viewer = crate::Viewer::new(&ctx, client.clone(), None);
+        viewer.add_surface(&ctx, crate::surface::Source::open(coarse.clone())?);
+        let mut options = viewer.surfaces[0].snapshot();
+        options.options[0].0 = false;
+        viewer.surfaces[0].restore_options(&options)?;
+        viewer.range_displayed.insert(source.key.clone(), coarse.clone());
+        assert!(viewer.range_source_enabled(&source));
+        viewer.surfaces[0].enabled = false;
+        assert!(!viewer.range_source_enabled(&source));
         let first = source
             .acquire(&client, &cache, Selection::Viewport(bounds(450)))?
             .unwrap();
@@ -921,6 +940,13 @@ mod tests {
         assert_eq!(render(&combined, 450)?, Some(200));
         assert_eq!(render(&combined, 451)?, Some(40));
         assert_eq!(render(&combined, 454)?, Some(220));
+        for (z, x, y, code) in [(8, 225, 100, 40), (9, 450, 200, 200), (9, 454, 200, 220)] {
+            let tile = crate::map::Tile { z, x, y };
+            assert_eq!(
+                crate::surface::read_test_range_elevation(&combined, tile)?,
+                (vec![8, 9], Some(code)),
+            );
+        }
         assert_eq!(
             fs::read_dir(cache.join(&source.key))?
                 .filter_map(|entry| entry.ok())

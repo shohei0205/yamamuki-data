@@ -8,6 +8,8 @@ mod appearance;
 mod boundaries;
 mod coverage;
 mod diagnostics;
+mod elevation;
+mod elevation_render;
 mod graphics_settings;
 mod lod_fade;
 mod map;
@@ -51,6 +53,7 @@ const LOD_KEY: &str = "auto_lod";
 const SURFACE_LOD_KEY: &str = "surface_auto_lod";
 const POINT_NAMES_KEY: &str = "show_point_names";
 const SURFACE_PALETTE_KEY: &str = "surface_palette";
+const ELEVATION_PREFERENCES_KEY: &str = "surface_elevation_preferences";
 const DEFAULT_WINDOW_SIZE: egui::Vec2 = egui::vec2(1150., 800.);
 const NORMAL_WINDOW_SIZE_KEY: &str = "normal_window_size";
 const NORMAL_WINDOW_POSITION_KEY: &str = "normal_window_position";
@@ -250,6 +253,8 @@ struct Viewer {
     show_point_file_info: bool,
     source: Option<PathBuf>,
     surfaces: Vec<surface::Surface>,
+    elevation_preferences: surface::ElevationPreferences,
+    elevation: Option<elevation::Layer>,
     loading_surface: Option<mpsc::Receiver<Result<surface::Source>>>,
     error: Option<String>,
     marks: Vec<Mark>,
@@ -288,6 +293,10 @@ impl Viewer {
                 for surface in &mut self.surfaces {
                     surface.palette = self.surface_palette;
                     surface.reset_coverage_visibility();
+                    surface.reset_elevation_settings();
+                }
+                if let Some(layer) = &mut self.elevation {
+                    layer.reset_display_settings();
                 }
             }
             SettingsSection::Terrain => {
@@ -492,18 +501,21 @@ impl Viewer {
                                 surface.palette = self.surface_palette;
                             }
                         }
-                    }
-                    SettingsSection::Terrain => {
-                        let mut elevation_colors = self.terrain.as_ref().is_some_and(|t| t.elevation_colors());
-                        if ui.add_enabled(self.terrain.is_some(),
-                            egui::Checkbox::new(&mut elevation_colors, "標高別の色分け"))
-                            .on_hover_text("地形の標高色を優先して表示します。地形SQLiteの読み込みが必要です。")
-                            .changed() {
-                            if let Some(terrain) = self.terrain.as_mut() {
-                                terrain.set_elevation_colors(elevation_colors);
+                        if self.elevation.is_some() || self.surfaces.iter().any(surface::Surface::has_elevation_layer) {
+                            ui.separator();
+                            ui.strong("標高の陰影");
+                            for surface in &mut self.surfaces {
+                                surface.elevation_settings(ui);
+                            }
+                            if let Some(layer) = &mut self.elevation {
+                                ui.push_id("standalone-elevation", |ui| {
+                                    ui.strong("標高データ（比較用）");
+                                    layer.display_settings(ui);
+                                });
                             }
                         }
-                        ui.separator();
+                    }
+                    SettingsSection::Terrain => {
                         if let Some(terrain) = &mut self.terrain {
                             ui.strong("自動LOD");
                             terrain.lod_controls(ui);
@@ -652,6 +664,8 @@ impl Viewer {
             show_point_file_info: false,
             source: None,
             surfaces: Vec::new(),
+            elevation_preferences: surface::ElevationPreferences::default(),
+            elevation: None,
             loading_surface: None,
             error: None,
             marks: Vec::new(),
@@ -736,6 +750,10 @@ impl Viewer {
         if self.snapshot_frozen {
             self.resume_snapshot();
         }
+        if path.file_name().is_some_and(|name| name == "tiles.json") {
+            self.open_elevation(ctx, path);
+            return;
+        }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         self.loading = Some((path.clone(), receive));
@@ -745,6 +763,20 @@ impl Viewer {
             let _ = send.send(result);
             ctx.request_repaint();
         });
+    }
+
+    fn open_elevation(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match elevation::Layer::open(path, ctx) {
+            Ok(layer) => {
+                if self.snapshot_frozen {
+                    self.resume_snapshot();
+                }
+                self.elevation = Some(layer);
+                self.coverage_fit = None;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("標高データを開けません: {error:#}")),
+        }
     }
 
     fn close_range_source(&mut self, key: &str) {
@@ -778,7 +810,7 @@ impl Viewer {
                     return self.show_terrain;
                 }
             } else if let Some(layer) = self.surfaces.iter().find(|layer| layer.file_path() == path) {
-                return layer.enabled && layer.has_enabled_layers();
+                return layer.enabled && (layer.has_enabled_layers() || layer.has_elevation_layer());
             }
         }
         self.range_enabled.get(&source.key).copied().unwrap_or(true)
@@ -988,6 +1020,7 @@ impl Viewer {
             return;
         }
         let mut surface = surface::Surface::new(ctx, source);
+        surface.restore_elevation_preferences(&self.elevation_preferences);
         surface.palette = self.surface_palette;
         surface.fit = self.surfaces.is_empty() && self.terrain.is_none();
         surface.reveal = true;
@@ -1199,6 +1232,16 @@ impl Viewer {
         } else {
             self.flat_terrain.as_mut()
         }
+    }
+
+    fn has_visible_elevation(&self) -> bool {
+        (!self.snapshot_frozen && self.elevation.as_ref().is_some_and(elevation::Layer::visible))
+            || self.surfaces.iter().any(surface::Surface::elevation_visible)
+    }
+
+    fn separates_water(&self) -> bool {
+        // 水域より上に載る標高の描画があるフレームだけ、水域を最後に重ねる。
+        self.has_visible_elevation()
     }
     fn select_map_pin(&mut self, ctx: &egui::Context, world: Option<[f64; 2]>) {
         self.map_pin = world;
@@ -1454,13 +1497,14 @@ impl Viewer {
         &mut self,
         ui: &egui::Ui,
         painter: &egui::Painter,
+        water_painter: Option<&egui::Painter>,
         rect: Rect,
         view: map::View,
         dragging: bool,
         state: Option<&eframe::egui_wgpu::RenderState>,
         material_pass: usize,
         zoom_override: Option<f64>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let ctx = ui.ctx();
         let lod_zoom = zoom_override.unwrap_or_else(|| {
             terrain_material::lod_zoom(self.view.zoom, view.zoom, material_pass)
@@ -1514,15 +1558,17 @@ impl Viewer {
             false
         };
         let mut has_base = self.show_online_map;
+        let mut water_ready = true;
         for surface in self.surfaces.iter_mut().filter(|surface| surface.enabled) {
             surface.borders = self.surface_borders;
             surface.level_colors = self.surface_level_colors;
             surface.animate_lod = self.surface_lod_animation;
             surface.edge_filter = self.surface_edge_filter;
             surface.select_material_pass(material_pass);
-            surface.paint(
+            water_ready &= surface.paint_layers(
                 ui,
                 painter,
+                water_painter,
                 rect,
                 &view,
                 dragging,
@@ -1533,7 +1579,7 @@ impl Viewer {
             );
             has_base |= surface.has_enabled_layers();
         }
-        failed
+        (failed, water_ready)
     }
     fn terrain_base(
         &mut self,
@@ -1555,7 +1601,8 @@ impl Viewer {
             || self
                 .surfaces
                 .iter()
-                .any(|s| s.enabled && s.has_enabled_layers());
+                .any(|s| s.enabled && s.has_enabled_layers())
+            || self.has_visible_elevation();
         if !enabled {
             self.active_terrain_mut()
                 .unwrap()
@@ -1592,21 +1639,37 @@ impl Viewer {
             .map(|(area, zoom)| (area, Some(zoom)))
             .collect();
         let mut batches = vec![Vec::new(); areas.len()];
+        let mut water_batches = vec![Vec::new(); areas.len()];
+        let separate_water = self.separates_water()
+            || self.surfaces.iter().any(surface::Surface::has_elevation_layer);
         let mut failed = false;
+        let mut water_ready = true;
+        let mut elevation_extent: Option<[f64; 4]> = None;
         // 近景を先に取得し、粗い背景から詳細へ重ねる。
         for i in (1..areas.len()).chain(std::iter::once(0)) {
             let (area, zoom) = areas[i];
             let parts = self.active_terrain().unwrap().material_parts(area);
             for (part, area) in parts.into_iter().enumerate() {
+                if self.has_visible_elevation() {
+                    elevation_extent = Some(elevation_extent.map_or(area, |old| [
+                        old[0].min(area[0]), old[1].min(area[1]), old[2].max(area[2]), old[3].max(area[3]),
+                    ]));
+                }
                 let view = terrain_material::map_view(area, size as f64);
                 let layer = egui::LayerId::new(
                     egui::Order::Background,
                     egui::Id::new(("terrain-material", i, part)),
                 );
                 let painter = egui::Painter::new(ui.ctx().clone(), layer, material_rect);
-                failed |= self.paint_base(
+                let water_painter = separate_water.then(|| egui::Painter::new(
+                    ui.ctx().clone(),
+                    egui::LayerId::new(egui::Order::Background, egui::Id::new(("terrain-water", i, part))),
+                    material_rect,
+                ));
+                let (base_failed, base_water_ready) = self.paint_base(
                     ui,
                     &painter,
+                    water_painter.as_ref(),
                     material_rect,
                     view,
                     dragging,
@@ -1614,6 +1677,8 @@ impl Viewer {
                     (i + 1) * 3 + part,
                     zoom,
                 );
+                failed |= base_failed;
+                water_ready &= base_water_ready;
                 let shapes = ui.ctx().graphics_mut(|graphics| {
                     let list = graphics.entry(layer);
                     let shapes = list.all_entries().cloned().collect::<Vec<_>>();
@@ -1635,6 +1700,7 @@ impl Viewer {
                         surface: None,
                         edge_filter: Interpolation::Bilinear,
                         border: false,
+                        elevation: None,
                     });
                 }
                 batches[i].extend(terrain_material::collect(
@@ -1645,6 +1711,17 @@ impl Viewer {
                     &view,
                     material_rect,
                 ));
+                if let Some(painter) = water_painter {
+                    let shapes = ui.ctx().graphics_mut(|graphics| {
+                        let list = graphics.entry(painter.layer_id());
+                        let shapes = list.all_entries().cloned().collect::<Vec<_>>();
+                        *list = Default::default();
+                        shapes
+                    });
+                    water_batches[i].extend(terrain_material::collect(
+                        ui.ctx(), state, self.lod_renderer.as_ref().unwrap(), shapes, &view, material_rect,
+                    ));
+                }
             }
         }
         // 全範囲で使うタイルを同じフレームとして保護し、最後に一度だけ整理する。
@@ -1656,10 +1733,33 @@ impl Viewer {
         for surface in self.surfaces.iter_mut().filter(|surface| surface.enabled) {
             surface.finish_material_frame();
         }
-        let commands = std::iter::once(0)
+        let mut commands: Vec<_> = std::iter::once(0)
             .chain((1..batches.len()).rev())
             .flat_map(|i| std::mem::take(&mut batches[i]))
             .collect();
+        // 別描画の水域が届くまでは、従来の合成済みの水域を標高色で覆わない。
+        if let Some(area) = elevation_extent.filter(|_| water_ready) {
+            let view = terrain_material::map_view(area, size as f64);
+            let mut has_base = self.show_online_map;
+            for surface in self.surfaces.iter_mut().filter(|surface| surface.enabled) {
+                has_base |= surface.has_enabled_layers();
+                commands.extend(surface.elevation_materials(
+                    material_rect, &view, state, self.surface_lod, self.view.zoom, has_base,
+                ));
+            }
+            if !self.snapshot_frozen && let Some(layer) = self.elevation.as_mut() {
+                commands.extend(layer.materials(
+                    material_rect, &view, state, self.surface_lod, self.view.zoom, has_base,
+                ));
+            }
+        }
+        let mut water: Vec<_> = std::iter::once(0)
+            .chain((1..water_batches.len()).rev())
+            .flat_map(|i| std::mem::take(&mut water_batches[i]))
+            .collect();
+        // ファイルごとに水域をまとめ、粗い水域を描く前の背景を全距離帯で共有する。
+        water.sort_by_key(|quad| (quad.surface.is_none(), quad.surface.as_ref().map(|s| s.group)));
+        commands.extend(water);
         self.active_terrain_mut()
             .unwrap()
             .set_direct_materials(commands);
@@ -1996,6 +2096,14 @@ impl eframe::App for Viewer {
         self.operation_input(ctx, input);
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        for surface in &self.surfaces {
+            surface.save_elevation_preferences(&mut self.elevation_preferences);
+        }
+        eframe::set_value(
+            storage,
+            ELEVATION_PREFERENCES_KEY,
+            &self.elevation_preferences,
+        );
         eframe::set_value(storage, MAP_SOURCE_KEY, &self.map_source);
         eframe::set_value(storage, "map_fixed_levels", &self.map_levels);
         eframe::set_value(storage, LOD_KEY, &self.lod);
@@ -2289,6 +2397,10 @@ impl eframe::App for Viewer {
                     for surface in self.surfaces.iter().filter(|surface| surface.enabled) {
                         surface.credits(ui, &mut shown);
                     }
+                    if !self.snapshot_frozen && self.elevation.as_ref().is_some_and(elevation::Layer::visible)
+                    {
+                        ui.hyperlink_to("地理院タイル（標高タイル）を加工して作成", elevation::SOURCE);
+                    }
                     if self.points.is_some() {
                         ui.hyperlink_to(
                             "行政区域：国土数値情報（共同通信社加工）",
@@ -2319,7 +2431,15 @@ impl eframe::App for Viewer {
             .default_width(default_width)
             .width_range(240. ..=max_width)
             .frame(appearance::panel(appearance::PAPER, 12, 10))
-            .show(ctx, |ui| {
+            .show(ctx, |panel| {
+                // 文字や表がはみ出しても、ドラッグで選んだ幅を地図との境界に使う。
+                let bounds = panel.available_rect_before_wrap();
+                panel.expand_to_include_rect(bounds);
+                let mut content = panel.new_child(
+                    egui::UiBuilder::new().id_salt("sidebar-content").max_rect(bounds),
+                );
+                content.set_clip_rect(panel.clip_rect().intersect(bounds));
+                let ui = &mut content;
                 const MIN_LAYER_HEIGHT: f32 = 52.;
                 const POINT_LIST_RESERVE: f32 = 180.;
                 let available_height = ui.available_height();
@@ -2344,6 +2464,7 @@ impl eframe::App for Viewer {
                         let close_surface = surface::layer_list(
                             ui,
                             &mut self.surfaces,
+                            &mut self.elevation,
                             &self.range_sources,
                             &self.range_displayed,
                             &mut self.range_enabled,
@@ -2376,12 +2497,14 @@ impl eframe::App for Viewer {
                                 continue;
                             }
                             ui.separator();
+                            // 地表と同じ幅の操作列に LOD を置く。
+                            let name_column = surface::layer_name_column(ui);
                             egui_extras::TableBuilder::new(ui)
                                 .id_salt(("terrain-layer-row", source.map(|source| &source.key)))
                                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                                .column(egui_extras::Column::exact(38.))
-                                .column(egui_extras::Column::remainder().clip(true))
-                                .column(egui_extras::Column::exact(146.))
+                                .column(egui_extras::Column::exact(surface::LAYER_TOGGLE_WIDTH))
+                                .column(name_column)
+                                .column(egui_extras::Column::exact(surface::LAYER_CONTROLS_WIDTH).clip(true))
                                 .body(|mut body| {
                                     body.row(24., |mut row| {
                                         row.col(|ui| {
@@ -2428,6 +2551,7 @@ impl eframe::App for Viewer {
                                     });
                                     body.row(24., |mut row| {
                                         row.col(|_| {});
+                                        row.col(|_| {});
                                         row.col(|ui| {
                                             if let Some(terrain) = &mut terrain {
                                                 ui.add_enabled_ui(self.show_terrain, |ui| terrain.layer_lod(ui));
@@ -2437,7 +2561,6 @@ impl eframe::App for Viewer {
                                                 }).response.on_disabled_hover_text("区画を取得すると LOD を変更できます");
                                             }
                                         });
-                                        row.col(|_| {});
                                     });
                                 });
                         }
@@ -2452,6 +2575,7 @@ impl eframe::App for Viewer {
                     });
                 if let Some(index) = layers.body_returned.flatten() {
                     let surface = self.surfaces.remove(index);
+                    surface.save_elevation_preferences(&mut self.elevation_preferences);
                     if let Some(key) = self.range_source_for_path(surface.file_path()) {
                         self.close_range_source(&key);
                     }
@@ -2605,6 +2729,10 @@ impl eframe::App for Viewer {
                 if let Some(bounds) = self.coverage_fit.take() {
                     self.leave_observer();
                     self.view.fit(rect, bounds);
+                }
+                if let Some(layer) = &mut self.elevation
+                {
+                    layer.fit_view(rect, &mut self.view);
                 }
                 if (!self.show_terrain || self.terrain.is_none())
                     && self.flat_terrain.is_none()
@@ -2875,6 +3003,14 @@ impl eframe::App for Viewer {
                     }
                 }
                 painter.rect_filled(rect, 0., appearance::CANVAS);
+                let flat_water = (self.active_terrain().is_none() && self.separates_water()).then(|| {
+                    egui::Painter::new(
+                        ui.ctx().clone(),
+                        egui::LayerId::new(egui::Order::Background, egui::Id::new("flat-water")),
+                        rect,
+                    )
+                });
+                let mut flat_water_ready = true;
                 let failed = if self.active_terrain().is_some() {
                     if !self.snapshot_frozen {
                         if let Some(observer) = self
@@ -2916,9 +3052,43 @@ impl eframe::App for Viewer {
                     self.mark_view = None;
                     failed
                 } else {
-                    self.paint_base(ui, &painter, rect, self.view, dragging, frame.wgpu_render_state(), 0, None)
+                    let (failed, water_ready) = self.paint_base(
+                        ui, &painter, flat_water.as_ref(), rect, self.view, dragging,
+                        frame.wgpu_render_state(), 0, None,
+                    );
+                    flat_water_ready = water_ready;
+                    failed
                 };
+                if self.active_terrain().is_none() && self.has_visible_elevation() && flat_water_ready
+                    && let Some(state) = frame.wgpu_render_state()
+                {
+                    let mut has_base = self.show_online_map;
+                    for surface in self.surfaces.iter_mut().filter(|surface| surface.enabled) {
+                        has_base |= surface.has_enabled_layers();
+                        surface.paint_elevation(&painter, rect, &self.view, state, self.surface_lod, has_base);
+                    }
+                    if !self.snapshot_frozen
+                        && let Some(layer) = self.elevation.as_mut().filter(|layer| layer.visible())
+                    {
+                        layer.paint(&painter, rect, &self.view, state, self.surface_lod, has_base);
+                    }
+                }
+                if let Some(water) = flat_water {
+                    let shapes = ui.ctx().graphics_mut(|graphics| {
+                        let list = graphics.entry(water.layer_id());
+                        std::mem::take(list).all_entries().cloned().collect::<Vec<_>>()
+                    });
+                    for shape in shapes {
+                        painter.with_clip_rect(shape.clip_rect).add(shape.shape);
+                    }
+                }
                 let coverage_projection = self.active_terrain().map(|terrain| terrain.projection());
+                if !self.snapshot_frozen && self.observer.is_none()
+                    && (!self.show_terrain || self.terrain.is_none())
+                    && let (Some(layer), Some(projection)) = (&mut self.elevation, &coverage_projection)
+                {
+                    layer.paint_vectors(&painter, rect, &self.view, self.surface_lod, Some(projection));
+                }
                 if let Some(terrain) = &self.terrain_info { terrain.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref()); }
                 // 範囲はデータの描画と独立して切り替えられる。
                 for surface in &self.surfaces {
@@ -3402,6 +3572,10 @@ fn run() -> Result<()> {
             #[cfg(windows)]
             window_move::install(cc);
             let mut viewer = Viewer::new(&cc.egui_ctx, client, file);
+            viewer.elevation_preferences = cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, ELEVATION_PREFERENCES_KEY))
+                .unwrap_or_default();
             if initial_surface.is_some() {
                 viewer.show_online_map = false;
             }
@@ -3660,6 +3834,41 @@ mod tests {
                 .abs()
                     < 1e-12
             );
+        }
+    }
+
+    #[test]
+    fn elevation_tiles_remain_enabled_in_observer_mode() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("tiles.json");
+        std::fs::write(
+            &manifest,
+            br#"{"zoom":10,"pixels":512,"step":25,"offset":-50,"nodata":255,"tiles":[[906,401]]}"#,
+        )
+        .unwrap();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), Some(manifest));
+        assert!(viewer.has_visible_elevation());
+        assert!(viewer.separates_water());
+        viewer.enter_observer_at([0.8, 0.4], 3776., false);
+        assert!(viewer.has_visible_elevation());
+        viewer.leave_observer();
+        assert!(viewer.has_visible_elevation());
+        viewer.elevation.as_mut().unwrap().enabled = false;
+        assert!(!viewer.has_visible_elevation());
+        assert!(!viewer.separates_water());
+        viewer.settings_open = true;
+        viewer.settings_section = SettingsSection::Surface;
+        let draw_settings = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 900.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(draw_settings(), |ctx| viewer.settings_window(ctx));
+        let output = ctx.run(draw_settings(), |ctx| viewer.settings_window(ctx));
+        for label in ["陰影（標高から計算）", "色別標高", "等高線"] {
+            assert!(!output.shapes.iter().any(|shape|
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)),
+                "{label} が地表タブに残っている");
         }
     }
 
@@ -4227,7 +4436,7 @@ mod surface_palette_checks {
         fn flush(&mut self) {}
     }
     #[test]
-    fn terrain_color_checkbox_is_visible_without_loaded_terrain() {
+    fn terrain_settings_hide_removed_elevation_modes() {
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
         viewer.settings_open = true;
@@ -4242,11 +4451,61 @@ mod surface_palette_checks {
                 |ctx| viewer.settings_window(ctx),
             );
             visible = output.shapes.iter().any(
-                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "標高別の色分け"),
+                |s| matches!(&s.shape, egui::Shape::Text(t) if matches!(t.galley.text(), "標高別の色分け" | "等高線（100 m ごと）")),
             );
         }
-        assert!(visible, "地形未読み込みでも標高色の設定を表示する");
+        assert!(!visible, "削除済みの地形設定が表示されている");
     }
+    #[test]
+    fn elevation_settings_survive_reopen_and_restart() -> Result<()> {
+        use yamamuki_data_sqlite as db;
+
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("surface.sqlite3");
+        let conn = db::rusqlite::Connection::open(&path)?;
+        db::initialize(&conn)?;
+        conn.execute_batch(
+            r#"
+            INSERT INTO datasets VALUES (1,'test','surface','test','sample',2,'{}');
+            INSERT INTO surface_layers VALUES (1,1,'elevation','elevation',1,'[]',
+                '{"metersPerCode":25,"offsetMeters":-50,"noData":255}');
+            INSERT INTO surface_levels VALUES (1,1,12,'z12',512);
+            INSERT INTO surface_tiles VALUES (1,1,12,0,0,2,X'00');
+            "#,
+        )?;
+        let expected = serde_json::json!({
+            "enabled": true, "bands": false, "hillshade": true, "shade_strength": 45,
+            "shade_blur_meters": 165, "contours": true, "vector_lines": false, "fixed_lod": 12,
+        });
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        viewer.add_surface(&ctx, surface::Source::open(path.clone())?);
+        let mut state = viewer.surfaces[0].snapshot();
+        state.elevation = Some(serde_json::from_value(expected.clone())?);
+        viewer.surfaces[0].restore_options(&state)?;
+        let assert_options = |viewer: &Viewer| -> Result<()> {
+            assert_eq!(
+                serde_json::to_value(&viewer.surfaces[0].snapshot().elevation)?,
+                expected
+            );
+            Ok(())
+        };
+        viewer
+            .surfaces
+            .remove(0)
+            .save_elevation_preferences(&mut viewer.elevation_preferences);
+        viewer.add_surface(&ctx, surface::Source::open(path.clone())?);
+        assert_options(&viewer)?;
+
+        let mut storage = Storage::default();
+        viewer.save(&mut storage);
+        let mut restored = Viewer::new(&ctx, map::client()?, None);
+        restored.elevation_preferences =
+            eframe::get_value(&storage, ELEVATION_PREFERENCES_KEY).unwrap();
+        restored.add_surface(&ctx, surface::Source::open(path)?);
+        assert_options(&restored)
+    }
+
     #[test]
     fn settings_reset_is_limited_to_selected_tab() {
         let ctx = egui::Context::default();

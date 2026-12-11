@@ -15,6 +15,7 @@ pub struct Snapshot {
     camera: selection::Camera,
     meshes: Vec<Mesh>,
     counts: [usize; 4],
+    // 旧スナップショットとの互換性のため、廃止した着色設定の位置を残す。
     settings: [f32; 3],
     #[serde(default = "legacy_default_slope")]
     default_slope: f32,
@@ -2028,6 +2029,7 @@ mod tests {
                         surface: None,
                         edge_filter: Interpolation::Bilinear,
                         border: false,
+                        elevation: None,
                     });
                 }
             }
@@ -2075,6 +2077,7 @@ mod tests {
                             surface: None,
                             edge_filter: Interpolation::Bilinear,
                             border: false,
+                            elevation: None,
                         });
                     }
                 }
@@ -2579,7 +2582,12 @@ mod tests {
         ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
     )]
     fn snapshot_replays_the_same_gpu_positions_and_keeps_transition_fixed() -> Result<()> {
-        let Some(mut app) = crate::remembered_scene_tests::app() else {
+        let backends = if cfg!(windows) {
+            eframe::wgpu::Backends::DX12
+        } else {
+            eframe::wgpu::Backends::all()
+        };
+        let Some(mut app) = crate::remembered_scene_tests::app_with_backend(backends) else {
             return Ok(());
         };
         let path = std::env::temp_dir().join(format!(
@@ -2620,7 +2628,6 @@ mod tests {
         source.app.shown = vec![fresh];
         source.app.previous = vec![old];
         source.app.frozen_morph = Some(0.37);
-        source.app.settings[2] = 1.;
         let before = draw(&mut source)?;
         assert!(
             bytemuck::cast_slice::<u8, f32>(&before)
@@ -2640,12 +2647,8 @@ mod tests {
         );
         let mut legacy = serde_json::to_value(&captured)?;
         legacy.as_object_mut().unwrap().remove("diagnostics");
-        assert!(
-            serde_json::from_value::<Snapshot>(legacy)?
-                .diagnostics
-                .is_none()
-        );
-        assert_eq!(captured.settings[2], 1., "標高着色モードを保存できていない");
+        let legacy: Snapshot = serde_json::from_value(legacy)?;
+        assert!(legacy.diagnostics.is_none());
         assert_eq!(captured.morph, 0.37);
         assert_eq!(captured.counts, [1, 0, 0, 1]);
         assert!(

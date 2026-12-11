@@ -438,15 +438,6 @@ fn coveredByFiner(q:vec2<f32>,height:f32)->bool {
  }
  return false;
 }
-// 海面から高山まで、標高の節点間を連続補間する。
-fn elevationColor(height:f32)->vec3<f32>{
- if height<0.{return mix(vec3(.10,.28,.48),vec3(.35,.65,.77),clamp((height+1000.)/1000.,0.,1.));}
- if height<200.{return mix(vec3(.32,.58,.33),vec3(.63,.73,.40),height/200.);}
- if height<1000.{return mix(vec3(.63,.73,.40),vec3(.78,.70,.44),(height-200.)/800.);}
- if height<2000.{return mix(vec3(.78,.70,.44),vec3(.62,.45,.31),(height-1000.)/1000.);}
- if height<3000.{return mix(vec3(.62,.45,.31),vec3(.75,.73,.69),(height-2000.)/1000.);}
- return mix(vec3(.75,.73,.69),vec3(.97,.97,.95),clamp((height-3000.)/1000.,0.,1.));
-}
 struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
 @fragment fn fs(v:Varying)->Fragment{
  if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.height){discard;}
@@ -461,10 +452,8 @@ struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
   let previous=previousOwner(v.position.xz/view.offset.z,view.flags.w);
   if previous!=0xffffffffu{base=mix(levelColor(records[previous].data.z),base,view.settings.w);}
  }
- let elevationMode=(view.extra.w&128u)!=0u;
- if elevationMode{base=elevationColor(v.height);}
- var color=clamp(base*select(shade,1.,landcover.settings.w>0.&&!elevationMode),vec3(0.),vec3(1.));
- var materialWeight=select(1.,-1.,(view.extra.w&2u)!=0u||elevationMode);
+ var color=clamp(base*select(shade,1.,landcover.settings.w>0.),vec3(0.),vec3(1.));
+ var materialWeight=select(1.,-1.,(view.extra.w&2u)!=0u);
  let width=max(fwidth(v.bary),vec3(.0001));
  let edge=min(min(v.bary.x/width.x,v.bary.y/width.y),v.bary.z/width.z);
  if view.flags.z>0u&&view.flags.z<=2u{
@@ -502,8 +491,7 @@ struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
  let flat=.39+.70*light.y;
  let shade=clamp(flat+.70*(max(dot(normal,light),0.)-light.y)*view.settings.z,.08,1.3);
  var base=landcoverColor(v.position,mix(vec3(.41,.49,.33),vec3(.65,.62,.47),smoothstep(900.,3800.,v.height)));
- if (view.extra.w&128u)!=0u{base=elevationColor(v.height);}
- var color=clamp(base*select(shade,1.,landcover.settings.w>0.&&(view.extra.w&128u)==0u),vec3(0.),vec3(1.));
+ var color=clamp(base*select(shade,1.,landcover.settings.w>0.),vec3(0.),vec3(1.));
  let width=max(fwidth(v.bary),vec3(.0001));
  let edge=min(min(v.bary.x/width.x,v.bary.y/width.y),v.bary.z/width.z);
  if view.extra.y==0u{
@@ -512,7 +500,8 @@ struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
   if (view.flags.z==2u||view.flags.z==4u)&&edge>1.{discard;}
   color=mix(vec3(.035,.055,.04),color,smoothstep(.15,.45,edge));
  }
- return Fragment(vec4(linear(color),1.),vec4(v.position.xz/view.offset.z,shade,select(-1.,1.,view.extra.y!=0u && (view.flags.z==0u || edge>1.) && (view.extra.w&128u)==0u)*(v.height+10000.)));
+ let material=view.extra.y!=0u && (view.flags.z==0u || edge>1.);
+ return Fragment(vec4(linear(color),1.),vec4(v.position.xz/view.offset.z,shade,select(-1.,1.,material)*(v.height+10000.)));
 }
 
 fn starHash(p:vec2<f32>)->f32{return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}

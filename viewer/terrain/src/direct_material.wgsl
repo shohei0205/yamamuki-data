@@ -1,4 +1,4 @@
-struct Params { area:vec4<f32>, uv0:vec4<f32>, uv1:vec4<f32>, tint:vec4<f32>, settings:vec4<f32>, earth:vec4<f32>, eye:vec4<f32>, gainUV0:vec4<f32>, gainUV1:vec4<f32>, visibility:vec4<f32> }
+struct Params { area:vec4<f32>, uv0:vec4<f32>, uv1:vec4<f32>, tint:vec4<f32>, settings:vec4<f32>, earth:vec4<f32>, eye:vec4<f32>, gainUV0:vec4<f32>, gainUV1:vec4<f32>, visibility:vec4<f32>, elevation:vec4<f32>, elevation_extra:vec4<f32> }
 @group(0) @binding(0) var positions:texture_2d<f32>;
 @group(0) @binding(1) var oldTile:texture_2d<f32>;
 @group(0) @binding(2) var newTile:texture_2d<f32>;
@@ -7,6 +7,7 @@ struct Params { area:vec4<f32>, uv0:vec4<f32>, uv1:vec4<f32>, tint:vec4<f32>, se
 @group(0) @binding(5) var lightingSource:texture_2d<f32>;
 @group(0) @binding(6) var oldGain:texture_2d<f32>;
 @group(0) @binding(7) var newGain:texture_2d<f32>;
+@group(0) @binding(8) var waterBase:texture_2d<f32>;
 // R32係数にはフィルター機能を要求せず、周辺4画素を補間する。
 fn surface_gain(image:texture_2d<f32>,uv:vec2<f32>,nearest:bool)->f32 {
  let size=vec2<f32>(textureDimensions(image));let maximum=vec2<i32>(textureDimensions(image))-vec2(1);
@@ -58,8 +59,16 @@ fn material_filter()->u32 {
  let flags=u32(params.settings.w);
  return ((flags>>3u)&3u)|(((flags>>6u)&3u)<<2u);
 }
+fn terrain_elevation_style()->ElevationStyle {
+ return ElevationStyle(params.elevation.x,params.elevation.y,params.elevation.z,
+  params.elevation.w,params.elevation_extra.x,params.elevation_extra.y,params.elevation_extra.z);
+}
 @fragment fn color(@builtin(position)p:vec4<f32>)->@location(0)vec4<f32>{
  let uv=coordinate(p);
+ if (u32(params.settings.w)&2048u)!=0u {
+  let pixel=elevation_pixel(oldTile,params.uv0.xy+uv*params.uv0.zw,terrain_elevation_style());
+  return vec4(linear(pixel.rgb),pixel.a);
+ }
  if (u32(params.settings.w)&4u)!=0u {
   let tileUV=params.uv0.xy+uv*params.uv0.zw;
   let edge=min(tileUV,vec2(1.)-tileUV)/max(fwidth(tileUV),vec2(1e-8));
@@ -73,6 +82,12 @@ fn material_filter()->u32 {
  let newFootprint=edge_footprint(newTile,newUV);
  let pair=edge_resample_pair(oldTile,newTile,linearSampler,oldUV,newUV,material_filter(),oldFootprint,newFootprint,params.settings.x);
  let a=pair.old_color;let b=pair.new_color;
+ if (u32(params.settings.w)&4096u)!=0u {
+  let pixel=vec2<i32>(p.xy);
+  let wet=mix(a.a*params.settings.y,b.a*params.settings.z,params.settings.x)>.5/255.;
+  // 水域では、標高で着色・陰影を重ねる前の画素を復元する。
+  return select(textureLoad(lightingSource,pixel,0),textureLoad(waterBase,pixel,0),wet);
+ }
  if (u32(params.settings.w)&256u)!=0u {
   if params.tint.a<=0. {discard;}
   let flags=u32(params.settings.w);
@@ -104,7 +119,14 @@ fn difference(p:vec4<f32>)->f32{
  if (u32(params.settings.w)&2u)!=0u {return pow(max(1.+difference,0.),2.2)-1.;}
  return difference;
 }
-@fragment fn shade(@builtin(position)p:vec4<f32>)->@location(0)vec4<f32>{return vec4(vec3(clamp(1.+difference(p),0.,2.)*.5),0.);}
+@fragment fn shade(@builtin(position)p:vec4<f32>)->@location(0)vec4<f32>{
+ if (u32(params.settings.w)&2048u)!=0u {
+  let uv=coordinate(p);
+  let gain=elevation_gain(oldTile,params.uv0.xy+uv*params.uv0.zw,terrain_elevation_style());
+  return vec4(vec3(pow(gain,2.2)*0.5),0.);
+ }
+ return vec4(vec3(clamp(1.+difference(p),0.,2.)*.5),0.);
+}
 @fragment fn lighting(@builtin(position)p:vec4<f32>)->@location(0)vec4<f32>{
  let pixel=vec2<i32>(p.xy);
  let q=textureLoad(positions,pixel,0); if q.w==0.{discard;}
