@@ -57,6 +57,7 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 | `license` | string | 廃止 | 版5以前のデータセットの利用条件（必須）。版6では `metadata.sources[].license` に記載する | [版1] 追加<br>[版6] 廃止 |
 | `attribution` | string | 廃止 | 版5以前の出典表示（必須）。版6では `metadata.sources[].attribution` に記載する | [版1] 追加<br>[版6] 廃止 |
 | `supplementSources` | object | 廃止 | 版5の補足の出典一覧（任意）。版6では元データの出典とともに `metadata.sources` に統合する | [版5] 追加<br>[版6] 廃止 |
+| `datasetId` | string | 地表・地形の範囲配布で必須 | 区画 SQLite の `datasets.id` と同じデータセット識別子 | [版6] 追加 |
 | `rangeIndex` | object | 地表・地形の範囲配布で必須 | アーカイブに内蔵した索引の位置・サイズ・ハッシュ・圧縮方式。構造は [範囲配布の索引](#範囲配布の索引) を参照 | [版6] 追加 |
 
 地点データ版6では、地点 JSON の `metadata` を manifest の `metadata` にそのままコピーする。出典・タグ・件数・更新日時もこの object 内で保持する。地点用スキーマ `#/$defs/pointManifest` は `metadata.pointCount` を必須とし、その型と最小値は [共通 metadata スキーマ](../schemas/metadata-v1.schema.json) の正の整数の定義を使う。地点文書の構造は [地点データフォーマット](../points/formats/data.md) を参照する。
