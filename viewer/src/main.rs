@@ -14,6 +14,7 @@ mod map;
 mod markers;
 mod operation_recording;
 mod performance;
+mod photos;
 mod point_detail;
 mod point_list;
 mod points;
@@ -158,6 +159,7 @@ enum SettingsSection {
 }
 
 struct Viewer {
+    photos: photos::List,
     settings_open: bool,
     vsync: bool,
     running_vsync: bool,
@@ -560,6 +562,7 @@ impl Viewer {
         appearance::install(ctx);
         install_japanese_font(ctx);
         let mut viewer = Self {
+            photos: photos::List::default(),
             settings_open: false,
             vsync: graphics_settings::load(),
             running_vsync: graphics_settings::load(),
@@ -2110,8 +2113,14 @@ impl eframe::App for Viewer {
                 _ => self.location_job = None,
             }
         }
+        let (photo_paths, data_paths): (Vec<_>, Vec<_>) = ctx.input(|i| {
+            i.raw.dropped_files.iter().filter_map(|file| file.path.clone())
+                .partition(|path| photos::recognizes(path))
+        });
+        self.photos.add(ctx, photo_paths);
+        self.photos.receive(ctx);
         if self.loading.is_none() && self.loading_surface.is_none() && self.coarse_download_prompt.is_none()
-            && let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+            && let Some(path) = data_paths.into_iter().next()
         {
             self.open(ctx, path);
             self.loading_from_drop = true;
@@ -2140,6 +2149,13 @@ impl eframe::App for Viewer {
                     );
                     ui.label(egui::RichText::new("データビューワ").color(appearance::MUTED));
                     ui.separator();
+                    if ui.button("写真を開く").clicked()
+                        && let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("写真", photos::EXTENSIONS)
+                            .pick_files()
+                    {
+                        self.photos.add(ctx, paths);
+                    }
                     if ui
                         .add_enabled(
                             self.loading_surface.is_none(),
@@ -2305,11 +2321,28 @@ impl eframe::App for Viewer {
                     );
                 });
             });
+        if self.photos.is_visible() {
+            let selected = egui::SidePanel::right("photos-panel")
+                .resizable(true)
+                .default_width(380.)
+                .min_width(240.)
+                .frame(appearance::panel(appearance::PAPER, 12, 10))
+                .show(ctx, |ui| {
+                    ui.expand_to_include_rect(ui.available_rect_before_wrap());
+                    self.photos.show(ui)
+                })
+                .inner;
+            if let Some([latitude, longitude]) = selected {
+                self.leave_observer();
+                self.view.center = points::project(latitude, longitude);
+                ctx.request_repaint();
+            }
+        }
         let has_points = self.points.is_some();
-        let (panel_id, default_width, max_width) = if has_points {
-            ("points-list", 510., 1000.)
+        let (panel_id, default_width) = if has_points {
+            ("points-list", 510.)
         } else {
-            ("layers-list", 370., 600.)
+            ("layers-list", 370.)
         };
         let mut close_points = false;
         let mut close_terrain = false;
@@ -2317,7 +2350,7 @@ impl eframe::App for Viewer {
         egui::SidePanel::left(panel_id)
             .resizable(true)
             .default_width(default_width)
-            .width_range(240. ..=max_width)
+            .min_width(240.)
             .frame(appearance::panel(appearance::PAPER, 12, 10))
             .show(ctx, |ui| {
                 const MIN_LAYER_HEIGHT: f32 = 52.;
@@ -2681,9 +2714,12 @@ impl eframe::App for Viewer {
                             points.point(index).elevation_m.is_some_and(f64::is_finite)
                         });
                 let coordinate_available = self.map_pin.is_some() && self.pin_height_job.is_none();
+                let photo_world = self.photos.selected_coordinates()
+                    .map(|[latitude, longitude]| points::project(latitude, longitude));
                 let view_actions = (self.observer.is_some()
                     || point_available
-                    || coordinate_available)
+                    || coordinate_available
+                    || photo_world.is_some())
                     .then(|| {
                         egui::Area::new(ui.id().with("map-view-actions"))
                             .order(egui::Order::Foreground)
@@ -2699,14 +2735,19 @@ impl eframe::App for Viewer {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if self.observer.is_some() {
-                                            (false, false, ui.button("俯瞰視点に戻る").clicked())
+                                            (false, false, false, ui.button("俯瞰視点に戻る").clicked())
                                         } else {
                                             let point = point_available
                                                 && ui.button("選択地点から見る").clicked();
                                             let coordinate = self.map_pin.is_some()
                                                 && self.pin_height_job.is_none()
                                                 && ui.button("選択座標から見る").clicked();
-                                            (point, coordinate, false)
+                                            let photo = photo_world.is_some()
+                                                && ui.add_enabled(
+                                                    !self.pin_observer_pending,
+                                                    egui::Button::new("撮影地点から見る"),
+                                                ).clicked();
+                                            (point, coordinate, photo, false)
                                         }
                                     },
                                 )
@@ -2961,12 +3002,28 @@ impl eframe::App for Viewer {
                     })
                 });
                 let markers_started = std::time::Instant::now();
-                let marker_picked =
-                    self.paint_markers(&painter, rect, marker_pointer, click_position.is_some());
+                let terrain_visible = self.show_terrain && self.terrain.is_some();
+                let photo_picked = self.photos.paint_pins(&painter, rect, click_position, terrain_visible, |[latitude, longitude], height| {
+                    let world = points::project(latitude, longitude);
+                    match &coverage_projection {
+                        Some(projection) => projection.screen(rect, world, height).or_else(|| {
+                            // 球面の投影で海面下に隠れる撮影地点は、海面上に示す。
+                            if height < 0. { projection.screen(rect, world, 0.) } else { None }
+                        }),
+                        None => Some(self.view.screen(rect, world)),
+                    }
+                });
+                let marker_picked = self.paint_markers(
+                    &painter, rect, marker_pointer.filter(|_| !photo_picked),
+                    click_position.is_some() && !photo_picked,
+                );
                 self.frame_timings.markers_ms = markers_started.elapsed().as_secs_f64()*1000.;
                 if let Some(position) = click_position {
                     self.map_hit_job = None;
-                    if marker_picked {
+                    if photo_picked || marker_picked {
+                        if photo_picked {
+                            self.marker_popup = false;
+                        }
                         self.select_map_pin(ctx, None);
                     } else if self.active_terrain().is_some() {
                         self.select_map_pin(ctx, None);
@@ -3191,11 +3248,14 @@ impl eframe::App for Viewer {
                             });
                     }
                 }
-                let (from_point, from_coordinate, return_to_overview) =
-                    view_actions.map_or((false, false, false), |actions| actions.inner);
+                let (from_point, from_coordinate, from_photo, return_to_overview) =
+                    view_actions.map_or((false, false, false, false), |actions| actions.inner);
                 if from_point {
                     self.enter_observer();
                 } else if from_coordinate {
+                    self.enter_pin_observer(ctx);
+                } else if let (true, Some(world)) = (from_photo, photo_world) {
+                    self.select_map_pin(ctx, Some(world));
                     self.enter_pin_observer(ctx);
                 } else if return_to_overview {
                     self.leave_observer();
