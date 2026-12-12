@@ -32,6 +32,9 @@ cargo run --locked --release --manifest-path viewer/Cargo.toml -- --terrain buil
 | 地点ファイルを開く | `.json`、`.json.gz` | 地点の丸印・名前・一覧・詳細 |
 | 地表を開く | 地表の SQLite、範囲配布アーカイブ、manifest | 森林・水域・陰影・地図画像など |
 | 地形を開く | 地形の SQLite、範囲配布アーカイブ、manifest | 標高による地形の起伏 |
+| 写真を開く | JPEG、PNG、WebP | サムネイル・ファイル名・座標・高度 |
+
+「写真を開く」またはドラッグ＆ドロップで、写真を 1 枚ずつ、またはまとめて追加できる。右ペインの上に写真一覧、下に選択した写真を拡大表示する。境目を上下にドラッグすると一覧の高さを変えられる。Exif に座標がある写真は、撮影地点にサムネイル付きのピンを表示する。地形表示をオフにすると、写真のピンは高度 0 m に表示される。一覧で座標のある写真を選ぶと、地図の中心が撮影地点に移る。地図上の写真ピンを選び、「撮影地点から見る」を押すと景色モードに切り替わる。座標や高度を取得できない欄は「—」になる。
 
 地点は[版6](../points/schemas/data-v6.schema.json)と[版5](../points/schemas/data-v5.schema.json)に対応する。地表と地形のSQLiteは内容から種類を判別する。収録形式は[地表](../surface/formats/sqlite.md)・[地形](../terrain/formats/sqlite.md)、データの生成手順は[地表データ](../surface/README.md)・[地形データ](../terrain/README.md)を参照。
 

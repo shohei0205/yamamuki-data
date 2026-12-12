@@ -1,0 +1,911 @@
+use eframe::egui;
+use image::{DynamicImage, ImageDecoder, ImageReader};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+pub const EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+pub fn recognizes(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|kind| extension.eq_ignore_ascii_case(kind))
+        })
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Location {
+    coordinates: Option<[f64; 2]>,
+    altitude: Option<f64>,
+}
+
+impl Location {
+    fn coordinates_text(&self) -> String {
+        self.coordinates.map_or_else(
+            || "—".into(),
+            |[latitude, longitude]| format!("{latitude:.6}, {longitude:.6}"),
+        )
+    }
+
+    fn altitude_text(&self) -> String {
+        self.altitude
+            .map_or_else(|| "—".into(), |height| format!("{height:.1} m"))
+    }
+}
+
+fn gps(bytes: &[u8]) -> Option<Location> {
+    let bytes = bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes);
+    let little = match bytes.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |offset: usize| {
+        let raw = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(raw)
+        } else {
+            u16::from_be_bytes(raw)
+        })
+    };
+    let u32_at = |offset: usize| {
+        let raw = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(raw)
+        } else {
+            u32::from_be_bytes(raw)
+        })
+    };
+    let entry = |directory: usize, tag, kind, count| {
+        let count_entries = usize::from(u16_at(directory)?);
+        let start = directory.checked_add(2)?;
+        bytes.get(start..start.checked_add(count_entries * 12)?)?;
+        (0..count_entries)
+            .map(|index| start + index * 12)
+            .find_map(|offset| {
+                (u16_at(offset)? == tag
+                    && u16_at(offset + 2)? == kind
+                    && u32_at(offset + 4)? == count)
+                    .then_some(offset + 8)
+            })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32_at(4)? as usize;
+    let directory = u32_at(entry(ifd, 0x8825, 4, 1)?)? as usize;
+    let value_offset = |tag, count| Some(u32_at(entry(directory, tag, 5, count)?)? as usize);
+    let rational = |offset: usize| {
+        let numerator = u32_at(offset)?;
+        let denominator = u32_at(offset.checked_add(4)?)?;
+        (denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
+    };
+    let coordinate = |tag, positive, negative, maximum| {
+        let offset = value_offset(tag + 1, 3)?;
+        let degrees = rational(offset)?;
+        let minutes = rational(offset.checked_add(8)?)?;
+        let seconds = rational(offset.checked_add(16)?)?;
+        let value = degrees + minutes / 60. + seconds / 3600.;
+        if value > maximum || minutes >= 60. || seconds >= 60. {
+            return None;
+        }
+        let reference = *bytes.get(entry(directory, tag, 2, 2)?)?;
+        match reference {
+            reference if reference == positive => Some(value),
+            reference if reference == negative => Some(-value),
+            _ => None,
+        }
+    };
+    let coordinates = coordinate(1, b'N', b'S', 90.)
+        .zip(coordinate(3, b'E', b'W', 180.))
+        .map(|(latitude, longitude)| [latitude, longitude]);
+    let altitude = value_offset(6, 1).and_then(rational).map(|height| {
+        let reference = entry(directory, 5, 1, 1).and_then(|offset| bytes.get(offset));
+        if reference == Some(&1) {
+            -height
+        } else {
+            height
+        }
+    });
+    Some(Location {
+        coordinates,
+        altitude,
+    })
+}
+
+struct LoadedPhoto {
+    path: PathBuf,
+    image: Option<egui::ColorImage>,
+    location: Location,
+}
+
+impl LoadedPhoto {
+    fn load(path: PathBuf) -> Self {
+        Self::load_scaled(path, [56, 40])
+    }
+
+    fn load_scaled(path: PathBuf, [width, height]: [u32; 2]) -> Self {
+        let mut photo = Self {
+            path,
+            image: None,
+            location: Location::default(),
+        };
+        if let Ok(reader) =
+            ImageReader::open(&photo.path).and_then(ImageReader::with_guessed_format)
+            && let Ok(mut decoder) = reader.into_decoder()
+        {
+            photo.location = decoder
+                .exif_metadata()
+                .ok()
+                .flatten()
+                .and_then(|bytes| gps(&bytes))
+                .unwrap_or_default();
+            let orientation = decoder.orientation().ok();
+            if image::Limits::default()
+                .reserve(decoder.total_bytes())
+                .is_ok()
+                && let Ok(mut image) = DynamicImage::from_decoder(decoder)
+            {
+                if let Some(orientation) = orientation {
+                    image.apply_orientation(orientation);
+                }
+                let thumbnail = image.thumbnail(width, height).into_rgba8();
+                photo.image = Some(egui::ColorImage::from_rgba_unmultiplied(
+                    [thumbnail.width() as usize, thumbnail.height() as usize],
+                    thumbnail.as_raw(),
+                ));
+            }
+        }
+        photo
+    }
+}
+
+struct Photo {
+    path: PathBuf,
+    thumbnail: Option<egui::TextureHandle>,
+    location: Location,
+}
+
+#[derive(Default)]
+pub struct List {
+    photos: Vec<Photo>,
+    selected: Option<usize>,
+    pending: usize,
+    worker: Option<(mpsc::Sender<PathBuf>, mpsc::Receiver<LoadedPhoto>)>,
+    list_height: Option<f32>,
+    preview_job: Option<(usize, mpsc::Receiver<Option<egui::ColorImage>>)>,
+    preview: Option<(usize, Option<egui::TextureHandle>)>,
+}
+
+impl List {
+    pub fn add(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (send, _) = self.worker.get_or_insert_with(|| {
+            let (send, requests) = mpsc::channel();
+            let (results, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                for path in requests {
+                    if results.send(LoadedPhoto::load(path)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+            (send, receive)
+        });
+        for path in paths {
+            if send.send(path).is_ok() {
+                self.pending += 1;
+            }
+        }
+    }
+
+    pub fn receive(&mut self, ctx: &egui::Context) {
+        if let Some((_, receive)) = &self.worker {
+            while let Ok(photo) = receive.try_recv() {
+                self.pending -= 1;
+                self.photos.push(Photo {
+                    path: photo.path,
+                    thumbnail: photo
+                        .image
+                        .map(|image| ctx.load_texture("写真", image, Default::default())),
+                    location: photo.location,
+                });
+            }
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.pending > 0 || !self.photos.is_empty()
+    }
+
+    pub fn selected_coordinates(&self) -> Option<[f64; 2]> {
+        self.selected
+            .and_then(|index| self.photos[index].location.coordinates)
+    }
+
+    pub fn paint_pins(
+        &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        click: Option<egui::Pos2>,
+        terrain_visible: bool,
+        project: impl Fn([f64; 2], f64) -> Option<egui::Pos2>,
+    ) -> bool {
+        let painter = painter.with_clip_rect(rect);
+        let mut picked = None;
+        let photos = self.photos.iter().enumerate();
+        // 同じ場所に写真が重なっても、選択中のサムネイルを手前に出す。
+        for (index, photo) in photos
+            .clone()
+            .filter(|(index, _)| Some(*index) != self.selected)
+            .chain(photos.filter(|(index, _)| Some(*index) == self.selected))
+        {
+            let height = if terrain_visible {
+                photo.location.altitude.unwrap_or(0.)
+            } else {
+                0.
+            };
+            let Some(anchor) = photo
+                .location
+                .coordinates
+                .and_then(|coordinates| project(coordinates, height))
+                .filter(|position| rect.contains(*position))
+            else {
+                continue;
+            };
+            let selected = Some(index) == self.selected;
+            let color = if selected {
+                crate::appearance::ACCENT
+            } else {
+                crate::appearance::INK
+            };
+            let Some(thumbnail) = &photo.thumbnail else {
+                painter.circle(
+                    anchor,
+                    4.,
+                    color,
+                    egui::Stroke::new(1_f32, crate::appearance::PAPER),
+                );
+                if click.is_some_and(|position| position.distance(anchor) <= 6.) {
+                    picked = Some(index);
+                }
+                continue;
+            };
+            let size = thumbnail.size_vec2();
+            let image =
+                egui::Rect::from_center_size(anchor - egui::vec2(0., size.y * 0.5 + 9.), size);
+            let frame = image.expand(3.);
+            let mut target = frame;
+            target.extend_with(anchor);
+            if click.is_some_and(|position| target.expand(2.).contains(position)) {
+                picked = Some(index);
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    anchor,
+                    frame.center_bottom() + egui::vec2(-5., -1.),
+                    frame.center_bottom() + egui::vec2(5., -1.),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            painter.rect_filled(frame, 4, crate::appearance::PAPER);
+            painter.rect_stroke(
+                frame,
+                4,
+                egui::Stroke::new(if selected { 2_f32 } else { 1_f32 }, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.image(
+                thumbnail.id(),
+                image,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+        }
+        if let Some(index) = picked {
+            self.selected = Some(index);
+            painter.ctx().request_repaint();
+        }
+        picked.is_some()
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<[f64; 2]> {
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.strong("写真一覧");
+            if self.pending > 0 {
+                ui.spinner();
+                ui.label(format!("読み込み中 {} 件", self.pending));
+            }
+            clear = ui.button("閉じる").clicked();
+        });
+        if clear {
+            *self = Self::default();
+            return None;
+        }
+        let available = (ui.available_height() - 16.).max(0.);
+        let minimum = (available / 2.).min(110.);
+        let maximum = available - minimum;
+        let height = self
+            .list_height
+            .unwrap_or(available * 0.40)
+            .clamp(minimum, maximum);
+        let (_, table_rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+        let mut table_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("photo-table")
+                .max_rect(table_rect),
+        );
+        table_ui.set_clip_rect(ui.clip_rect().intersect(table_rect));
+        let selected = self.show_table(&mut table_ui, (height - 30.).max(0.));
+
+        let (_, splitter_rect) = ui.allocate_space(egui::vec2(ui.available_width(), 8.));
+        let splitter = ui
+            .interact(
+                splitter_rect,
+                egui::Id::new("photo-list-splitter"),
+                egui::Sense::drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        let delta = splitter.drag_delta().y;
+        if delta != 0. {
+            self.list_height = Some((height + delta).clamp(minimum, maximum));
+            ui.ctx().request_repaint();
+        }
+        let color = if splitter.hovered() || splitter.dragged() {
+            crate::appearance::ACCENT
+        } else {
+            crate::appearance::LINE
+        };
+        ui.painter().hline(
+            splitter_rect.x_range(),
+            splitter_rect.center().y,
+            (2_f32, color),
+        );
+        self.show_preview(ui);
+        selected
+    }
+
+    fn show_preview(&mut self, ui: &mut egui::Ui) {
+        let reply =
+            self.preview_job
+                .as_ref()
+                .and_then(|(index, receiver)| match receiver.try_recv() {
+                    Ok(image) => Some((*index, image)),
+                    Err(mpsc::TryRecvError::Disconnected) => Some((*index, None)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                });
+        if let Some((index, image)) = reply {
+            self.preview_job = None;
+            if Some(index) == self.selected {
+                self.preview = Some((
+                    index,
+                    image.map(|image| {
+                        ui.ctx()
+                            .load_texture("写真の拡大表示", image, Default::default())
+                    }),
+                ));
+            }
+        }
+        let Some(index) = self.selected else {
+            return;
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|(loaded, _)| *loaded != index)
+        {
+            self.preview = None;
+        }
+        if self.preview.is_none() && self.preview_job.is_none() {
+            let path = self.photos[index].path.clone();
+            let (send, receive) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            self.preview_job = Some((index, receive));
+            std::thread::spawn(move || {
+                let _ = send.send(LoadedPhoto::load_scaled(path, [1280, 1280]).image);
+                ctx.request_repaint();
+            });
+        }
+        let location = &self.photos[index].location;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("座標 {}", location.coordinates_text()));
+            ui.label(format!("高度 {}", location.altitude_text()));
+        });
+        ui.centered_and_justified(|ui| {
+            let preview = self
+                .preview
+                .as_ref()
+                .and_then(|(_, texture)| texture.as_ref());
+            if let Some(texture) = preview.or(self.photos[index].thumbnail.as_ref()) {
+                let size = texture.size_vec2();
+                let available = ui.available_size();
+                let scale = (available.x / size.x).min(available.y / size.y);
+                if scale > 0. {
+                    ui.image((texture.id(), size * scale));
+                }
+            } else if self.preview_job.is_some() {
+                ui.spinner();
+            } else {
+                ui.label("写真を表示できません");
+            }
+        });
+    }
+
+    fn show_table(&mut self, ui: &mut egui::Ui, height: f32) -> Option<[f64; 2]> {
+        let mut next = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("photo-columns")
+            .show(ui, |ui| {
+                ui.set_min_width(380.);
+                egui_extras::TableBuilder::new(ui)
+                    .id_salt("photos")
+                    .striped(true)
+                    .sense(egui::Sense::click())
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .min_scrolled_height(0.)
+                    .max_scroll_height(height)
+                    .column(egui_extras::Column::exact(72.))
+                    .column(egui_extras::Column::remainder().at_least(60.).clip(true))
+                    .column(egui_extras::Column::initial(154.).clip(true))
+                    .column(egui_extras::Column::initial(68.).clip(true))
+                    .resizable(true)
+                    .header(24., |mut header| {
+                        for title in ["サムネイル", "ファイル名", "座標", "高度"] {
+                            header.col(|ui| {
+                                ui.label(title);
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(44., self.photos.len(), |mut row| {
+                            let index = row.index();
+                            let photo = &self.photos[index];
+                            row.set_selected(self.selected == Some(index));
+                            row.col(|ui| {
+                                ui.centered_and_justified(|ui| {
+                                    if let Some(texture) = &photo.thumbnail {
+                                        ui.image((texture.id(), texture.size_vec2()));
+                                    } else {
+                                        ui.label("—");
+                                    }
+                                });
+                            });
+                            row.col(|ui| {
+                                let name = photo
+                                    .path
+                                    .file_name()
+                                    .unwrap_or(photo.path.as_os_str())
+                                    .to_string_lossy();
+                                ui.add(egui::Label::new(name).truncate().selectable(false))
+                                    .on_hover_text(photo.path.display().to_string());
+                            });
+                            row.col(|ui| {
+                                let coordinates = photo.location.coordinates_text();
+                                ui.add(egui::Label::new(&coordinates).truncate().selectable(false))
+                                    .on_hover_text(coordinates);
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(photo.location.altitude_text())
+                                        .selectable(false),
+                                );
+                            });
+                            if row.response().clicked() {
+                                self.selected = Some(index);
+                                next = photo.location.coordinates;
+                            }
+                        });
+                    });
+            });
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App as _;
+    use image::{
+        ImageEncoder,
+        codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
+    };
+
+    // GPS 情報を持つ最小限の TIFF を用意する。
+    fn exif(little: bool) -> Vec<u8> {
+        let mut bytes = vec![0; 170];
+        let u16 = |value: u16| {
+            if little {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            }
+        };
+        let u32 = |value: u32| {
+            if little {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            }
+        };
+        bytes[..2].copy_from_slice(if little { b"II" } else { b"MM" });
+        bytes[2..4].copy_from_slice(&u16(42));
+        bytes[4..8].copy_from_slice(&u32(8));
+        bytes[8..10].copy_from_slice(&u16(1));
+        bytes[26..28].copy_from_slice(&u16(6));
+        for (offset, tag, kind, count, value) in [
+            (10, 0x8825, 4, 1, u32(26)),
+            (28, 1, 2, 2, *b"N\0\0\0"),
+            (40, 2, 5, 3, u32(114)),
+            (52, 3, 2, 2, *b"E\0\0\0"),
+            (64, 4, 5, 3, u32(138)),
+            (76, 5, 1, 1, [1, 0, 0, 0]),
+            (88, 6, 5, 1, u32(162)),
+        ] {
+            bytes[offset..offset + 2].copy_from_slice(&u16(tag));
+            bytes[offset + 2..offset + 4].copy_from_slice(&u16(kind));
+            bytes[offset + 4..offset + 8].copy_from_slice(&u32(count));
+            bytes[offset + 8..offset + 12].copy_from_slice(&value);
+        }
+        for (index, value) in [35, 30, 0, 138, 15, 0, 125].into_iter().enumerate() {
+            let offset = 114 + index * 8;
+            bytes[offset..offset + 4].copy_from_slice(&u32(value));
+            bytes[offset + 4..offset + 8].copy_from_slice(&u32(1));
+        }
+        bytes
+    }
+
+    #[test]
+    fn reads_exif_in_both_byte_orders_and_handles_truncated_values() {
+        for little in [true, false] {
+            let bytes = exif(little);
+            assert_eq!(
+                gps(&bytes),
+                Some(Location {
+                    coordinates: Some([35.5, 138.25]),
+                    altitude: Some(-125.)
+                })
+            );
+            assert_eq!(gps(&bytes[..100]), Some(Location::default()));
+        }
+    }
+
+    #[test]
+    fn loads_exif_and_thumbnails_from_png_and_webp() -> anyhow::Result<()> {
+        fn write_photo(mut encoder: impl ImageEncoder) -> anyhow::Result<()> {
+            encoder.set_exif_metadata(exif(false))?;
+            encoder.write_image(&[255; 24], 4, 2, image::ExtendedColorType::Rgb8)?;
+            Ok(())
+        }
+
+        let directory = tempfile::tempdir()?;
+        let png = directory.path().join("photo.png");
+        let webp = directory.path().join("photo.webp");
+        write_photo(PngEncoder::new(std::fs::File::create(&png)?))?;
+        write_photo(WebPEncoder::new_lossless(std::fs::File::create(&webp)?))?;
+        for path in [png, webp] {
+            let photo = LoadedPhoto::load(path);
+            assert!(photo.image.is_some());
+            assert_eq!(photo.location.coordinates, Some([35.5, 138.25]));
+            assert_eq!(photo.location.altitude, Some(-125.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_multiple_photos_shows_rows_and_selection_moves_the_map() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let with_gps = directory.path().join("gps.JPG");
+        let without_gps = directory.path().join("no-gps.jpg");
+        for (path, has_gps) in [(&with_gps, true), (&without_gps, false)] {
+            let mut encoder = JpegEncoder::new(std::fs::File::create(path)?);
+            if has_gps {
+                encoder.set_exif_metadata(exif(true))?;
+            }
+            let (width, height) = if has_gps { (4, 2) } else { (2, 4) };
+            encoder.write_image(&[255; 24], width, height, image::ExtendedColorType::Rgb8)?;
+        }
+
+        let ctx = egui::Context::default();
+        let client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9")?)
+            .build()?;
+        let mut viewer = crate::Viewer::new(&ctx, client, None);
+        viewer.show_online_map = false;
+        let start = viewer.view.center;
+        let mut app_frame = eframe::Frame::_new_kittest();
+        let mut frame = |viewer: &mut crate::Viewer, dropped_files, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 700.),
+                    )),
+                    dropped_files,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| viewer.update(ctx, &mut app_frame),
+            )
+        };
+        let _ = frame(
+            &mut viewer,
+            [with_gps, without_gps]
+                .into_iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path),
+                    ..Default::default()
+                })
+                .collect(),
+            vec![],
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while viewer.photos.pending > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "写真の読み込みが完了しない"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = frame(&mut viewer, vec![], vec![]);
+        }
+        assert_eq!(viewer.photos.photos.len(), 2);
+        assert!(
+            viewer
+                .photos
+                .photos
+                .iter()
+                .all(|photo| photo.thumbnail.is_some())
+        );
+        assert_eq!(viewer.view.center, start);
+        let output = frame(&mut viewer, vec![], vec![]);
+        let thumbnail_bounds = |index: usize| {
+            let texture = viewer.photos.photos[index].thumbnail.as_ref().unwrap().id();
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Rect(rect) = &shape.shape else {
+                        return None;
+                    };
+                    rect.brush
+                        .as_ref()
+                        .filter(|brush| brush.fill_texture_id == texture)
+                        .map(|_| rect.rect)
+                })
+                .expect("写真一覧のサムネイルがない")
+        };
+        let landscape = thumbnail_bounds(0);
+        let portrait = thumbnail_bounds(1);
+        assert!(landscape.width() > landscape.height());
+        assert!(portrait.width() < portrait.height());
+        assert!((landscape.center().x - portrait.center().x).abs() <= 1.);
+        for (name, center) in [
+            ("gps.JPG", crate::points::project(35.5, 138.25)),
+            ("no-gps.jpg", crate::points::project(35.5, 138.25)),
+        ] {
+            let output = frame(&mut viewer, vec![], vec![]);
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == name).then(|| text.visual_bounding_rect().center())
+                })
+                .expect("写真一覧にファイル名がない");
+            let _ = frame(
+                &mut viewer,
+                vec![],
+                vec![egui::Event::PointerMoved(position)],
+            );
+            for pressed in [true, false] {
+                let _ = frame(
+                    &mut viewer,
+                    vec![],
+                    vec![egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(viewer.view.center, center);
+        }
+        assert_eq!(viewer.photos.selected, Some(1));
+        let output = frame(&mut viewer, vec![], vec![]);
+        for label in ["座標 —", "高度 —"] {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+                }),
+                "{label} が拡大表示にない"
+            );
+        }
+        let mut photo_pin = None;
+        for (index, photo) in viewer.photos.photos.iter().enumerate() {
+            let texture = photo.thumbnail.as_ref().unwrap().id();
+            let map_thumbnails: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Mesh(mesh) = &shape.shape else {
+                        return None;
+                    };
+                    (mesh.texture_id == texture && mesh.calc_bounds().center().x < 900.)
+                        .then_some((shape.clip_rect, mesh.calc_bounds()))
+                })
+                .collect();
+            if index == 0 {
+                let [(map_rect, thumbnail)] = map_thumbnails.as_slice() else {
+                    panic!("座標がある写真のサムネイルを地図に 1 枚表示する");
+                };
+                assert!((thumbnail.center().x - map_rect.center().x).abs() < 1.);
+                assert!(thumbnail.bottom() < map_rect.center().y);
+                photo_pin = Some(thumbnail.center());
+            } else {
+                assert!(
+                    map_thumbnails.is_empty(),
+                    "座標がない写真は地図に表示しない"
+                );
+            }
+        }
+        let mut click = |viewer: &mut crate::Viewer, position| {
+            let _ = frame(viewer, vec![], vec![egui::Event::PointerMoved(position)]);
+            for pressed in [true, false] {
+                let _ = frame(
+                    viewer,
+                    vec![],
+                    vec![egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        click(&mut viewer, photo_pin.expect("撮影地点のピンがない"));
+        assert_eq!(viewer.photos.selected, Some(0));
+        assert!(viewer.map_pin.is_none());
+        assert!(viewer.observer.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let preview_texture = loop {
+            let _ = frame(&mut viewer, vec![], vec![]);
+            if let Some((0, Some(texture))) = &viewer.photos.preview {
+                break texture.id();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "拡大表示の読み込みが完了しない"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let splitter_id = egui::Id::new("photo-list-splitter");
+        let splitter = ctx
+            .read_response(splitter_id)
+            .expect("写真一覧のスプリッターがない");
+        let output = frame(&mut viewer, vec![], vec![]);
+        let preview_bounds = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect
+                        .brush
+                        .as_ref()
+                        .is_some_and(|brush| brush.fill_texture_id == preview_texture) =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("拡大表示の画像がない");
+        for label in ["座標 35.500000, 138.250000", "高度 -125.0 m"] {
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label && text.visual_bounding_rect().bottom() < preview_bounds.top())
+            }), "{label} が拡大写真の上にない");
+        }
+        assert!(
+            preview_bounds.top() >= splitter.rect.bottom()
+                && preview_bounds.width() > 56.
+                && preview_bounds.center().x > 900.,
+            "{preview_bounds:?}, {:?}",
+            splitter.rect
+        );
+        let position = splitter.rect.center();
+        let _ = frame(
+            &mut viewer,
+            vec![],
+            vec![egui::Event::PointerMoved(position)],
+        );
+        let _ = frame(
+            &mut viewer,
+            vec![],
+            vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let end = position + egui::vec2(0., 70.);
+        let _ = frame(&mut viewer, vec![], vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(
+            &mut viewer,
+            vec![],
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = frame(&mut viewer, vec![], vec![]);
+        let resized = ctx.read_response(splitter_id).unwrap().rect.center();
+        assert!(
+            (resized.y - end.y).abs() <= 1.,
+            "開始 {position:?}、終了 {end:?}、表示 {resized:?}、高さ {:?}",
+            viewer.photos.list_height
+        );
+
+        for (terrain_visible, expected) in [(false, 0.), (true, -125.)] {
+            let projected_height = std::cell::Cell::new(None);
+            let _ = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                viewer.photos.paint_pins(
+                    &painter,
+                    painter.clip_rect(),
+                    None,
+                    terrain_visible,
+                    |_, height| {
+                        projected_height.set(Some(height));
+                        None
+                    },
+                );
+            });
+            assert_eq!(projected_height.get(), Some(expected));
+        }
+        let _ = frame(&mut viewer, vec![], vec![]);
+        let output = frame(&mut viewer, vec![], vec![]);
+        let action = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                (text.galley.text() == "撮影地点から見る")
+                    .then(|| text.visual_bounding_rect().center())
+            })
+            .expect("景色モードへ切り替えるボタンがない");
+        let _ = frame(&mut viewer, vec![], vec![egui::Event::PointerMoved(action)]);
+        for pressed in [true, false] {
+            let _ = frame(
+                &mut viewer,
+                vec![],
+                vec![egui::Event::PointerButton {
+                    pos: action,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        let observer = viewer.observer.expect("景色モードに切り替わらない");
+        assert_eq!(observer.world, crate::points::project(35.5, 138.25));
+        Ok(())
+    }
+}
