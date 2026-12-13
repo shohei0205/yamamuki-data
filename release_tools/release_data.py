@@ -244,9 +244,10 @@ def update_latest(directory, manifest, channel="stable", *, dataset=None):
                    "\nPages の配置結果は後続のステップで確認してください。\n")
 
 
-def write_site(catalog, histories):
+def write_site(catalog, histories, *, destination=None):
     """公開・削除で共通のサイト一式を生成する。"""
-    destination = Path(os.environ.get("PAGES_DIRECTORY", ROOT / "build/pages"))
+    if destination is None:
+        destination = Path(os.environ.get("PAGES_DIRECTORY", ROOT / "build/pages"))
     if destination.exists():
         raise ValueError("Pages の出力先が既にあります。空の出力先を指定してください")
     destination.mkdir(parents=True)

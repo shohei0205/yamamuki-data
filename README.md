@@ -33,12 +33,15 @@ LICENSES/          Release に添付するライセンスの本文
 
 ## データの配布
 
+- [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)（データの種類・公開状態で絞り込み）
 - [正式版の Release 一覧](https://github.com/shohei0205/yamamuki-data/releases?q=draft%3Afalse+prerelease%3Afalse)
 - [下書き Release の一覧](https://github.com/shohei0205/yamamuki-data/releases?q=draft%3Atrue)（リポジトリへの書き込み権限が必要）
 
 ### 配布の方針
 
 生成したデータは [GitHub Releases](https://github.com/shohei0205/yamamuki-data/releases) に置く。元データとデータ本体は原則として git に含めない。国土地理院版は補足適用前の地点 JSON と出典要約 JSON をコミットし、Action で補足を適用して Release を作る。正式公開後の `manifest.json` は GitHub Pages に掲載する。
+
+リリース一覧には、GitHub Actions が認証なしで取得した正式版と試用版を載せる。ブラウザは GitHub Pages 上の静的ファイルを読み込む。GitHub 上でリリースを公開・編集・削除したときや、試用公開の Action が成功したときに一覧を更新する。正式公開の Action は、その実行内で一覧も更新する。下書きは GitHub の下書き Release 一覧で確認できる。
 
 OSM 山頂・国土地理院山頂の生成 Action は、タグを付けた下書きに配布ファイルを保存する。同じ Release を Pre-release として試用公開し、アプリで確認したあとに正式公開する。利用する側で Release の版を選び、その Release に添付された manifest の URL を固定して取得する。アプリが読んでいる版のデータが消えないよう、一般公開した Pre-release・正式版とその添付ファイルは保持する。生成 Action の Draft には整理用マーカーを付ける。マーカー付き Draft は、作成から 7 日以上経つと週 1 回の整理対象になる。
 
