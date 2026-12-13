@@ -14,6 +14,7 @@ mod map;
 mod markers;
 mod operation_recording;
 mod performance;
+mod photos;
 mod point_detail;
 mod point_list;
 mod points;
@@ -158,6 +159,7 @@ enum SettingsSection {
 }
 
 struct Viewer {
+    photos: photos::List,
     settings_open: bool,
     vsync: bool,
     running_vsync: bool,
@@ -181,7 +183,7 @@ struct Viewer {
     pin_height_job: Option<([f64; 2], mpsc::Receiver<Result<f64>>)>,
     map_pin_elevation: Option<([f64; 2], f64)>,
     map_hit_job: Option<mpsc::Receiver<Result<Option<yamamuki_terrain_view::Hit>>>>,
-    pin_observer_pending: bool,
+    pin_observer_pending_yaw: Option<f64>,
     show_point_names: bool,
     observer_height_job: Option<(
         [f64; 2],
@@ -560,6 +562,7 @@ impl Viewer {
         appearance::install(ctx);
         install_japanese_font(ctx);
         let mut viewer = Self {
+            photos: photos::List::default(),
             settings_open: false,
             vsync: graphics_settings::load(),
             running_vsync: graphics_settings::load(),
@@ -583,7 +586,7 @@ impl Viewer {
             pin_height_job: None,
             map_pin_elevation: None,
             map_hit_job: None,
-            pin_observer_pending: false,
+            pin_observer_pending_yaw: None,
             show_point_names: false,
             observer_height_job: None,
             terrain: None,
@@ -1203,7 +1206,7 @@ impl Viewer {
     fn select_map_pin(&mut self, ctx: &egui::Context, world: Option<[f64; 2]>) {
         self.map_pin = world;
         self.map_pin_elevation = None;
-        self.pin_observer_pending = false;
+        self.pin_observer_pending_yaw = None;
         self.pin_height_job = world.and_then(|world| {
             self.terrain
                 .as_ref()
@@ -1211,15 +1214,19 @@ impl Viewer {
                 .map(|terrain| (world, terrain.request_elevation(ctx, world)))
         });
     }
-    fn enter_pin_observer(&mut self, ctx: &egui::Context) {
+    fn enter_pin_observer(&mut self, ctx: &egui::Context, direction: Option<f64>) {
         let Some(world) = self.map_pin else {
             return;
         };
+        // Exif は北から時計回り。カメラの yaw は視線と逆向きの軸を回す。
+        let yaw = direction.map_or(self.view.orientation.angles().0, |degrees| {
+            -degrees.to_radians()
+        });
         if self.terrain.is_some() && self.show_terrain {
             if let Some((_, height)) = self.map_pin_elevation.filter(|(p, _)| *p == world) {
-                self.enter_observer_at(world, height, true);
+                self.enter_observer_at(world, height, true, Some(yaw));
             } else {
-                self.pin_observer_pending = true;
+                self.pin_observer_pending_yaw = Some(yaw);
                 if self.pin_height_job.is_none() {
                     self.pin_height_job = Some((
                         world,
@@ -1228,7 +1235,7 @@ impl Viewer {
                 }
             }
         } else {
-            self.enter_observer_at(world, 0., true);
+            self.enter_observer_at(world, 0., true, Some(yaw));
         }
     }
     fn receive_pin_elevation(&mut self) {
@@ -1242,13 +1249,12 @@ impl Viewer {
                 match reply {
                     Ok(height) => {
                         self.map_pin_elevation = Some((world, height));
-                        if self.pin_observer_pending {
-                            self.pin_observer_pending = false;
-                            self.enter_observer_at(world, height, true);
+                        if let Some(yaw) = self.pin_observer_pending_yaw.take() {
+                            self.enter_observer_at(world, height, true, Some(yaw));
                         }
                     }
                     Err(error) => {
-                        self.pin_observer_pending = false;
+                        self.pin_observer_pending_yaw = None;
                         self.error = Some(format!("選択座標の標高を取得できません: {error:#}"));
                     }
                 }
@@ -1269,9 +1275,9 @@ impl Viewer {
         else {
             return;
         };
-        self.enter_observer_at(world, elevation, false);
+        self.enter_observer_at(world, elevation, false, None);
     }
-    fn enter_observer_at(&mut self, world: [f64; 2], elevation: f64, from_pin: bool) {
+    fn enter_observer_at(&mut self, world: [f64; 2], elevation: f64, from_pin: bool, yaw: Option<f64>) {
         let terrain = self.terrain.as_ref().filter(|_| self.show_terrain);
         self.observer = Some(Observer {
             from_pin,
@@ -1289,7 +1295,7 @@ impl Viewer {
             world,
             elevation,
             eye_offset: 2.,
-            yaw: self.view.orientation.angles().0,
+            yaw: yaw.unwrap_or_else(|| self.view.orientation.angles().0),
             pitch: 0.,
             fov: 45f64.to_radians(),
             saved_view: self.view,
@@ -2110,8 +2116,14 @@ impl eframe::App for Viewer {
                 _ => self.location_job = None,
             }
         }
+        let (photo_paths, data_paths): (Vec<_>, Vec<_>) = ctx.input(|i| {
+            i.raw.dropped_files.iter().filter_map(|file| file.path.clone())
+                .partition(|path| photos::recognizes(path))
+        });
+        self.photos.add(ctx, photo_paths);
+        self.photos.receive(ctx);
         if self.loading.is_none() && self.loading_surface.is_none() && self.coarse_download_prompt.is_none()
-            && let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+            && let Some(path) = data_paths.into_iter().next()
         {
             self.open(ctx, path);
             self.loading_from_drop = true;
@@ -2140,6 +2152,13 @@ impl eframe::App for Viewer {
                     );
                     ui.label(egui::RichText::new("データビューワ").color(appearance::MUTED));
                     ui.separator();
+                    if ui.button("写真を開く").clicked()
+                        && let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("写真", photos::EXTENSIONS)
+                            .pick_files()
+                    {
+                        self.photos.add(ctx, paths);
+                    }
                     if ui
                         .add_enabled(
                             self.loading_surface.is_none(),
@@ -2305,11 +2324,28 @@ impl eframe::App for Viewer {
                     );
                 });
             });
+        if self.photos.is_visible() {
+            let selected = egui::SidePanel::right("photos-panel")
+                .resizable(true)
+                .default_width(516.)
+                .min_width(240.)
+                .frame(appearance::panel(appearance::PAPER, 12, 10))
+                .show(ctx, |ui| {
+                    ui.expand_to_include_rect(ui.available_rect_before_wrap());
+                    self.photos.show(ui)
+                })
+                .inner;
+            if let Some([latitude, longitude]) = selected {
+                self.leave_observer();
+                self.view.center = points::project(latitude, longitude);
+                ctx.request_repaint();
+            }
+        }
         let has_points = self.points.is_some();
-        let (panel_id, default_width, max_width) = if has_points {
-            ("points-list", 510., 1000.)
+        let (panel_id, default_width) = if has_points {
+            ("points-list", 510.)
         } else {
-            ("layers-list", 370., 600.)
+            ("layers-list", 370.)
         };
         let mut close_points = false;
         let mut close_terrain = false;
@@ -2317,7 +2353,7 @@ impl eframe::App for Viewer {
         egui::SidePanel::left(panel_id)
             .resizable(true)
             .default_width(default_width)
-            .width_range(240. ..=max_width)
+            .min_width(240.)
             .frame(appearance::panel(appearance::PAPER, 12, 10))
             .show(ctx, |ui| {
                 const MIN_LAYER_HEIGHT: f32 = 52.;
@@ -2681,9 +2717,12 @@ impl eframe::App for Viewer {
                             points.point(index).elevation_m.is_some_and(f64::is_finite)
                         });
                 let coordinate_available = self.map_pin.is_some() && self.pin_height_job.is_none();
+                let photo_world = self.photos.selected_coordinates()
+                    .map(|[latitude, longitude]| points::project(latitude, longitude));
                 let view_actions = (self.observer.is_some()
                     || point_available
-                    || coordinate_available)
+                    || coordinate_available
+                    || photo_world.is_some())
                     .then(|| {
                         egui::Area::new(ui.id().with("map-view-actions"))
                             .order(egui::Order::Foreground)
@@ -2699,14 +2738,19 @@ impl eframe::App for Viewer {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if self.observer.is_some() {
-                                            (false, false, ui.button("俯瞰視点に戻る").clicked())
+                                            (false, false, false, ui.button("俯瞰視点に戻る").clicked())
                                         } else {
                                             let point = point_available
                                                 && ui.button("選択地点から見る").clicked();
                                             let coordinate = self.map_pin.is_some()
                                                 && self.pin_height_job.is_none()
                                                 && ui.button("選択座標から見る").clicked();
-                                            (point, coordinate, false)
+                                            let photo = photo_world.is_some()
+                                                && ui.add_enabled(
+                                                    self.pin_observer_pending_yaw.is_none(),
+                                                    egui::Button::new("撮影地点から見る"),
+                                                ).clicked();
+                                            (point, coordinate, photo, false)
                                         }
                                     },
                                 )
@@ -2961,12 +3005,24 @@ impl eframe::App for Viewer {
                     })
                 });
                 let markers_started = std::time::Instant::now();
-                let marker_picked =
-                    self.paint_markers(&painter, rect, marker_pointer, click_position.is_some());
+                let terrain_visible = self.show_terrain && self.terrain.is_some();
+                let photo_picked = self.photos.paint_pins(&painter, rect, click_position, terrain_visible, |world, height| {
+                    match &coverage_projection {
+                        Some(projection) => projection.screen_with_scale(rect, world, height),
+                        None => Some((self.view.screen(rect, world), self.view.scale())),
+                    }
+                });
+                let marker_picked = self.paint_markers(
+                    &painter, rect, marker_pointer.filter(|_| !photo_picked),
+                    click_position.is_some() && !photo_picked,
+                );
                 self.frame_timings.markers_ms = markers_started.elapsed().as_secs_f64()*1000.;
                 if let Some(position) = click_position {
                     self.map_hit_job = None;
-                    if marker_picked {
+                    if photo_picked || marker_picked {
+                        if photo_picked {
+                            self.marker_popup = false;
+                        }
                         self.select_map_pin(ctx, None);
                     } else if self.active_terrain().is_some() {
                         self.select_map_pin(ctx, None);
@@ -3191,12 +3247,15 @@ impl eframe::App for Viewer {
                             });
                     }
                 }
-                let (from_point, from_coordinate, return_to_overview) =
-                    view_actions.map_or((false, false, false), |actions| actions.inner);
+                let (from_point, from_coordinate, from_photo, return_to_overview) =
+                    view_actions.map_or((false, false, false, false), |actions| actions.inner);
                 if from_point {
                     self.enter_observer();
                 } else if from_coordinate {
-                    self.enter_pin_observer(ctx);
+                    self.enter_pin_observer(ctx, None);
+                } else if let (true, Some(world)) = (from_photo, photo_world) {
+                    self.select_map_pin(ctx, Some(world));
+                    self.enter_pin_observer(ctx, self.photos.selected_true_direction());
                 } else if return_to_overview {
                     self.leave_observer();
                 }
@@ -3669,7 +3728,7 @@ mod tests {
         let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
         for shown in [false, true] {
             viewer.show_terrain = shown;
-            viewer.enter_observer_at([0.8, 0.4], 3776., false);
+            viewer.enter_observer_at([0.8, 0.4], 3776., false, None);
             let observer = viewer
                 .observer
                 .as_ref()
@@ -3700,12 +3759,33 @@ mod tests {
         assert_eq!(observer_height(140., Some(200.), true, 3.), 203.);
     }
     #[test]
+    fn photo_observer_uses_the_recorded_direction_with_or_without_an_elevation_reply() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
+        let world = [0.8, 0.4];
+        viewer.map_pin = Some(world);
+        viewer.enter_pin_observer(&ctx, Some(90.));
+        let east = -std::f64::consts::FRAC_PI_2;
+        assert_eq!(viewer.observer.as_ref().unwrap().yaw, east);
+
+        viewer.leave_observer();
+        viewer.map_pin = Some(world);
+        viewer.pin_observer_pending_yaw = Some(east);
+        let (send, receive) = mpsc::channel();
+        viewer.pin_height_job = Some((world, receive));
+        send.send(Ok(500.)).unwrap();
+        viewer.receive_pin_elevation();
+        let observer = viewer.observer.as_ref().unwrap();
+        assert_eq!(observer.yaw, east);
+        assert_eq!(observer.elevation, 500.);
+    }
+    #[test]
     fn coordinate_observer_can_start_with_no_terrain() {
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
         let world = [0.8, 0.4];
         viewer.map_pin = Some(world);
-        viewer.enter_pin_observer(&ctx);
+        viewer.enter_pin_observer(&ctx, None);
         let observer = viewer.observer.as_ref().unwrap();
         assert!(observer.from_pin);
         assert_eq!(observer.world, world);

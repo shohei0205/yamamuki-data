@@ -1754,6 +1754,31 @@ impl Projection {
             .may_be_visible(bounds.map(|v| v * shared_data::WORLD))
     }
     pub fn screen(&self, rect: egui::Rect, world: [f64; 2], height: f64) -> Option<egui::Pos2> {
+        self.projected(rect, world, height).map(|(screen, _)| screen)
+    }
+    /// 投影位置と、その奥行きでの地図座標 1 単位あたりの画面上の長さ。
+    pub fn screen_with_scale(
+        &self,
+        rect: egui::Rect,
+        world: [f64; 2],
+        height: f64,
+    ) -> Option<(egui::Pos2, f64)> {
+        let (screen, pixels_per_meter) = self.projected(rect, world, height)?;
+        let meters_per_unit = if self.camera.globe {
+            globe::latitude(world[1] * shared_data::WORLD).cos()
+                * (1. + height / globe::RADIUS)
+                * shared_data::WORLD
+        } else {
+            self.camera.scale() * shared_data::WORLD
+        };
+        Some((screen, pixels_per_meter * meters_per_unit))
+    }
+    fn projected(
+        &self,
+        rect: egui::Rect,
+        world: [f64; 2],
+        height: f64,
+    ) -> Option<(egui::Pos2, f64)> {
         let c = &self.camera;
         let back = c.back();
         let right = glam::DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
@@ -1782,9 +1807,12 @@ impl Projection {
             return None;
         }
         let scale = rect.height() as f64 / (2. * c.tan_half_fov() * depth);
-        Some(egui::pos2(
-            rect.center().x + (d.dot(right) * scale) as f32,
-            rect.center().y - (d.dot(up) * scale) as f32,
+        Some((
+            egui::pos2(
+                rect.center().x + (d.dot(right) * scale) as f32,
+                rect.center().y - (d.dot(up) * scale) as f32,
+            ),
+            scale,
         ))
     }
     /// 地理的な境界を球面と透視投影に沿う短い線分へ分ける。
@@ -3643,6 +3671,27 @@ mod wire_menu_tests {
 #[cfg(test)]
 mod remembered_scene_tests {
     use super::*;
+    #[test]
+    fn scale_at_a_projected_pin_keeps_an_eastward_arrow_the_same_size() {
+        let center = selection::lonlat(139., 35.);
+        let world = center.map(|v| v / shared_data::WORLD);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        for distance in [1000., 10000.] {
+            let projection = Projection {
+                camera: selection::Camera {
+                    center,
+                    height: 0.,
+                    distance,
+                    pitch: 0.7,
+                    globe: true,
+                    ..Default::default()
+                },
+            };
+            let (anchor, scale) = projection.screen_with_scale(rect, world, 0.).unwrap();
+            let tip = projection.screen(rect, [world[0] + 72. / scale, world[1]], 0.).unwrap();
+            assert!((tip.distance(anchor) - 72.).abs() < 0.1);
+        }
+    }
     #[test]
     fn orbit_cache_direction_uses_target_instead_of_moving_eye() {
         let a = selection::Camera {
