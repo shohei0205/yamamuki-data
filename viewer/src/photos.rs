@@ -21,6 +21,8 @@ pub fn recognizes(path: &Path) -> bool {
 struct Location {
     coordinates: Option<[f64; 2]>,
     altitude: Option<f64>,
+    direction: Option<f64>,
+    direction_magnetic: bool,
 }
 
 impl Location {
@@ -35,6 +37,49 @@ impl Location {
         self.altitude
             .map_or_else(|| "—".into(), |height| format!("{height:.1} m"))
     }
+
+    fn direction_text(&self) -> String {
+        self.direction.map_or_else(
+            || "—".into(),
+            |degrees| {
+                let north = if self.direction_magnetic { "磁北" } else { "真北" };
+                format!("{degrees:.1}°（{north}）")
+            },
+        )
+    }
+
+    fn true_direction(&self) -> Option<f64> {
+        let direction = self.direction?;
+        if !self.direction_magnetic {
+            return Some(direction);
+        }
+        let [latitude, longitude] = self.coordinates?;
+        let declination = west_declination(latitude, longitude)?;
+        Some((direction - declination).rem_euclid(360.))
+    }
+}
+
+// 国土地理院の磁気図 2020.0 年値。日本周辺の近似式で、西偏を正とする。
+fn west_declination(latitude: f64, longitude: f64) -> Option<f64> {
+    if !(20. ..=50.).contains(&latitude) || !(120. ..=154.).contains(&longitude) {
+        return None;
+    }
+    let lat = latitude - 37.;
+    let lon = longitude - 138.;
+    let minutes = 15.822 + 18.462 * lat - 7.726 * lon + 0.007 * lat * lat
+        - 0.007 * lat * lon
+        - 0.655 * lon * lon;
+    Some(8. + minutes / 60.)
+}
+
+fn arrow_points(origin: [f64; 2], direction: f64, length: f64) -> [[f64; 2]; 3] {
+    let (east, north) = direction.to_radians().sin_cos();
+    [(1., 0.), (0.72, -0.15), (0.72, 0.15)].map(|(forward, side)| {
+        [
+            (origin[0] + length * (forward * east + side * north)).rem_euclid(1.),
+            (origin[1] + length * (-forward * north + side * east)).clamp(0., 1.),
+        ]
+    })
 }
 
 fn gps(bytes: &[u8]) -> Option<Location> {
@@ -111,9 +156,15 @@ fn gps(bytes: &[u8]) -> Option<Location> {
             height
         }
     });
+    let reference = entry(directory, 16, 2, 2).and_then(|offset| bytes.get(offset));
+    let direction = value_offset(17, 1).and_then(rational).filter(|degrees| {
+        (0. ..360.).contains(degrees) && matches!(reference, None | Some(b'T' | b'M'))
+    });
     Some(Location {
         coordinates,
         altitude,
+        direction,
+        direction_magnetic: direction.is_some() && reference == Some(&b'M'),
     })
 }
 
@@ -231,13 +282,18 @@ impl List {
             .and_then(|index| self.photos[index].location.coordinates)
     }
 
+    pub fn selected_true_direction(&self) -> Option<f64> {
+        self.selected
+            .and_then(|index| self.photos[index].location.true_direction())
+    }
+
     pub fn paint_pins(
         &mut self,
         painter: &egui::Painter,
         rect: egui::Rect,
         click: Option<egui::Pos2>,
         terrain_visible: bool,
-        project: impl Fn([f64; 2], f64) -> Option<egui::Pos2>,
+        project: impl Fn([f64; 2], f64) -> Option<(egui::Pos2, f64)>,
     ) -> bool {
         let painter = painter.with_clip_rect(rect);
         let mut picked = None;
@@ -253,12 +309,15 @@ impl List {
             } else {
                 0.
             };
-            let Some(anchor) = photo
-                .location
-                .coordinates
-                .and_then(|coordinates| project(coordinates, height))
-                .filter(|position| rect.contains(*position))
-            else {
+            let Some(coordinates) = photo.location.coordinates else {
+                continue;
+            };
+            let world = crate::points::project(coordinates[0], coordinates[1]);
+            let projected = project(world, height).map(|(anchor, scale)| (anchor, scale, height)).or_else(|| {
+                // 海面下で投影できないピンは、矢印も標高 0 m にそろえる。
+                (height < 0.).then(|| project(world, 0.)).flatten().map(|(anchor, scale)| (anchor, scale, 0.))
+            });
+            let Some((anchor, scale, height)) = projected.filter(|(anchor, _, _)| rect.contains(*anchor)) else {
                 continue;
             };
             let selected = Some(index) == self.selected;
@@ -267,6 +326,25 @@ impl List {
             } else {
                 crate::appearance::INK
             };
+            if selected && let Some(direction) = photo.location.true_direction() {
+                let [tip, left, right] = arrow_points(world, direction, 72. / scale)
+                    .map(|point| project(point, height).map(|(position, _)| position));
+                if let Some(tip) = tip {
+                    let segments = [
+                        Some([anchor, tip]),
+                        left.map(|left| [left, tip]),
+                        right.map(|right| [right, tip]),
+                    ];
+                    for stroke in [
+                        egui::Stroke::new(6_f32, crate::appearance::PAPER),
+                        egui::Stroke::new(3_f32, color),
+                    ] {
+                        for segment in segments.into_iter().flatten() {
+                            painter.line_segment(segment, stroke);
+                        }
+                    }
+                }
+            }
             let Some(thumbnail) = &photo.thumbnail else {
                 painter.circle(
                     anchor,
@@ -420,6 +498,7 @@ impl List {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("座標 {}", location.coordinates_text()));
             ui.label(format!("高度 {}", location.altitude_text()));
+            ui.label(format!("方角 {}", location.direction_text()));
         });
         ui.centered_and_justified(|ui| {
             let preview = self
@@ -446,7 +525,7 @@ impl List {
         egui::ScrollArea::horizontal()
             .id_salt("photo-columns")
             .show(ui, |ui| {
-                ui.set_min_width(380.);
+                ui.set_min_width(490.);
                 egui_extras::TableBuilder::new(ui)
                     .id_salt("photos")
                     .striped(true)
@@ -458,9 +537,10 @@ impl List {
                     .column(egui_extras::Column::remainder().at_least(60.).clip(true))
                     .column(egui_extras::Column::initial(154.).clip(true))
                     .column(egui_extras::Column::initial(68.).clip(true))
+                    .column(egui_extras::Column::initial(104.).clip(true))
                     .resizable(true)
                     .header(24., |mut header| {
-                        for title in ["サムネイル", "ファイル名", "座標", "高度"] {
+                        for title in ["サムネイル", "ファイル名", "座標", "高度", "方角"] {
                             header.col(|ui| {
                                 ui.label(title);
                             });
@@ -500,6 +580,11 @@ impl List {
                                         .selectable(false),
                                 );
                             });
+                            row.col(|ui| {
+                                let direction = photo.location.direction_text();
+                                ui.add(egui::Label::new(&direction).truncate().selectable(false))
+                                    .on_hover_text(direction);
+                            });
                             if row.response().clicked() {
                                 self.selected = Some(index);
                                 next = photo.location.coordinates;
@@ -522,7 +607,7 @@ mod tests {
 
     // GPS 情報を持つ最小限の TIFF を用意する。
     fn exif(little: bool) -> Vec<u8> {
-        let mut bytes = vec![0; 170];
+        let mut bytes = vec![0; 202];
         let u16 = |value: u16| {
             if little {
                 value.to_le_bytes()
@@ -541,23 +626,25 @@ mod tests {
         bytes[2..4].copy_from_slice(&u16(42));
         bytes[4..8].copy_from_slice(&u32(8));
         bytes[8..10].copy_from_slice(&u16(1));
-        bytes[26..28].copy_from_slice(&u16(6));
+        bytes[26..28].copy_from_slice(&u16(8));
         for (offset, tag, kind, count, value) in [
             (10, 0x8825, 4, 1, u32(26)),
             (28, 1, 2, 2, *b"N\0\0\0"),
-            (40, 2, 5, 3, u32(114)),
+            (40, 2, 5, 3, u32(138)),
             (52, 3, 2, 2, *b"E\0\0\0"),
-            (64, 4, 5, 3, u32(138)),
+            (64, 4, 5, 3, u32(162)),
             (76, 5, 1, 1, [1, 0, 0, 0]),
-            (88, 6, 5, 1, u32(162)),
+            (88, 6, 5, 1, u32(186)),
+            (100, 16, 2, 2, *b"T\0\0\0"),
+            (112, 17, 5, 1, u32(194)),
         ] {
             bytes[offset..offset + 2].copy_from_slice(&u16(tag));
             bytes[offset + 2..offset + 4].copy_from_slice(&u16(kind));
             bytes[offset + 4..offset + 8].copy_from_slice(&u32(count));
             bytes[offset + 8..offset + 12].copy_from_slice(&value);
         }
-        for (index, value) in [35, 30, 0, 138, 15, 0, 125].into_iter().enumerate() {
-            let offset = 114 + index * 8;
+        for (index, value) in [35, 30, 0, 138, 15, 0, 125, 95].into_iter().enumerate() {
+            let offset = 138 + index * 8;
             bytes[offset..offset + 4].copy_from_slice(&u32(value));
             bytes[offset + 4..offset + 8].copy_from_slice(&u32(1));
         }
@@ -572,11 +659,43 @@ mod tests {
                 gps(&bytes),
                 Some(Location {
                     coordinates: Some([35.5, 138.25]),
-                    altitude: Some(-125.)
+                    altitude: Some(-125.),
+                    direction: Some(95.),
+                    direction_magnetic: false,
                 })
             );
-            assert_eq!(gps(&bytes[..100]), Some(Location::default()));
+            assert_eq!(gps(&bytes[..124]), Some(Location::default()));
+            assert_eq!(gps(&bytes[..194]).unwrap().direction, None);
+            let mut magnetic = bytes;
+            magnetic[108] = b'M';
+            assert_eq!(gps(&magnetic).unwrap().direction_text(), "95.0°（磁北）");
         }
+    }
+
+    #[test]
+    fn magnetic_photo_heading_uses_the_embedded_japanese_declination() {
+        let mut location = Location {
+            coordinates: Some([35.68, 139.70]),
+            direction: Some(3.),
+            direction_magnetic: true,
+            ..Default::default()
+        };
+        // 国土地理院の東京の計算例は西偏 7 度 36.5 分。
+        assert!((location.true_direction().unwrap() - (356. - 36.5 / 60.)).abs() < 0.001);
+        location.coordinates = Some([51.5, 0.]);
+        assert_eq!(location.true_direction(), None);
+        location.direction_magnetic = false;
+        assert_eq!(location.true_direction(), Some(3.));
+    }
+
+    #[test]
+    fn photo_arrow_axis_and_head_follow_the_map_bearing() {
+        let origin = [0.5, 0.5];
+        let north = arrow_points(origin, 0., 0.1);
+        assert_eq!(north[0], [0.5, 0.4]);
+        assert!(north[1][0] < 0.5 && north[2][0] > 0.5);
+        let east = arrow_points(origin, 90., 0.1);
+        assert_eq!(east[0], [0.6, 0.5]);
     }
 
     #[test]
@@ -667,6 +786,14 @@ mod tests {
         );
         assert_eq!(viewer.view.center, start);
         let output = frame(&mut viewer, vec![], vec![]);
+        for label in ["方角", "95.0°（真北）"] {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+                }),
+                "{label} が写真一覧にない"
+            );
+        }
         let thumbnail_bounds = |index: usize| {
             let texture = viewer.photos.photos[index].thumbnail.as_ref().unwrap().id();
             output
@@ -724,7 +851,7 @@ mod tests {
         }
         assert_eq!(viewer.photos.selected, Some(1));
         let output = frame(&mut viewer, vec![], vec![]);
-        for label in ["座標 —", "高度 —"] {
+        for label in ["座標 —", "高度 —", "方角 —"] {
             assert!(
                 output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
@@ -812,7 +939,7 @@ mod tests {
                 _ => None,
             })
             .expect("拡大表示の画像がない");
-        for label in ["座標 35.500000, 138.250000", "高度 -125.0 m"] {
+        for label in ["座標 35.500000, 138.250000", "高度 -125.0 m", "方角 95.0°（真北）"] {
             assert!(output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text)
                     if text.galley.text() == label && text.visual_bounding_rect().bottom() < preview_bounds.top())
@@ -861,8 +988,12 @@ mod tests {
             viewer.photos.list_height
         );
 
-        for (terrain_visible, expected) in [(false, 0.), (true, -125.)] {
-            let projected_height = std::cell::Cell::new(None);
+        for (terrain_visible, hide_below_sea, expected) in [
+            (false, false, vec![0.; 4]),
+            (true, false, vec![-125.; 4]),
+            (true, true, vec![-125., 0., 0., 0., 0.]),
+        ] {
+            let heights = std::cell::RefCell::new(Vec::new());
             let _ = ctx.run(Default::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 viewer.photos.paint_pins(
@@ -871,12 +1002,12 @@ mod tests {
                     None,
                     terrain_visible,
                     |_, height| {
-                        projected_height.set(Some(height));
-                        None
+                        heights.borrow_mut().push(height);
+                        (!hide_below_sea || height >= 0.).then_some((egui::pos2(50., 50.), 1000.))
                     },
                 );
             });
-            assert_eq!(projected_height.get(), Some(expected));
+            assert_eq!(heights.into_inner(), expected);
         }
         let _ = frame(&mut viewer, vec![], vec![]);
         let output = frame(&mut viewer, vec![], vec![]);
