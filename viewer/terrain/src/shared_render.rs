@@ -24,6 +24,7 @@ struct View {
     earth: [f32; 4],
     eye: [f32; 4],
     frame: [f32; 4],
+    surface_eye: [f32; 4],
 }
 struct SourceBuffers {
     sections: Vec<wgpu::Buffer>,
@@ -231,6 +232,7 @@ impl LandcoverGpu {
 #[derive(Clone)]
 struct PreviousMeshPipelines {
     compute: wgpu::ComputePipeline,
+    camera_ground: wgpu::ComputePipeline,
     read_layout: wgpu::BindGroupLayout,
     write_layout: wgpu::BindGroupLayout,
 }
@@ -242,7 +244,7 @@ impl PreviousMeshPipelines {
     ) -> Self {
         let read_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("旧描画格子の読取"),
-            entries: &[storage_layout(0)],
+            entries: &[storage_layout(0), storage_layout(2)],
         });
         let mut output = storage_layout(0);
         output.visibility = wgpu::ShaderStages::COMPUTE;
@@ -253,9 +255,13 @@ impl PreviousMeshPipelines {
         };
         let mut tasks = storage_layout(1);
         tasks.visibility = wgpu::ShaderStages::COMPUTE;
+        let camera_ground_output = wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            ..output
+        };
         let write_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("旧描画格子の作成"),
-            entries: &[output, tasks],
+            entries: &[output, tasks, camera_ground_output],
         });
         let source = previous_mesh_shader_source();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -277,8 +283,17 @@ impl PreviousMeshPipelines {
                 cache: None,
             })
         });
+        let camera_ground = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("カメラと地表の位置関係"),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some("prepare_camera_ground"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         Self {
             compute,
+            camera_ground,
             read_layout,
             write_layout,
         }
@@ -322,13 +337,26 @@ impl PreviousMesh {
             contents: bytemuck::cast_slice(if jobs.is_empty() { &dummy } else { jobs }),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let camera_ground = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("カメラと足元の地表"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let ground_entry = wgpu::BindGroupEntry {
+            binding: 2,
+            resource: camera_ground.as_entire_binding(),
+        };
         let read = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("旧描画格子の参照"),
             layout: &pipelines.read_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: output.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: output.as_entire_binding(),
+                },
+                ground_entry.clone(),
+            ],
         });
         let write = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("旧描画格子の評価先"),
@@ -342,6 +370,7 @@ impl PreviousMesh {
                     binding: 1,
                     resource: tasks.as_entire_binding(),
                 },
+                ground_entry,
             ],
         });
         let groups = if available {
@@ -358,7 +387,7 @@ impl PreviousMesh {
             groups,
             stamp: None,
             available,
-            bytes: bytes + tasks.size(),
+            bytes: bytes + tasks.size() + camera_ground.size(),
         }
     }
 }
@@ -919,7 +948,7 @@ fn render_shader_source() -> String {
         source,
         include_str!("globe.wgsl"),
         include_str!("atmosphere.wgsl"),
-        "@group(2) @binding(0) var<storage,read> previousVertices:array<vec4<f32>>;"
+        "@group(2) @binding(0) var<storage,read> previousVertices:array<vec4<f32>>;\n@group(2) @binding(2) var<storage,read> cameraGround:f32;"
     )
 }
 // 通常表示では旧スナップショットの変形を使わない。分岐をGPUへ残すだけでも
@@ -1022,7 +1051,7 @@ impl Renderer {
                     let previous_mesh_layout =
                         d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                             label: Some("旧描画格子の読取"),
-                            entries: &[storage_layout(0)],
+                            entries: &[storage_layout(0), storage_layout(2)],
                         });
                     let previous_mesh_job = scope.spawn({
                         let d = d.clone();
@@ -1049,6 +1078,7 @@ impl Renderer {
                             buffers: &[],
                         },
                         primitive: wgpu::PrimitiveState {
+                            front_face: wgpu::FrontFace::Cw,
                             cull_mode: None,
                             ..Default::default()
                         },
@@ -1083,6 +1113,8 @@ impl Renderer {
                     let (pipeline, fast_pipeline, control) = std::thread::scope(|scope| {
                         let control = scope.spawn(|| {
                             let mut control_descriptor = descriptor.clone();
+                            // 制御点の三角形は描画格子と頂点の並びが逆になる。
+                            control_descriptor.primitive.front_face = wgpu::FrontFace::Ccw;
                             control_descriptor.vertex.entry_point = Some("control_vs");
                             control_descriptor.fragment.as_mut().unwrap().entry_point =
                                 Some("control_fs");
@@ -1919,10 +1951,14 @@ impl Renderer {
             0,
             self.state.device.limits().max_storage_buffer_binding_size,
         );
+        let [eye_x, eye_y, _] = camera.surface_eye();
         let tiles: Vec<_> = tiles
             .into_iter()
             .filter(|t| {
                 retain_offscreen
+                    || (!camera.observer
+                        && (t.origin[0]..=t.origin[0] + t.side).contains(&eye_x)
+                        && (t.origin[1]..=t.origin[1] + t.side).contains(&eye_y))
                     || camera
                         .visible_depth([
                             t.origin[0],
@@ -2191,7 +2227,7 @@ impl CallbackTrait for Frame {
                         f32::from(self.landcover_water_only)
                     },
                     f32::from(!self.landcover_bilinear),
-                    f32::from(self.direct.is_some() || camera.globe),
+                    f32::from(self.direct.is_some() || camera.globe || camera.surface_grid),
                 ],
             }),
         );
@@ -3106,6 +3142,17 @@ impl CallbackTrait for Frame {
         cache.pixels_per_point = self.size[0] as f32 / camera.viewport[0] as f32;
         queue.write_buffer(&cache.metadata, 0, bytemuck::cast_slice(&cache.records));
         let uniform_started = std::time::Instant::now();
+        let [eye_x, eye_y, eye_height] = camera.surface_eye();
+        let surface_eye = [
+            (eye_x - camera.center[0]) as f32,
+            (eye_y - camera.center[1]) as f32,
+            eye_height as f32,
+            if all.len() == 1 && all[0].key == (0, 0, 0) {
+                0.
+            } else {
+                camera.foot_lowering_radius_m.min(crate::selection::MAX_FOOT_LOWERING_RADIUS_M) as f32
+            },
+        ];
         for (i, tile) in all[..current].iter().enumerate() {
             // 地球背景・地点照会は先頭の共通視点を参照する。それ以外は実際に
             // 描画する面だけを更新し、視野外に保持した面へ毎フレーム転送しない。
@@ -3113,6 +3160,7 @@ impl CallbackTrait for Frame {
                 continue;
             }
             let u = View {
+                surface_eye,
                 earth: [
                     latitude.sin() as f32,
                     latitude.cos() as f32,
@@ -3136,7 +3184,9 @@ impl CallbackTrait for Frame {
                     (cache.camera[0] - camera.center[0]) as f32,
                     (cache.camera[1] - camera.center[1]) as f32,
                     scale,
-                    0.,
+                    camera
+                        .foot_lowering_depth_m
+                        .clamp(1, crate::selection::MAX_FOOT_LOWERING_DEPTH_M) as f32,
                 ],
                 settings: [
                     tile.side as f32,
@@ -3260,6 +3310,18 @@ impl CallbackTrait for Frame {
             );
             cache.previous_mesh.stamp = Some(previous_stamp);
         }
+        // 俯瞰で地中にいるかを1フレームにつき一度だけ判定する。
+        if !camera.observer && let Some(binding) = cache.bindings.first() {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("カメラと地表の位置関係"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.previous_mesh.camera_ground);
+            pass.set_bind_group(0, binding, &[]);
+            pass.set_bind_group(1, &self.landcover_group, &[]);
+            pass.set_bind_group(2, &cache.previous_mesh.write, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("全国地形"),
             color_attachments: &[
@@ -3343,7 +3405,7 @@ impl CallbackTrait for Frame {
         }
         drop(pass);
         let material_started = std::time::Instant::now();
-        if self.direct.is_some() || camera.globe {
+        if self.direct.is_some() || camera.globe || camera.surface_grid {
             let commands = self.direct.as_deref().unwrap_or(&[]);
             let render = if all.len() == 1 && all[0].key == (0, 0, 0) {
                 crate::direct_material::Renderer::render_flat
@@ -3714,6 +3776,7 @@ mod gpu_tests {
         });
         for amount in [0., 0.25, 0.5, 0.75, 1.] {
             let view = View {
+                surface_eye: [0.; 4],
                 earth: [0.; 4],
                 eye: [0.; 4],
                 frame: [0.; 4],
@@ -4513,6 +4576,7 @@ mod upload_roundtrip_tests {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default(), None))?;
         let view = View {
+            surface_eye: [0.; 4],
             earth: [0.; 4],
             eye: [0.; 4],
             frame: [0.; 4],
@@ -4775,7 +4839,7 @@ mod upload_roundtrip_tests {
         not(feature = "gpu-tests"),
         ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
     )]
-    fn coarse_background_cannot_cover_sky_above_loaded_fine_ground() -> anyhow::Result<()> {
+    fn terrain_depth_preserves_sky_and_hides_the_view_through_terrain() -> anyhow::Result<()> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
         else {
@@ -4796,10 +4860,24 @@ mod upload_roundtrip_tests {
         };
         let ctx = egui::Context::default();
         let mut renderer = Renderer::new(state.clone(), &ctx);
-        for lower_background in [false, true] {
+        for (lower_background, camera_height, observer, pitch, lowering_radius, lowering_depth) in [
+            (false, None, true, 0., 50, 5),
+            (true, None, true, 0.6, 50, 5),
+            (true, Some(1498.), true, -0.6, 50, 5),
+            (true, Some(1498.), false, -0.6, 50, 5),
+            (true, Some(1498.), true, 0.6, 50, 5),
+            (true, Some(1498.), false, 0.6, 50, 5),
+            (true, Some(1498.), true, 1.2, 50, 5),
+            (true, Some(1498.), true, 1.5, 50, 100),
+            (true, Some(1502.), true, 1.5, 50, 100),
+            (true, Some(1498.), true, 1.2, 0, 5),
+            (true, Some(1502.), false, 0.6, 50, 5),
+        ] {
             let fine = renderer.upload(
                 &Packet::constant_plane(
-                    if lower_background {
+                    if pitch > 1. {
+                        (20, 7220 * 128 + 64, 3200 * 128 + 64)
+                    } else if lower_background {
                         (13, 7220, 3200)
                     } else {
                         (6, 56, 25)
@@ -4824,18 +4902,25 @@ mod upload_roundtrip_tests {
                 [
                     fine.origin[0] + fine.side / 2.,
                     fine.origin[1]
-                        + if lower_background {
+                        + if camera_height == Some(1498.) && pitch == 0.6 {
+                            10.
+                        } else if lower_background && camera_height.is_none() {
                             fine.side + 1000.
                         } else {
                             fine.side / 2.
                         },
                 ],
-                if lower_background { 2000. } else { 1502. },
+                camera_height.unwrap_or(if lower_background { 2000. } else { 1502. }),
                 0.,
-                if lower_background { 0.6 } else { 0. },
+                pitch,
                 0.8,
                 [64., 64.],
             );
+            camera.observer = observer;
+            camera.foot_lowering_radius_m = lowering_radius;
+            camera.foot_lowering_depth_m = lowering_depth;
+            camera.globe = camera_height == Some(1498.) && pitch == 0.6;
+            camera.mesh_pixels = 0.6;
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64., 64.));
             for tin in [false, true] {
                 let callback = renderer.frame(
@@ -4933,7 +5018,35 @@ mod upload_roundtrip_tests {
                 receive.recv()?.map_err(|e| anyhow::anyhow!(e))?;
                 let range = buffer.slice(..).get_mapped_range();
                 let pixel = bytemuck::cast_slice::<u8, f32>(&range);
-                if lower_background {
+                if let Some(height) = camera_height {
+                    if height < 1500. && (!observer || pitch < 0.) {
+                        assert_eq!(
+                            pixel[67], 0.,
+                            "地形の裏側に地図を貼っている (TIN={tin}, 景色モード={observer})"
+                        );
+                    } else if pitch > 1. && lowering_radius == 0 {
+                        assert!(
+                            pixel[67].abs() < 11400.,
+                            "半径0mでも視点直下の変形した地形が描画されている: {}",
+                            pixel[67]
+                        );
+                    } else if pitch > 1. {
+                        assert!(
+                            (pixel[67] - (10000. + height as f32 - lowering_depth as f32)).abs() < 0.5,
+                            "景色モードの足元が視点より低くなっていない: {}",
+                            pixel[67]
+                        );
+                    } else if camera.globe {
+                        // 裏面が画面外にあっても、景色モードでは奥の球面が見える。
+                        assert_ne!(pixel[67], 0., "景色モードで地表が消えている (TIN={tin})");
+                    } else {
+                        assert!(
+                            (pixel[67] - 11500.).abs() < 0.1,
+                            "地形の標高が想定と異なる: {} (TIN={tin}, 景色モード={observer}, 視点標高={height}, 傾き={pitch})",
+                            pixel[67]
+                        );
+                    }
+                } else if lower_background {
                     assert!(
                         pixel[67] >= 10499.9 && pixel[67] <= 11500.1,
                         "詳細面の手前で低い背景まで消え、隙間になった: {} (TIN={tin})",
@@ -4943,7 +5056,7 @@ mod upload_roundtrip_tests {
                     assert_eq!(pixel[3], 0., "粗い背景が上空に描画されている: {pixel:?}");
                     assert!(
                         (pixel[67] - 11500.).abs() < 0.1,
-                        "細かい地面が消えている: {}",
+                        "細かい地面が消えている: {} (TIN={tin})",
                         pixel[67]
                     );
                 }

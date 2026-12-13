@@ -146,6 +146,9 @@ struct Observer {
     saved_height: f64,
 }
 
+const DEFAULT_OBSERVER_EYE_OFFSET: f64 = 2.;
+const DEFAULT_OBSERVER_FOV: f64 = std::f64::consts::FRAC_PI_4;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SettingsSection {
     #[default]
@@ -164,8 +167,11 @@ struct Viewer {
     vsync: bool,
     running_vsync: bool,
     haze: graphics_settings::Haze,
+    grid: graphics_settings::Grid,
     drag_anchor: Option<yamamuki_terrain_view::Hit>,
     drag_hit_job: Option<mpsc::Receiver<Result<Option<yamamuki_terrain_view::Hit>>>>,
+    drag_started_in_sky: bool,
+    drag_wait_delta: egui::Vec2,
     settings_section: SettingsSection,
     snapshot_frozen: bool,
     snapshot_canvas: Option<[f32; 2]>,
@@ -195,6 +201,9 @@ struct Viewer {
     terrain_capture: Option<PathBuf>,
     show_terrain: bool,
     terrain_info: Option<terrain_info::Info>,
+    terrain_display: yamamuki_terrain_view::DisplaySettings,
+    terrain_coverage_visibility: coverage::Visibility,
+    surface_coverage_defaults: coverage::Visibility,
     flat_terrain: Option<yamamuki_terrain_view::TerrainView>,
     flat_loading: Option<mpsc::Receiver<Result<yamamuki_terrain_view::TerrainView>>>,
     normal_window_size: egui::Vec2,
@@ -221,6 +230,8 @@ struct Viewer {
     points: Option<Arc<Points>>,
     show_point_markers: bool,
     point_coverage_visibility: coverage::Visibility,
+    observer_eye_offset: f64,
+    observer_fov: f64,
     coverage_fit: Option<[[f64; 2]; 2]>,
     client: reqwest::blocking::Client,
     boundaries: Arc<boundaries::BoundaryCache>,
@@ -261,17 +272,24 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn save_graphics_settings(&mut self) {
+        let settings = graphics_settings::Settings {
+            vsync: self.vsync,
+            haze: self.haze,
+            grid: self.grid,
+        };
+        if let Err(e) = settings.save() {
+            self.error = Some(format!("描画設定を保存できません: {e:#}"));
+        }
+    }
+
     fn reset_settings_section(&mut self) {
         match self.settings_section {
             SettingsSection::Graphics => {
                 self.vsync = false;
                 self.haze = graphics_settings::Haze::default();
-                if let Err(e) = graphics_settings::save_haze(self.haze) {
-                    self.error = Some(format!("描画設定を保存できません: {e:#}"));
-                }
-                if let Err(e) = graphics_settings::save(self.vsync) {
-                    self.error = Some(format!("描画設定を保存できません: {e:#}"));
-                }
+                self.grid = graphics_settings::Grid::default();
+                self.save_graphics_settings();
             }
             SettingsSection::OnlineMap => {
                 self.map_borders = false;
@@ -281,6 +299,7 @@ impl Viewer {
                 self.lod = map::Lod::default();
             }
             SettingsSection::Surface => {
+                self.surface_coverage_defaults = Default::default();
                 self.surface_borders = false;
                 self.surface_level_colors = false;
                 self.surface_lod_animation = true;
@@ -289,15 +308,14 @@ impl Viewer {
                 self.surface_palette = surface_palette::Palette::default();
                 for surface in &mut self.surfaces {
                     surface.palette = self.surface_palette;
-                    surface.reset_coverage_visibility();
+                    surface.set_coverage_visibility(self.surface_coverage_defaults);
                 }
             }
             SettingsSection::Terrain => {
-                if let Some(info) = &mut self.terrain_info {
-                    info.reset_coverage_visibility();
-                }
+                self.terrain_coverage_visibility = Default::default();
+                self.terrain_display = Default::default();
                 if let Some(terrain) = &mut self.terrain {
-                    terrain.reset_display_settings();
+                    terrain.apply_display_settings(&self.terrain_display);
                 }
             }
             SettingsSection::Points => {
@@ -307,9 +325,11 @@ impl Viewer {
             }
             SettingsSection::Downloads => {}
             SettingsSection::Observer => {
+                self.observer_eye_offset = DEFAULT_OBSERVER_EYE_OFFSET;
+                self.observer_fov = DEFAULT_OBSERVER_FOV;
                 if let Some(observer) = &mut self.observer {
-                    observer.eye_offset = 2.;
-                    observer.fov = 45f64.to_radians();
+                    observer.eye_offset = self.observer_eye_offset;
+                    observer.fov = self.observer_fov;
                 }
             }
         }
@@ -321,7 +341,7 @@ impl Viewer {
         match self.settings_section {
             SettingsSection::Surface => {
                 if self.surfaces.is_empty() {
-                    ui.label("地表を開くと範囲を確認できます。");
+                    self.surface_coverage_defaults.controls(ui, true);
                 }
                 for surface in &mut self.surfaces {
                     if let Some(bounds) = surface.coverage_menu(ui) {
@@ -330,12 +350,12 @@ impl Viewer {
                 }
             }
             SettingsSection::Terrain => {
-                if let Some(terrain) = &mut self.terrain_info {
-                    if let Some(bounds) = terrain.coverage_menu(ui) {
+                if let Some(terrain) = &self.terrain_info {
+                    if let Some(bounds) = terrain.coverage_menu(ui, &mut self.terrain_coverage_visibility) {
                         self.coverage_fit = Some(bounds);
                     }
                 } else {
-                    ui.label("地形を開くと範囲を確認できます。");
+                    self.terrain_coverage_visibility.controls(ui, true);
                 }
             }
             SettingsSection::Points => {
@@ -355,7 +375,7 @@ impl Viewer {
                         self.coverage_fit = Some(bounds);
                     }
                 } else {
-                    ui.label("地点ファイルを開くと範囲を確認できます。");
+                    self.point_coverage_visibility.controls(ui, true);
                 }
             }
             _ => {}
@@ -442,19 +462,29 @@ impl Viewer {
                 ui.add_space(6.);
                 match self.settings_section {
                     SettingsSection::Graphics => {
-                        let changed = ui.checkbox(&mut self.haze.enabled, "霞を表示").changed();
-                        let strength_changed = ui.add_enabled(self.haze.enabled,
+                        let mut changed = ui.checkbox(&mut self.haze.enabled, "霞を表示").changed();
+                        changed |= ui.add_enabled(self.haze.enabled,
                             egui::Slider::new(&mut self.haze.strength, 0.0..=2.0).text("霞の強さ")).changed();
-                        if changed || strength_changed {
-                            if let Err(e) = graphics_settings::save_haze(self.haze) {
-                                self.error = Some(format!("描画設定を保存できません: {e:#}"));
-                            }
+                        if ui.checkbox(&mut self.grid.enabled, "グリッドを表示").changed() {
+                            self.grid.reference_y = self.grid.enabled.then_some(self.view.center[1]);
+                            changed = true;
                         }
-                        if ui.checkbox(&mut self.vsync, "垂直同期（VSync）を待つ").changed() {
-                            if let Err(e) = graphics_settings::save(self.vsync) {self.error=Some(format!("描画設定を保存できません: {e:#}"));}
+                        ui.add_enabled_ui(self.grid.enabled, |ui| {
+                            egui::ComboBox::from_label("グリッド間隔")
+                                .selected_text(format!("{} m", self.grid.spacing_m))
+                                .show_ui(ui, |ui| {
+                                    for spacing in [10, 25, 50, 100, 250, 500, 1000] {
+                                        changed |= ui.selectable_value(
+                                            &mut self.grid.spacing_m, spacing, format!("{spacing} m"),
+                                        ).changed();
+                                    }
+                                });
+                        });
+                        changed |= ui.checkbox(&mut self.vsync, "垂直同期（VSync）を待つ").changed();
+                        if changed {
+                            self.save_graphics_settings();
                         }
-                        ui.label("変更はアプリの再起動後に反映されます。");
-                        if self.vsync != self.running_vsync {ui.label("変更を反映するには再起動してください。");}
+                        if self.vsync != self.running_vsync {ui.label("垂直同期の変更は再起動後に反映されます。");}
                     }
                     SettingsSection::OnlineMap => {
                         ui.checkbox(&mut self.map_borders, "タイル境界を表示");
@@ -505,14 +535,10 @@ impl Viewer {
                                 terrain.set_elevation_colors(elevation_colors);
                             }
                         }
-                        ui.separator();
-                        if let Some(terrain) = &mut self.terrain {
-                            ui.strong("自動LOD");
-                            terrain.lod_controls(ui);
-                            ui.separator();
-                            terrain.display_controls(ui);
-                        } else {
-                            ui.label("地形を開くと設定できます。");
+                        let before = self.terrain_display;
+                        self.terrain_display.controls(ui, self.terrain.as_ref());
+                        if self.terrain_display != before && let Some(terrain) = &mut self.terrain {
+                            terrain.apply_display_settings(&self.terrain_display);
                         }
                     }
                     SettingsSection::Points => {
@@ -530,25 +556,25 @@ impl Viewer {
                             } else {
                                 ui.label("地形標高を取得中");
                             }
-                            ui.add(
-                                egui::Slider::new(&mut observer.eye_offset, 0.5..=200.)
-                                    .clamping(egui::SliderClamping::Never)
-                                    .text("加算する高さ（m）"),
-                            );
-                            let mut degrees = observer.fov.to_degrees();
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut degrees, 15.0..=100.0)
-                                        .text("視野角（度）"),
-                                )
-                                .changed()
-                            {
-                                observer.fov = degrees.to_radians();
-                            }
-                            ui.label("左ドラッグ：位置を固定して見回す ／ 右ドラッグ：回転・傾き ／ ホイール：視野角 ／ Shift＋ホイール：高さ");
-                        } else {
-                            ui.label("「選択地点から見る」または「選択座標から見る」で地点視点にすると設定できます。");
                         }
+                        let mut height = self.observer.as_ref().map_or(self.observer_eye_offset, |o| o.eye_offset);
+                        if ui.add(egui::Slider::new(&mut height, 0.5..=200.)
+                            .clamping(egui::SliderClamping::Never)
+                            .text("加算する高さ（m）")).changed() {
+                            self.observer_eye_offset = height;
+                            if let Some(observer) = &mut self.observer {
+                                observer.eye_offset = height;
+                            }
+                        }
+                        let mut degrees = self.observer.as_ref().map_or(self.observer_fov, |o| o.fov).to_degrees();
+                        if ui.add(egui::Slider::new(&mut degrees, 15.0..=100.0)
+                            .text("視野角（度）")).changed() {
+                            self.observer_fov = degrees.to_radians();
+                            if let Some(observer) = &mut self.observer {
+                                observer.fov = self.observer_fov;
+                            }
+                        }
+                        ui.label("左ドラッグ：位置を固定して見回す ／ 右ドラッグ：回転・傾き ／ ホイール：視野角 ／ Shift＋ホイール：高さ");
                     }
                 }
                 if matches!(self.settings_section, SettingsSection::Surface | SettingsSection::Terrain | SettingsSection::Points) {
@@ -561,14 +587,18 @@ impl Viewer {
     fn new(ctx: &egui::Context, client: reqwest::blocking::Client, file: Option<PathBuf>) -> Self {
         appearance::install(ctx);
         install_japanese_font(ctx);
+        let graphics = graphics_settings::Settings::load();
         let mut viewer = Self {
             photos: photos::List::default(),
             settings_open: false,
-            vsync: graphics_settings::load(),
-            running_vsync: graphics_settings::load(),
-            haze: graphics_settings::load_haze(),
+            vsync: graphics.vsync,
+            running_vsync: graphics.vsync,
+            haze: graphics.haze,
+            grid: graphics.grid,
             drag_anchor: None,
             drag_hit_job: None,
+            drag_started_in_sky: false,
+            drag_wait_delta: egui::Vec2::ZERO,
             settings_section: SettingsSection::default(),
             snapshot_frozen: false,
             snapshot_canvas: None,
@@ -594,6 +624,9 @@ impl Viewer {
             terrain_capture: None,
             show_terrain: true,
             terrain_info: None,
+            terrain_display: Default::default(),
+            terrain_coverage_visibility: Default::default(),
+            surface_coverage_defaults: Default::default(),
             flat_terrain: None,
             flat_loading: None,
             normal_window_size: DEFAULT_WINDOW_SIZE,
@@ -628,6 +661,8 @@ impl Viewer {
             points: None,
             show_point_markers: true,
             point_coverage_visibility: coverage::Visibility::default(),
+            observer_eye_offset: DEFAULT_OBSERVER_EYE_OFFSET,
+            observer_fov: DEFAULT_OBSERVER_FOV,
             coverage_fit: None,
             list: point_list::PointList::default(),
             layer_list_height: None,
@@ -991,6 +1026,7 @@ impl Viewer {
             return;
         }
         let mut surface = surface::Surface::new(ctx, source);
+        surface.set_coverage_visibility(self.surface_coverage_defaults);
         surface.palette = self.surface_palette;
         surface.fit = self.surfaces.is_empty() && self.terrain.is_none();
         surface.reveal = true;
@@ -1134,7 +1170,6 @@ impl Viewer {
             Ok(OpenedFile::Points(points)) => {
                 self.source = Some(path);
                 self.show_point_markers = true;
-                self.point_coverage_visibility = coverage::Visibility::default();
                 self.show_point_file_info = false;
                 self.list.reset(&points);
                 let points = Arc::new(points);
@@ -1294,10 +1329,10 @@ impl Viewer {
             },
             world,
             elevation,
-            eye_offset: 2.,
+            eye_offset: self.observer_eye_offset,
             yaw: yaw.unwrap_or_else(|| self.view.orientation.angles().0),
             pitch: 0.,
-            fov: 45f64.to_radians(),
+            fov: self.observer_fov,
             saved_view: self.view,
             saved_height: terrain.map_or(0., |t| t.camera_height()),
         });
@@ -1324,6 +1359,51 @@ impl Viewer {
             }
             self.mark_view = None;
             self.marker_mesh = None;
+        }
+    }
+    fn pan_overview(&mut self, rect: Rect, pointer: Pos2, delta: egui::Vec2) {
+        if !self.drag_started_in_sky
+            && self.drag_anchor.is_none()
+            && self.drag_hit_job.is_some()
+            && self.active_terrain().is_some()
+        {
+            // 押した画面のヒットが返る前に視点を動かすと、別の地形をつかんでしまう。
+            self.drag_wait_delta += delta;
+            return;
+        }
+        let delta = delta + std::mem::take(&mut self.drag_wait_delta);
+        if let Some(anchor) = self.drag_anchor {
+            // 球面では中心移動によって投影も変わるため、小さく反復して追従させる。
+            for attempt in 0..3 {
+                let center = self.view.center;
+                let zoom = self.view.zoom;
+                let (yaw, tilt) = self.view.orientation.angles();
+                let after = self.active_terrain_mut().and_then(|terrain| {
+                    terrain.set_map_camera(center, zoom, yaw, tilt, rect);
+                    terrain.projection().world_at_height(rect, pointer, anchor.height)
+                });
+                let Some(after) = after else {
+                    // 視線が地平線を越えたら、残りのドラッグは地図中心の縮尺で扱う。
+                    self.drag_anchor = None;
+                    if attempt == 0 {
+                        self.view.pan(delta);
+                    }
+                    break;
+                };
+                let longitude_delta = (anchor.world[0] - after[0] + 0.5).rem_euclid(1.) - 0.5;
+                self.view.center = [
+                    (center[0] + longitude_delta).rem_euclid(1.),
+                    (center[1] + anchor.world[1] - after[1]).clamp(0., 1.),
+                ];
+            }
+        } else {
+            // 空やヒットなしの場合は、待っていた移動量もまとめて適用する。
+            self.drag_hit_job = None;
+            if self.drag_started_in_sky {
+                self.view.drag_sky(rect, delta);
+            } else {
+                self.view.pan(delta);
+            }
         }
     }
     fn pan_observer_to_anchor(
@@ -2616,6 +2696,7 @@ impl eframe::App for Viewer {
             };
             if let Some(terrain) = self.terrain.as_mut() {
                 terrain.set_haze_strength(haze);
+                terrain.apply_display_settings(&self.terrain_display);
             }
         }
         if !self.snapshot_frozen {
@@ -2779,20 +2860,39 @@ impl eframe::App for Viewer {
                 // ボタンを押した時点の描画済み地形を選び、ドラッグ開始閾値を超える前に取得する。
                 let primary_down = ctx.input(|i| i.pointer.primary_down());
                 if !primary_down || self.snapshot_frozen {
+                    self.drag_started_in_sky = false;
+                    self.drag_wait_delta = egui::Vec2::ZERO;
                     self.drag_anchor = None;
                     self.drag_hit_job = None;
-                } else if response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                } else if (response.is_pointer_button_down_on() || response.hovered())
+                    && ctx.input(|i| i.pointer.primary_pressed())
+                {
+                    let position = ctx.input(|i| i.pointer.press_origin())
+                        .filter(|&position| rect.contains(position));
+                    self.drag_wait_delta = egui::Vec2::ZERO;
+                    self.drag_started_in_sky = position.is_some_and(|position| {
+                        self.active_terrain().is_some_and(|terrain| {
+                            terrain.projection().points_at_sky(rect, position)
+                        })
+                    });
                     self.drag_anchor = None;
-                    self.drag_hit_job = response.interact_pointer_pos().and_then(|position| {
+                    self.drag_hit_job = position.and_then(|position| {
                         self.active_terrain()
                             .map(|t| t.hit_test(ctx, rect, position))
                     });
                 }
-                if let Some(reply) = self.drag_hit_job.as_ref().and_then(|r| r.try_recv().ok()) {
-                    self.drag_hit_job = None;
+                if let Some(reply) = self.drag_hit_job.as_ref().map(mpsc::Receiver::try_recv) {
                     match reply {
-                        Ok(hit) => self.drag_anchor = hit,
-                        Err(e) => self.error = Some(format!("ドラッグ位置を取得できません: {e:#}")),
+                        Ok(Ok(hit)) => {
+                            self.drag_hit_job = None;
+                            self.drag_anchor = hit;
+                        }
+                        Ok(Err(e)) => {
+                            self.drag_hit_job = None;
+                            self.error = Some(format!("ドラッグ位置を取得できません: {e:#}"));
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => self.drag_hit_job = None,
+                        Err(mpsc::TryRecvError::Empty) => {}
                     }
                 }
                 let dragging = response.dragged();
@@ -2823,47 +2923,21 @@ impl eframe::App for Viewer {
                                 let pointer =
                                     response.interact_pointer_pos().unwrap_or(rect.center());
                                 self.pan_observer_to_anchor(rect, pointer, anchor);
+                            } else if self.drag_started_in_sky {
+                                self.drag_hit_job = None;
+                                let observer = self.observer.as_mut().unwrap();
+                                let radians_per_pixel = 2. * (observer.fov / 2.).tan()
+                                    / f64::from(rect.height().max(1.));
+                                observer.yaw += f64::from(d.x) * radians_per_pixel;
+                                observer.pitch = (observer.pitch - f64::from(d.y) * radians_per_pixel)
+                                    .clamp(-1.5, 1.5);
                             }
                         }
                     } else if rotating {
                         self.view.orientation.orbit(d);
                     } else if response.dragged_by(egui::PointerButton::Primary) {
-                        if self.active_terrain().is_some() {
-                            if let Some(anchor) = self.drag_anchor {
-                                let pointer =
-                                    response.interact_pointer_pos().unwrap_or(rect.center());
-                                // 球面では中心移動によって投影も変わるため、小さく反復して追従させる。
-                                for _ in 0..3 {
-                                    let center = self.view.center;
-                                    let zoom = self.view.zoom;
-                                    let (yaw, tilt) = self.view.orientation.angles();
-                                    let terrain = self.active_terrain_mut().unwrap();
-                                    terrain.set_map_camera(center, zoom, yaw, tilt, rect);
-                                    let Some(after) = terrain.projection().world_at_height(
-                                        rect,
-                                        pointer,
-                                        anchor.height,
-                                    ) else {
-                                        break;
-                                    };
-                                    for axis in 0..2 {
-                                        let delta = if axis == 0 {
-                                            (anchor.world[axis] - after[axis] + 0.5).rem_euclid(1.)
-                                                - 0.5
-                                        } else {
-                                            anchor.world[axis] - after[axis]
-                                        };
-                                        self.view.center[axis] = if axis == 0 {
-                                            (self.view.center[axis] + delta).rem_euclid(1.)
-                                        } else {
-                                            (self.view.center[axis] + delta).clamp(0., 1.)
-                                        };
-                                    }
-                                }
-                            }
-                        } else {
-                            self.view.pan(d);
-                        }
+                        let pointer = response.interact_pointer_pos().unwrap_or(rect.center());
+                        self.pan_overview(rect, pointer, d);
                     }
                 }
                 let pointer = response.hover_pos();
@@ -2951,6 +3025,10 @@ impl eframe::App for Viewer {
                                 .set_map_camera(center, zoom, yaw, tilt, rect);
                         }
                     }
+                    let grid = self.grid;
+                    self.active_terrain_mut().unwrap().set_surface_grid(
+                        grid.enabled, grid.spacing_m, grid.reference_y,
+                    );
                     let material_started = std::time::Instant::now();
                     let failed = self.terrain_base(ui, frame.wgpu_render_state(), rect, dragging);
                     self.frame_timings.materials_ms = material_started.elapsed().as_secs_f64()*1000.;
@@ -2963,7 +3041,9 @@ impl eframe::App for Viewer {
                     self.paint_base(ui, &painter, rect, self.view, dragging, frame.wgpu_render_state(), 0, None)
                 };
                 let coverage_projection = self.active_terrain().map(|terrain| terrain.projection());
-                if let Some(terrain) = &self.terrain_info { terrain.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref()); }
+                if let Some(terrain) = &self.terrain_info {
+                    terrain.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref(), &self.terrain_coverage_visibility);
+                }
                 // 範囲はデータの描画と独立して切り替えられる。
                 for surface in &self.surfaces {
                     surface.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref());
@@ -3747,6 +3827,12 @@ mod tests {
             viewer.leave_observer();
             assert!(viewer.observer.is_none());
         }
+        viewer.observer_eye_offset = 30.;
+        viewer.observer_fov = 60f64.to_radians();
+        viewer.enter_observer_at([0.8, 0.4], 3776., false, None);
+        let observer = viewer.observer.as_ref().unwrap();
+        assert_eq!(observer.eye_offset, 30.);
+        assert_eq!(observer.fov, 60f64.to_radians());
     }
     #[test]
     fn observer_stands_above_both_point_and_current_terrain() {
@@ -4175,6 +4261,138 @@ mod tests {
     }
 
     #[test]
+    fn overview_drag_pans_immediately_without_a_terrain_hit() -> Result<()> {
+        use eframe::App as _;
+
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        viewer.show_online_map = false;
+        viewer.view.orientation.orbit(egui::vec2(25., -130.));
+        let mut app_frame = eframe::Frame::_new_kittest();
+        let mut frame = |viewer: &mut Viewer, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| viewer.update(ctx, &mut app_frame),
+            )
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let origin = egui::pos2(550., 280.);
+        let middle = origin + egui::vec2(24., 18.);
+        let end = middle + egui::vec2(12., -8.);
+        for reply_before_drag in [false, true] {
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(origin)]);
+            let _ = frame(&mut viewer, vec![button(origin, true)]);
+            let (send, receive) = mpsc::channel();
+            viewer.drag_hit_job = Some(receive);
+            if reply_before_drag {
+                send.send(Ok(None))?;
+            }
+            let mut expected = viewer.view;
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(middle)]);
+            expected.pan(middle - origin);
+            assert_eq!(viewer.view.center, expected.center);
+            assert!(viewer.drag_hit_job.is_none());
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(end)]);
+            expected.pan(end - middle);
+            assert_eq!(viewer.view.center, expected.center);
+            let _ = frame(&mut viewer, vec![button(end, false)]);
+            assert_eq!(viewer.view.center, expected.center);
+            assert!(viewer.drag_anchor.is_none());
+            assert!(viewer.drag_hit_job.is_none());
+        }
+
+        let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(origin)]);
+        let _ = frame(&mut viewer, vec![button(origin, true)]);
+        viewer.drag_started_in_sky = true;
+        let (_send, receive) = mpsc::channel();
+        viewer.drag_hit_job = Some(receive);
+        let before = viewer.view;
+        let end = origin + egui::vec2(40., -70.);
+        let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(end)]);
+        let (yaw, tilt) = viewer.view.orientation.angles();
+        let (previous_yaw, previous_tilt) = before.orientation.angles();
+        assert!(yaw > previous_yaw && tilt < previous_tilt);
+        assert_eq!(viewer.view.center, before.center);
+        let _ = frame(&mut viewer, vec![button(end, false)]);
+
+        viewer.enter_observer_at(before.center, 0., true, None);
+        let observer = viewer.observer.clone().unwrap();
+        let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(origin)]);
+        let _ = frame(&mut viewer, vec![button(origin, true)]);
+        viewer.drag_started_in_sky = true;
+        let (_send, receive) = mpsc::channel();
+        viewer.drag_hit_job = Some(receive);
+        let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(end)]);
+        let turned = viewer.observer.as_ref().unwrap();
+        assert!(turned.yaw > observer.yaw && turned.pitch > observer.pitch);
+        assert_eq!(turned.world, observer.world);
+        assert_eq!(turned.eye_offset, observer.eye_offset);
+        assert!(viewer.drag_hit_job.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GPU を使って傾けたマップ上でのドラッグを確認する"]
+    fn overview_drag_keeps_the_pressed_terrain_point_when_readback_is_late() -> Result<()> {
+        let ctx = egui::Context::default();
+        let instance = eframe::wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .ok_or_else(|| anyhow::anyhow!("GPU が必要です"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default(), None))?;
+        let format = eframe::wgpu::TextureFormat::Rgba8Unorm;
+        let state = eframe::egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            device: device.clone(),
+            queue,
+            target_format: format,
+            renderer: Arc::new(eframe::epaint::mutex::RwLock::new(
+                eframe::egui_wgpu::Renderer::new(&device, format, None, 1, false),
+            )),
+        };
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        let mut terrain = yamamuki_terrain_view::TerrainView::flat(&ctx, &state)?;
+        viewer.view.center = [0.885619412286, 0.391843375654];
+        viewer.view.zoom = 22.;
+        viewer.view.orientation.orbit(egui::vec2(54., -150.));
+        let (yaw, tilt) = viewer.view.orientation.angles();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.));
+        terrain.restore_camera_height(500.);
+        terrain.set_map_camera(viewer.view.center, viewer.view.zoom, yaw, tilt, rect);
+        let start = rect.center() + egui::vec2(60., 38.);
+        let height = 310.;
+        let world = terrain.projection().world_at_height(rect, start, height).unwrap();
+        viewer.flat_terrain = Some(terrain);
+        let (send, receive) = mpsc::channel();
+        viewer.drag_hit_job = Some(receive);
+        let center = viewer.view.center;
+        let dragged = start + egui::vec2(70., -51.);
+        viewer.pan_overview(rect, dragged, dragged - start);
+        assert_eq!(viewer.view.center, center);
+        assert!(viewer.drag_hit_job.is_some());
+
+        send.send(Ok(Some(yamamuki_terrain_view::Hit { world, height })))?;
+        viewer.drag_anchor = viewer.drag_hit_job.take().unwrap().try_recv()??;
+        viewer.pan_overview(rect, dragged, egui::Vec2::ZERO);
+        let center = viewer.view.center;
+        let zoom = viewer.view.zoom;
+        let terrain = viewer.active_terrain_mut().unwrap();
+        terrain.set_map_camera(center, zoom, yaw, tilt, rect);
+        let projected = terrain.projection().screen(rect, world, height).unwrap();
+        assert!(projected.distance(dragged) < 1., "{projected:?}, {dragged:?}");
+        Ok(())
+    }
+
+    #[test]
     fn map_coordinates_can_be_copied_and_cleared_without_a_points_file() {
         use eframe::App as _;
 
@@ -4313,6 +4531,7 @@ mod surface_palette_checks {
         viewer.settings_open = true;
         viewer.settings_section = SettingsSection::Terrain;
         let mut visible = false;
+        let mut terrain_controls = false;
         for _ in 0..3 {
             let output = ctx.run(
                 egui::RawInput {
@@ -4324,8 +4543,12 @@ mod surface_palette_checks {
             visible = output.shapes.iter().any(
                 |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "標高別の色分け"),
             );
+            terrain_controls |= output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "精細度"),
+            );
         }
         assert!(visible, "地形未読み込みでも標高色の設定を表示する");
+        assert!(terrain_controls, "未読込でも地形設定を表示する");
     }
     #[test]
     fn settings_reset_is_limited_to_selected_tab() {

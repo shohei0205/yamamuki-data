@@ -1,5 +1,5 @@
 struct Sample { original: vec4<f32>, adjusted: vec4<f32> }
-struct View { matrix: mat4x4<f32>, offset: vec4<f32>, settings: vec4<f32>, flags: vec4<u32>, extra:vec4<u32>, earth:vec4<f32>, eye:vec4<f32>, frame:vec4<f32> }
+struct View { matrix: mat4x4<f32>, offset: vec4<f32>, settings: vec4<f32>, flags: vec4<u32>, extra:vec4<u32>, earth:vec4<f32>, eye:vec4<f32>, frame:vec4<f32>, surfaceEye:vec4<f32> }
 struct Patch { bounds:vec4<f32>, edges:vec4<f32>, origins:vec4<f32>, lines:vec4<f32> }
 struct Record { bounds:vec4<f32>, data:vec4<u32>, neighbors:vec4<u32>, tile:vec4<f32>, tile_end:vec4<f32>, draw:vec4<u32>, transition:vec4<u32>, blend_data:vec4<u32> }
 @group(0) @binding(0) var<storage,read> samples: array<Sample>;
@@ -72,6 +72,7 @@ struct Varying {
  @location(2) height: f32,
  @location(3) bary:vec3<f32>,
  @location(4) uv: vec2<f32>,
+ @location(5) baseHeight: f32,
 }
 fn sampleAt(q:vec2<f32>,id:u32)->vec3<f32>{
  let r=records[id];let n=r.data.y;
@@ -418,12 +419,32 @@ fn meshVertex(id:u32,part:Patch,owner:u32)->Varying{
  var out:Varying;out.clip=view.matrix*vec4(earthLocal(q,field.x),1.);out.position=p;
  out.normal=normalize(vec3(-field.y/view.offset.z,1.,-field.z/view.offset.z));
  // 評価区画の分割線ではなく、読み込んだ元タイルの境界を表示する。
- out.height=field.x;out.uv=(q-records[owner].tile.xy)/records[owner].tile.z;
+ out.height=field.x;out.baseHeight=field.x;out.uv=(q-records[owner].tile.xy)/records[owner].tile.z;
  out.bary=vec3(select(0.,1.,corner%3u==0u),select(0.,1.,corner%3u==1u),select(0.,1.,corner%3u==2u));return out;
 }
 fn gridVertex(id:u32,instance:u32)->Varying{return meshVertex(id,patches[instance],view.flags.w);}
 @vertex fn vs(@builtin(vertex_index) id:u32,@builtin(instance_index) instance:u32)->Varying{
- return gridVertex(id,instance);
+ return lowerGroundAtEye(gridVertex(id,instance));
+}
+// 足元だけを下げても、すぐ横の斜面が視界を遮る。近い範囲では視点より下に抑える。
+fn lowerGroundAtEye(input:Varying)->Varying{
+ var v=input;
+ if (view.extra.w&128u)!=0u||view.surfaceEye.w<=0.{return v;}
+ let delta=v.position.xz-view.surfaceEye.xy*view.offset.z;
+ let innerRadius=view.surfaceEye.w;
+ let radius=2.*innerRadius;
+ let distance=length(delta);
+ if distance>=radius{return v;}
+ let excess=v.height-(view.surfaceEye.z-view.offset.w);
+ if excess<=0.{return v;}
+ let t=clamp((distance-innerRadius)/(radius-innerRadius),0.,1.);
+ let weight=1.-t*t*(3.-2.*t);
+ v.height-=excess*weight;
+ v.position.y=v.height;
+ v.clip=view.matrix*vec4(earthLocal(v.position.xz/view.offset.z,v.height),1.);
+ let gradient=(6.*excess*t*(1.-t)/(radius-innerRadius))*delta/max(distance,.0001);
+ v.normal=normalize(vec3(v.normal.xz*(1.-weight)-gradient*v.normal.y,v.normal.y).xzy);
+ return v;
 }
 fn linear(c:vec3<f32>)->vec3<f32>{
  return select(pow((c+vec3(.055))/vec3(1.055),vec3(2.4)),c/vec3(12.92),c<=vec3(.04045));
@@ -448,8 +469,17 @@ fn elevationColor(height:f32)->vec3<f32>{
  return mix(vec3(.75,.73,.69),vec3(.97,.97,.95),clamp((height-3000.)/1000.,0.,1.));
 }
 struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
-@fragment fn fs(v:Varying)->Fragment{
- if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.height){discard;}
+// 俯瞰で地形の裏側に当たった画素は、深度を保って奥の地形と地図画像を隠す。
+fn hiddenTerrain()->Fragment{
+ return Fragment(vec4(.787412,.879100,.955105,1.),vec4(0.));
+}
+@fragment fn fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
+ if (view.extra.w&128u)!=0u&&cameraGround>0.{discard;}
+ if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
+ if !front{
+  if (view.extra.w&128u)!=0u{return hiddenTerrain();}
+  discard;
+ }
  var normal=normalize(v.normal);
  if(view.flags.y==0u){normal=normalize(cross(dpdx(v.position),dpdy(v.position)));if(normal.y<0.){normal=-normal;}}
  let light=normalize(vec3(-.55,1.,.65));
@@ -491,12 +521,17 @@ struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
  let v=controls[triangles[id]];
  let q=records[view.flags.w].tile.xy+v.xy;
  let p=vec3(q.x*view.offset.z,v.z,q.y*view.offset.z);
- var out:Varying;out.clip=view.matrix*vec4(earthLocal(q,v.z),1.);out.position=p;out.height=v.z;out.normal=vec3(0.,1.,0.);
- out.uv=(q-records[view.flags.w].tile.xy)/records[view.flags.w].tile.z;out.bary=vec3(select(0.,1.,id%3u==0u),select(0.,1.,id%3u==1u),select(0.,1.,id%3u==2u));return out;
+ var out:Varying;out.clip=view.matrix*vec4(earthLocal(q,v.z),1.);out.position=p;out.height=v.z;out.baseHeight=v.z;out.normal=vec3(0.,1.,0.);
+ out.uv=(q-records[view.flags.w].tile.xy)/records[view.flags.w].tile.z;out.bary=vec3(select(0.,1.,id%3u==0u),select(0.,1.,id%3u==1u),select(0.,1.,id%3u==2u));return lowerGroundAtEye(out);
 }
-@fragment fn control_fs(v:Varying)->Fragment{
- if coveredByFiner(v.position.xz/view.offset.z,v.height){discard;}
+@fragment fn control_fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
+ if (view.extra.w&128u)!=0u&&cameraGround>0.{discard;}
+ if coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if any(v.uv<vec2(0.))||any(v.uv>vec2(1.)){discard;}
+ if !front{
+  if (view.extra.w&128u)!=0u{return hiddenTerrain();}
+  discard;
+ }
  var normal=normalize(cross(dpdx(v.position),dpdy(v.position)));if normal.y<0.{normal=-normal;}
  let light=normalize(vec3(-.55,1.,.65));
  let flat=.39+.70*light.y;
@@ -529,6 +564,7 @@ fn space(ray:vec3<f32>,glow:f32)->vec3<f32>{
 }
 struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32>, @builtin(frag_depth) depth:f32 }
 @fragment fn globe_fs(@builtin(position)pixel:vec4<f32>)->GlobeFragment{
+ if (view.extra.w&128u)!=0u&&cameraGround>0.{discard;}
  let back=normalize(view.eye.xyz-vec3(0.,view.eye.w,0.));let right=normalize(vec3(back.z,0.,-back.x));let up=cross(back,right);
  let ray=right*((pixel.x-view.frame.x*.5)*2.*view.frame.z/view.frame.y)-up*((pixel.y-view.frame.y*.5)*2.*view.frame.z/view.frame.y)-back;
  let origin=view.eye.xyz;let r=view.earth.z;let a=dot(ray,ray);let b=dot(origin,ray)+r*ray.y;
@@ -548,6 +584,7 @@ struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32
  let rim=pow(1.-clamp(dot(normalize(p+vec3(0.,r,0.)),normalize(-ray)),0.,1.),4.);
  let base=mix(vec3(.36,.43,.30),vec3(.11,.29,.48),rim*.5);
  let clip=view.matrix*vec4(p,1.);
- return GlobeFragment(vec4(base,1.),vec4(q,1.,10000.),clamp(clip.z/clip.w,0.,1.));
+ // 陰影の符号で地形の面と背景の球面を区別する。
+ return GlobeFragment(vec4(base,1.),vec4(q,-1.,10000.),clamp(clip.z/clip.w,0.,1.));
 }
 fn earthLocal(q:vec2<f32>,h:f32)->vec3<f32>{return earthPosition(q,h,view.earth,view.offset.z);}

@@ -282,6 +282,26 @@ impl Database {
         })
     }
 
+    pub(crate) fn select(&self, camera: &crate::selection::Camera) -> Vec<Key> {
+        crate::selection::select_with_coverage(&self.catalog, camera, |(z, x, y), next| {
+            let Some(shards) = &self.shards else {
+                return true;
+            };
+            if z >= 9 || next < 9 {
+                return true;
+            }
+
+            // 詳細区画が未取得の部分を残したまま、表示中の親を外さない。
+            let scale = 1 << (9 - z);
+            (y * scale..(y + 1) * scale).all(|sy| {
+                (x * scale..(x + 1) * scale).all(|sx| {
+                    !camera.projected((9, sx, sy)).0
+                        || shards.parts.iter().any(|part| part.region == (9, sx as u32, sy as u32))
+                })
+            })
+        })
+    }
+
     fn sqlite_for(&mut self, key: Key) -> Result<&mut yamamuki_terrain::sqlite::Database> {
         if let Some(shards) = &mut self.shards {
             let id = *shards.owners.get(&key).context("地形タイルの区画がありません")?;
@@ -697,6 +717,59 @@ mod benchmarks {
 #[cfg(test)]
 mod height_tests {
     use super::*;
+    #[test]
+    fn downloaded_detail_keeps_visible_parent_until_its_sections_are_available() {
+        let parent = (8, 226, 100);
+        let child = (9, 452, 200);
+        let [west, north, east, south] = bounds(parent);
+        let mut camera = crate::selection::Camera {
+            center: [(west + east) / 2., (north + south) / 2.],
+            distance: 160_000.,
+            pitch: 1.56,
+            maximum: 9,
+            level_errors_m: [1000.; 8],
+            ..Default::default()
+        };
+        let part = |region| crate::terrain_shards::Part {
+            region,
+            path: Default::default(),
+        };
+        let mut db = Database {
+            db: None,
+            dem: None,
+            shards: Some(Shards {
+                parts: vec![part((9, 452, 200))],
+                owners: HashMap::new(),
+                open: VecDeque::new(),
+            }),
+            catalog: HashMap::from([(parent, 10), (child, 10)]),
+            level_errors: ERRORS,
+            coarse_level_errors: [1250., 625.],
+            generation: String::new(),
+            credits: String::new(),
+            default_slope: 0.25,
+            packets: HashMap::new(),
+            order: VecDeque::new(),
+        };
+
+        assert_eq!(crate::selection::select(&db.catalog, &camera), vec![child]);
+        assert_eq!(db.select(&camera), vec![parent]);
+
+        let [west, north, east, south] = bounds(child);
+        let wide = camera.clone();
+        camera.center = [(west + east) / 2., (north + south) / 2.];
+        camera.distance = 4000.;
+        assert_eq!(db.select(&camera), vec![child]);
+
+        // 取得済みの区画には、海など詳細タイルが存在しない場所もある。
+        db.shards.as_mut().unwrap().parts.extend([
+            part((9, 453, 200)),
+            part((9, 452, 201)),
+            part((9, 453, 201)),
+        ]);
+        assert_eq!(db.select(&wide), vec![child]);
+    }
+
     #[test]
     fn locally_certified_data_starts_at_its_evaluation_multiplier() {
         assert_eq!(default_slope(&serde_json::json!({})), 0.25);
