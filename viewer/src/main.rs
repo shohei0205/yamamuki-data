@@ -4430,12 +4430,13 @@ mod tests {
         assert!(output.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label)
         }));
+        // 字形の描画範囲ではなく、ボタン中央に揃えた文字列の配置を使う。
         let copy_button = output
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) if text.galley.text() == "コピー" => {
-                    Some(text.visual_bounding_rect().center())
+                    Some(text.pos + text.galley.size() / 2.)
                 }
                 _ => None,
             })
@@ -4452,7 +4453,7 @@ mod tests {
             .iter()
             .find_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) if text.galley.text() == "×" => {
-                    Some(text.visual_bounding_rect().center())
+                    Some(text.pos + text.galley.size() / 2.)
                 }
                 _ => None,
             })
