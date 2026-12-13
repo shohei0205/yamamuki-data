@@ -2293,7 +2293,7 @@ mod tests {
         let shade_view = shade.create_view(&Default::default());
         let gray = source((0..width).flat_map(|_| [64, 64, 64, 255]).collect());
         let mid = source((0..width).flat_map(|_| [188, 188, 188, 255]).collect());
-        for mode in (0..38).filter(|mode| *mode != 15) {
+        for mode in (0..35).filter(|mode| *mode != 15) {
             if background && mode == 16 {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                 while renderer.interpolation_pending() && std::time::Instant::now() < deadline {

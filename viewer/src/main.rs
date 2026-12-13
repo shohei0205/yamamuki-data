@@ -4055,27 +4055,6 @@ mod tests {
         assert_eq!(observer_height(140., Some(200.), true, 3.), 203.);
     }
     #[test]
-    fn coordinate_observer_can_start_with_no_terrain() {
-        let ctx = egui::Context::default();
-        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
-        let world = [0.8, 0.4];
-        viewer.map_pin = Some(world);
-        viewer.enter_pin_observer(&ctx, None);
-        let observer = viewer.observer.as_ref().unwrap();
-        assert!(observer.from_pin);
-        assert_eq!(observer.world, world);
-        assert_eq!(observer.terrain_elevation, Some(0.));
-        assert_eq!(
-            observer_height(
-                observer.elevation,
-                observer.terrain_elevation,
-                true,
-                observer.eye_offset
-            ),
-            2.
-        );
-    }
-    #[test]
     fn photo_observer_uses_the_recorded_direction_with_or_without_an_elevation_reply() {
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
@@ -4095,6 +4074,27 @@ mod tests {
         let observer = viewer.observer.as_ref().unwrap();
         assert_eq!(observer.yaw, east);
         assert_eq!(observer.elevation, 500.);
+    }
+    #[test]
+    fn coordinate_observer_can_start_with_no_terrain() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
+        let world = [0.8, 0.4];
+        viewer.map_pin = Some(world);
+        viewer.enter_pin_observer(&ctx, None);
+        let observer = viewer.observer.as_ref().unwrap();
+        assert!(observer.from_pin);
+        assert_eq!(observer.world, world);
+        assert_eq!(observer.terrain_elevation, Some(0.));
+        assert_eq!(
+            observer_height(
+                observer.elevation,
+                observer.terrain_elevation,
+                true,
+                observer.eye_offset
+            ),
+            2.
+        );
     }
     #[test]
     fn clicking_a_coordinate_fetches_height_without_entering_observer() {
