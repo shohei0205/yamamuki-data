@@ -392,10 +392,13 @@ impl Default for Orientation {
 impl Orientation {
     pub fn orbit(&mut self, delta: egui::Vec2) {
         const DRAG_SPEED: f32 = 0.006;
+        self.turn(delta.x * DRAG_SPEED, -delta.y * DRAG_SPEED);
+    }
+
+    fn turn(&mut self, yaw: f32, tilt: f32) {
         const MAX_TILT: f32 = 80_f32.to_radians();
-        self.rotation = egui::emath::Rot2::from_angle(self.rotation.angle() - delta.x * DRAG_SPEED);
-        let tilt = (self.vertical_scale.acos() - delta.y * DRAG_SPEED).clamp(0., MAX_TILT);
-        self.vertical_scale = tilt.cos();
+        self.rotation = egui::emath::Rot2::from_angle(self.rotation.angle() - yaw);
+        self.vertical_scale = (self.vertical_scale.acos() + tilt).clamp(0., MAX_TILT).cos();
     }
 
     fn project(self, offset: egui::Vec2) -> egui::Vec2 {
@@ -470,6 +473,17 @@ impl View {
         let delta = self.orientation.unproject(delta);
         for (axis, delta) in [delta.x, delta.y].into_iter().enumerate() {
             self.center[axis] = (self.center[axis] - f64::from(delta) / self.scale()).clamp(0., 1.);
+        }
+    }
+
+    pub fn drag_sky(&mut self, rect: Rect, delta: egui::Vec2) {
+        let radians_per_pixel = 2. * (std::f32::consts::PI / 8.).tan() / rect.height().max(1.);
+        let previous_tilt = self.orientation.vertical_scale.acos();
+        self.orientation.turn(-delta.x * radians_per_pixel, delta.y * radians_per_pixel);
+        let applied_y = (self.orientation.vertical_scale.acos() - previous_tilt) / radians_per_pixel;
+        // 傾きの端まで動かしたあとは、上下の残りを地図の移動に使う。
+        if (delta.y - applied_y).abs() > 0.01 {
+            self.pan(egui::vec2(0., delta.y - applied_y));
         }
     }
 

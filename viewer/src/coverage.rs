@@ -16,10 +16,25 @@ pub struct Coverage {
     regions: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Visibility {
     pub overall: bool,
     pub finest: bool,
+}
+
+impl Visibility {
+    pub fn controls(&mut self, ui: &mut egui::Ui, finest: bool) {
+        ui.checkbox(
+            &mut self.overall,
+            egui::RichText::new("全体の提供範囲（実線）").color(OVERALL),
+        );
+        if finest {
+            ui.checkbox(
+                &mut self.finest,
+                egui::RichText::new("最も精細な提供範囲（破線）").color(FINEST),
+            );
+        }
+    }
 }
 
 impl Coverage {
@@ -99,16 +114,7 @@ impl Coverage {
             ui.label("提供範囲の図形なし");
             return None;
         }
-        ui.checkbox(
-            &mut visibility.overall,
-            egui::RichText::new("全体の提供範囲（実線）").color(OVERALL),
-        );
-        if !self.finest.is_empty() {
-            ui.checkbox(
-                &mut visibility.finest,
-                egui::RichText::new("最も精細な提供範囲（破線）").color(FINEST),
-            );
-        }
+        visibility.controls(ui, !self.finest.is_empty());
         if ui.button("提供範囲に移動").clicked() {
             visibility.overall = true;
             return self.bounds();

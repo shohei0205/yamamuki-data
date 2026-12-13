@@ -1,4 +1,4 @@
-struct Params { area:vec4<f32>, uv0:vec4<f32>, uv1:vec4<f32>, tint:vec4<f32>, settings:vec4<f32>, earth:vec4<f32>, eye:vec4<f32>, gainUV0:vec4<f32>, gainUV1:vec4<f32>, visibility:vec4<f32>, elevation:vec4<f32>, elevation_extra:vec4<f32> }
+struct Params { area:vec4<f32>, uv0:vec4<f32>, uv1:vec4<f32>, tint:vec4<f32>, settings:vec4<f32>, earth:vec4<f32>, eye:vec4<f32>, gainUV0:vec4<f32>, gainUV1:vec4<f32>, visibility:vec4<f32>, elevation:vec4<f32>, elevation_extra:vec4<f32>, grid:vec4<f32> }
 @group(0) @binding(0) var positions:texture_2d<f32>;
 @group(0) @binding(1) var oldTile:texture_2d<f32>;
 @group(0) @binding(2) var newTile:texture_2d<f32>;
@@ -127,11 +127,32 @@ fn difference(p:vec4<f32>)->f32{
  }
  return vec4(vec3(clamp(1.+difference(p),0.,2.)*.5),0.);
 }
+fn gridCoverage(world:vec2<f32>)->vec2<f32> {
+ let spacing=params.grid.z;
+ let width=fwidth(world);
+ let cell=abs(fract((world+params.grid.xy)/spacing+.5)-.5)*spacing;
+ let distance=cell/max(width,vec2(.0001));
+ // 密になりすぎた方向の線だけを薄くし、粗い格子への切り替えは行わない。
+ let fade=1.-smoothstep(vec2(spacing/6.),vec2(spacing/3.),width);
+ let core=(1.-smoothstep(vec2(.15),vec2(1.05),distance))*fade;
+ let edge=(1.-smoothstep(vec2(.55),vec2(1.8),distance))*fade;
+ let line=max(core.x,core.y);
+ return vec2(line,max(edge.x,edge.y)-line);
+}
 @fragment fn lighting(@builtin(position)p:vec4<f32>)->@location(0)vec4<f32>{
- let pixel=vec2<i32>(p.xy);
- let q=textureLoad(positions,pixel,0); if q.w==0.{discard;}
+ let pixel=clamp(vec2<i32>(p.xy),vec2(0),vec2<i32>(textureDimensions(positions))-vec2(1));
+ let q=textureLoad(positions,pixel,0);
+ var grid=vec2(0.);
+ if params.grid.z>0. {grid=gridCoverage(q.xy);}
+ if q.w==0.{discard;}
  let color=textureLoad(lightingSource,pixel,0);
- var shaded=linear(clamp(gamma(color.rgb)*q.z,vec3(0.),vec3(1.)));
+ var surface=clamp(gamma(color.rgb)*abs(q.z),vec3(0.),vec3(1.));
+ if q.z>0. || params.grid.w>0. {
+  // 地表の明暗にかかわらず、明るい芯と細い暗い縁を重ねる。
+  surface*=1.-grid.y*.36;
+  surface=mix(surface,vec3(1.),grid.x*.44);
+ }
+ var shaded=linear(surface);
  if params.earth.w>0. {
   let point=earthPosition(q.xy,abs(q.w)-10000.,params.earth,params.eye.w);
   shaded=airHaze(shaded,params.eye.xyz,point,params.earth.z,params.earth.w);

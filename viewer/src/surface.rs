@@ -1174,6 +1174,7 @@ impl Surface {
     }
     pub(crate) fn inherit_range_options(&mut self, previous: &Self) {
         self.enabled = previous.enabled;
+        self.coverage_visibility = previous.coverage_visibility;
         if let (Some(layer), Some(old_layer)) = (
             self.elevation[self.dataset].as_mut(),
             previous.elevation[previous.dataset].as_ref(),
@@ -1263,8 +1264,8 @@ impl Surface {
         vec![(true, None); set.layers.len()]
     }
 
-    pub fn reset_coverage_visibility(&mut self) {
-        self.coverage_visibility = Default::default();
+    pub fn set_coverage_visibility(&mut self, visibility: crate::coverage::Visibility) {
+        self.coverage_visibility = visibility;
     }
 
     pub fn coverage_menu(&mut self, ui: &mut egui::Ui) -> Option<[[f64; 2]; 2]> {

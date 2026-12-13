@@ -128,7 +128,7 @@ fn worker(
             request.camera.level_errors_m = db.level_errors;
             request.camera.coarse_level_errors_m = db.coarse_level_errors;
             let started = Instant::now();
-            let target = selection::select(&db.catalog, &request.camera);
+            let target = db.select(&request.camera);
             // 目標との実際の差をワーカーで判定し、2段以上なら要求間隔も待たない。
             if let (Some(displayed), Some(last)) = (&request.displayed, last_selection) {
                 if selection::level_gap(&target, displayed) < 2 {
@@ -366,6 +366,7 @@ struct App {
     camera: selection::Camera,
     catalog: HashMap<Key, usize>,
     base_level: u32,
+    catalog_maximum: Option<u32>,
     packets: HashMap<Key, Arc<Packet>>,
     gpu: HashMap<(Key, u32), Arc<shared_render::Tile>>,
     local_gpu: HashMap<(Key, u32, shared_field::Field), Arc<shared_render::Tile>>,
@@ -444,6 +445,7 @@ impl App {
             camera: selection::Camera::default(),
             catalog: HashMap::new(),
             base_level: 6,
+            catalog_maximum: None,
             packets: HashMap::new(),
             gpu: HashMap::new(),
             local_gpu: HashMap::new(),
@@ -1217,7 +1219,8 @@ impl eframe::App for App {
                         self.camera.level_errors_m = level_errors;
                         self.camera.coarse_level_errors_m = coarse_level_errors;
                         self.base_level = catalog.keys().map(|k| k.0).min().unwrap_or(6);
-                        let maximum = catalog.keys().map(|k| k.0).max().unwrap_or(6);
+                        self.catalog_maximum = catalog.keys().map(|k| k.0).max();
+                        let maximum = self.catalog_maximum.unwrap_or(6);
                         self.camera.maximum = if self.camera.auto {
                             maximum
                         } else {
@@ -1754,6 +1757,31 @@ impl Projection {
             .may_be_visible(bounds.map(|v| v * shared_data::WORLD))
     }
     pub fn screen(&self, rect: egui::Rect, world: [f64; 2], height: f64) -> Option<egui::Pos2> {
+        self.projected(rect, world, height).map(|(screen, _)| screen)
+    }
+    /// 投影位置と、その奥行きでの地図座標 1 単位あたりの画面上の長さ。
+    pub fn screen_with_scale(
+        &self,
+        rect: egui::Rect,
+        world: [f64; 2],
+        height: f64,
+    ) -> Option<(egui::Pos2, f64)> {
+        let (screen, pixels_per_meter) = self.projected(rect, world, height)?;
+        let meters_per_unit = if self.camera.globe {
+            globe::latitude(world[1] * shared_data::WORLD).cos()
+                * (1. + height / globe::RADIUS)
+                * shared_data::WORLD
+        } else {
+            self.camera.scale() * shared_data::WORLD
+        };
+        Some((screen, pixels_per_meter * meters_per_unit))
+    }
+    fn projected(
+        &self,
+        rect: egui::Rect,
+        world: [f64; 2],
+        height: f64,
+    ) -> Option<(egui::Pos2, f64)> {
         let c = &self.camera;
         let back = c.back();
         let right = glam::DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
@@ -1782,9 +1810,12 @@ impl Projection {
             return None;
         }
         let scale = rect.height() as f64 / (2. * c.tan_half_fov() * depth);
-        Some(egui::pos2(
-            rect.center().x + (d.dot(right) * scale) as f32,
-            rect.center().y - (d.dot(up) * scale) as f32,
+        Some((
+            egui::pos2(
+                rect.center().x + (d.dot(right) * scale) as f32,
+                rect.center().y - (d.dot(up) * scale) as f32,
+            ),
+            scale,
         ))
     }
     /// 地理的な境界を球面と透視投影に沿う短い線分へ分ける。
@@ -1938,6 +1969,16 @@ impl Projection {
     pub fn world_at(&self, rect: egui::Rect, p: egui::Pos2) -> Option<[f64; 2]> {
         self.world_at_height(rect, p, self.camera.height)
     }
+    pub fn points_at_sky(&self, rect: egui::Rect, p: egui::Pos2) -> bool {
+        if self.camera.globe {
+            // 水平より下を向く視線でも、地球の縁をかすめて外れることがある。
+            return self.world_at_height(rect, p, 0.).is_none();
+        }
+        let (sin_pitch, cos_pitch) = self.camera.pitch.sin_cos();
+        let vertical = f64::from(rect.center().y - p.y) * 2. * self.camera.tan_half_fov()
+            / f64::from(rect.height());
+        cos_pitch * vertical > sin_pitch
+    }
     /// 指定標高の平面・球面と視線の交点。掴んだ地形の高さをドラッグ中に維持する。
     pub fn world_at_height(
         &self,
@@ -2041,6 +2082,100 @@ fn wire_control(ui: &mut egui::Ui, wire: &mut u32) {
     .response
     .on_hover_text("ワイヤーフレーム表示");
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct DisplaySettings {
+    maximum: Option<u32>,
+    quality: f64,
+    slope: Option<f32>,
+    shade: f32,
+    foot_radius: u32,
+    foot_depth: u32,
+    gpu_culling: bool,
+    gpu_planning: bool,
+    join: bool,
+    animate: bool,
+    borders: bool,
+    colors: bool,
+    wire: u32,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        let camera = selection::Camera::default();
+        Self {
+            maximum: None,
+            quality: camera.lod_quality,
+            slope: None,
+            shade: 1.,
+            foot_radius: camera.foot_lowering_radius_m,
+            foot_depth: camera.foot_lowering_depth_m,
+            gpu_culling: false,
+            gpu_planning: false,
+            join: true,
+            animate: true,
+            borders: false,
+            colors: false,
+            wire: 0,
+        }
+    }
+}
+
+impl DisplaySettings {
+    pub fn controls(&mut self, ui: &mut egui::Ui, terrain: Option<&TerrainView>) {
+        let (min, max) = terrain.and_then(TerrainView::level_limits).unwrap_or((4, 13));
+        let mut maximum = self.maximum.unwrap_or(max).clamp(min, max);
+        ui.strong("自動LOD");
+        if ui
+            .add(egui::Slider::new(&mut maximum, min..=max).prefix("z").text("レベル上限"))
+            .changed()
+        {
+            self.maximum = Some(maximum);
+        }
+        ui.add(egui::Slider::new(&mut self.quality, 0.5..=4.).text("精細度"));
+        ui.separator();
+        let mut slope = self.slope.unwrap_or_else(|| terrain.map_or(0.25, |t| t.app.default_slope));
+        if ui.add(egui::Slider::new(&mut slope, 0.0..=1.).text("傾き調整")).changed() {
+            self.slope = Some(slope);
+        }
+        ui.add(egui::Slider::new(&mut self.shade, 0.0..=3.).text("地形の陰影の強さ"));
+        ui.add(
+            egui::Slider::new(&mut self.foot_radius, 0..=selection::MAX_FOOT_LOWERING_RADIUS_M)
+                .suffix(" m")
+                .text("足元を下げる半径"),
+        )
+        .on_hover_text("景色モードに適用します。半径の 2 倍の距離で元の地形につなぎます。0 m で無効にします。");
+        ui.add_enabled(
+            self.foot_radius > 0,
+            egui::Slider::new(&mut self.foot_depth, 1..=selection::MAX_FOOT_LOWERING_DEPTH_M)
+                .suffix(" m")
+                .text("足元を下げる深さ"),
+        )
+        .on_hover_text("設定した半径の内側を、カメラから何 m 下まで下げるかを指定します。");
+        ui.add_enabled_ui(!self.gpu_planning, |ui| {
+            ui.checkbox(&mut self.gpu_culling, "GPUカリング＋間接描画（試験）");
+        });
+        ui.checkbox(&mut self.gpu_planning, "GPUで可視判定・分割計画（試験）");
+        if let Some(terrain) = terrain {
+            let (pending, error) = terrain.app.renderer.planning_status();
+            if self.gpu_planning && pending {
+                ui.small("GPU分割計画を準備中");
+            }
+            if let Some(error) = error {
+                ui.colored_label(egui::Color32::RED, error);
+            }
+        }
+        ui.checkbox(&mut self.join, "境界接合");
+        ui.checkbox(&mut self.animate, "レベル切り替えをアニメーション");
+        ui.checkbox(&mut self.borders, "タイル境界");
+        ui.checkbox(&mut self.colors, "タイルをレベル別に色分け");
+        wire_control(ui, &mut self.wire);
+        if let Some(terrain) = terrain {
+            ui.small(&terrain.app.status);
+        }
+    }
+}
+
 /// 通常ビューワーへ埋め込む3D地形表示。
 pub struct TerrainView {
     label: String,
@@ -2328,7 +2463,18 @@ impl TerrainView {
         ) {
             // 方角だけなら全方位の準備を中断せず、そのまま描画方向だけ変える。
             if !self.app.path.is_empty() && !before.same_preparation(&self.app.camera) {
-                self.app.restore_remembered_scene();
+                let after = &self.app.camera;
+                let height_only = before.observer
+                    && before.center == after.center
+                    && before.height != after.height
+                    && before.yaw == after.yaw
+                    && before.pitch == after.pitch
+                    && before.fov_y == after.fov_y
+                    && before.viewport == after.viewport;
+                // 高さの微調整で、以前の画角で作った地形に戻すと稜線が揺れる。
+                if !height_only {
+                    self.app.restore_remembered_scene();
+                }
                 self.app.queued = true;
                 self.app.scene_pending = true;
                 self.app.settled = false;
@@ -2436,68 +2582,41 @@ impl TerrainView {
             self.select_level(selected);
         }
     }
-    pub fn lod_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        if let (Some(min), Some(max)) = (
-            self.app.catalog.keys().map(|k| k.0).min(),
-            self.app.catalog.keys().map(|k| k.0).max(),
-        ) {
-            let mut maximum = if self.app.camera.auto {
-                self.app.camera.maximum
-            } else {
-                self.automatic_maximum.unwrap_or(max)
-            };
-            if ui
-                .add(
-                    egui::Slider::new(&mut maximum, min..=max)
-                        .prefix("z")
-                        .text("レベル上限"),
-                )
-                .changed()
-            {
-                if self.app.camera.auto {
-                    self.app.camera.maximum = maximum;
-                } else {
-                    self.automatic_maximum = Some(maximum);
-                }
-                changed = true;
+    fn level_limits(&self) -> Option<(u32, u32)> {
+        self.app.catalog_maximum.map(|max| (self.app.base_level, max))
+    }
+
+    pub fn apply_display_settings(&mut self, settings: &DisplaySettings) {
+        let maximum = self
+            .level_limits()
+            .map(|(min, max)| settings.maximum.unwrap_or(max).clamp(min, max));
+        let camera = &mut self.app.camera;
+        let lod_changed = camera.lod_quality != settings.quality
+            || (camera.auto && maximum.is_some_and(|value| camera.maximum != value));
+        if camera.auto {
+            if let Some(maximum) = maximum {
+                camera.maximum = maximum;
             }
+        } else {
+            self.automatic_maximum = maximum;
         }
-        changed |= ui
-            .add(egui::Slider::new(&mut self.app.camera.lod_quality, 0.5..=4.).text("精細度"))
-            .changed();
-        if changed && self.app.camera.auto {
+        camera.lod_quality = settings.quality;
+        camera.gpu_culling = settings.gpu_culling;
+        camera.gpu_planning = settings.gpu_planning;
+        camera.foot_lowering_radius_m = settings.foot_radius;
+        camera.foot_lowering_depth_m = settings.foot_depth;
+        self.app.settings[0] = settings.slope.unwrap_or(self.app.default_slope);
+        self.app.settings[1] = settings.shade;
+        self.app.join = settings.join;
+        self.app.animate = settings.animate;
+        self.app.borders = settings.borders;
+        self.app.colors = settings.colors;
+        self.app.wire = settings.wire;
+        if lod_changed && camera.auto {
             self.app.queued = true;
             self.app.settled = false;
             self.app.last_interaction = Instant::now();
         }
-    }
-    /// 表示設定タブだけを戻し、視点・読込データ・固定レベルの選択は維持する。
-    pub fn reset_display_settings(&mut self) {
-        self.app.settings = [self.app.default_slope, 1., 0.];
-        self.app.join = true;
-        self.app.animate = true;
-        self.app.borders = false;
-        self.app.colors = false;
-        self.app.wire = 0;
-        self.app.camera.gpu_culling = false;
-        self.app.camera.gpu_planning = false;
-        self.app.camera.lod_quality = selection::Camera::default().lod_quality;
-        let maximum = self
-            .app
-            .catalog
-            .keys()
-            .map(|k| k.0)
-            .max()
-            .unwrap_or_else(|| selection::Camera::default().maximum);
-        if self.app.camera.auto {
-            self.app.camera.maximum = maximum;
-        } else {
-            self.automatic_maximum = Some(maximum);
-        }
-        self.app.queued = true;
-        self.app.settled = false;
-        self.app.last_interaction = Instant::now();
     }
 
     pub fn set_haze_strength(&mut self, strength: f64) {
@@ -2516,32 +2635,10 @@ impl TerrainView {
     pub fn level_colors(&self) -> bool {
         self.app.colors
     }
-    pub fn display_controls(&mut self, ui: &mut egui::Ui) {
-        ui.add(egui::Slider::new(&mut self.app.settings[0], 0.0..=1.).text("傾き調整"));
-        ui.add(egui::Slider::new(&mut self.app.settings[1], 0.0..=3.).text("地形の陰影の強さ"));
-        ui.add_enabled_ui(!self.app.camera.gpu_planning, |ui| {
-            ui.checkbox(
-                &mut self.app.camera.gpu_culling,
-                "GPUカリング＋間接描画（試験）",
-            );
-        });
-        ui.checkbox(
-            &mut self.app.camera.gpu_planning,
-            "GPUで可視判定・分割計画（試験）",
-        );
-        let (pending, error) = self.app.renderer.planning_status();
-        if self.app.camera.gpu_planning && pending {
-            ui.small("GPU分割計画を準備中");
-        }
-        if let Some(error) = error {
-            ui.colored_label(egui::Color32::RED, error);
-        }
-        ui.checkbox(&mut self.app.join, "境界接合");
-        ui.checkbox(&mut self.app.animate, "レベル切り替えをアニメーション");
-        ui.checkbox(&mut self.app.borders, "タイル境界");
-        ui.checkbox(&mut self.app.colors, "タイルをレベル別に色分け");
-        wire_control(ui, &mut self.app.wire);
-        ui.small(&self.app.status);
+    pub fn set_surface_grid(&mut self, enabled: bool, spacing_m: u32, reference_y: Option<f64>) {
+        self.app.camera.surface_grid = enabled;
+        self.app.camera.surface_grid_spacing_m = spacing_m;
+        self.app.camera.surface_grid_reference_y = reference_y.map(|y| y * shared_data::WORLD);
     }
     /// 俯瞰・景色とも、一枚の広域範囲で中景全体のLODを落とさない。
     /// 距離が2倍になるごとに、投影画素密度に対応する一段粗い画像へ移る。
@@ -3220,6 +3317,8 @@ mod projection_tests {
             let angles = projection
                 .observer_grab_angles(rect, anchor, 0., pointer)
                 .unwrap();
+            // 右下への左ドラッグは、空の場合と同じく方位を増やし、傾きを減らす。
+            assert!(angles[0] > camera.yaw && angles[1] < camera.pitch);
             let eye = camera.eye();
             camera.set_observer(
                 [eye[0], eye[1]],
@@ -3399,6 +3498,33 @@ mod projection_tests {
         }
         assert!(wrapped > 0, "日付変更線の先を検証していない");
     }
+    #[test]
+    fn overview_detects_sky_outside_the_globe_and_near_the_horizon() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1000.));
+        let center = selection::lonlat(138.7274, 35.3606).map(|v| v / shared_data::WORLD);
+        let mut camera = selection::Camera {
+            globe: true,
+            height: 0.,
+            ..Default::default()
+        };
+        camera.set_map_view(center, 3., 0., 0., [1600., 1000.]);
+        let mut projection = Projection { camera };
+        assert!(!projection.points_at_sky(rect, rect.center()));
+        assert!(projection.points_at_sky(rect, rect.left_top()));
+
+        let tilt = 80_f64.to_radians();
+        projection.camera.set_map_view(center, 11.5, 0., tilt, [1600., 1000.]);
+        let horizontal_y = rect.center().y
+            - (projection.camera.pitch.tan() * f64::from(rect.height())
+                / (2. * projection.camera.tan_half_fov())) as f32;
+        let just_below_horizontal = egui::pos2(rect.center().x, horizontal_y + 4.);
+        assert!(projection.points_at_sky(rect, just_below_horizontal));
+        assert!(!projection.points_at_sky(rect, rect.center()));
+        projection.camera.globe = false;
+        assert!(!projection.points_at_sky(rect, just_below_horizontal));
+        assert!(projection.points_at_sky(rect, rect.center_top()));
+    }
+
     #[test]
     fn sea_level_plane_uses_the_same_camera_for_pan_zoom_orbit_and_picking() {
         let rect = egui::Rect::from_min_size(egui::pos2(40., 70.), egui::vec2(1600., 1000.));
@@ -3639,6 +3765,27 @@ mod wire_menu_tests {
 mod remembered_scene_tests {
     use super::*;
     #[test]
+    fn scale_at_a_projected_pin_keeps_an_eastward_arrow_the_same_size() {
+        let center = selection::lonlat(139., 35.);
+        let world = center.map(|v| v / shared_data::WORLD);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        for distance in [1000., 10000.] {
+            let projection = Projection {
+                camera: selection::Camera {
+                    center,
+                    height: 0.,
+                    distance,
+                    pitch: 0.7,
+                    globe: true,
+                    ..Default::default()
+                },
+            };
+            let (anchor, scale) = projection.screen_with_scale(rect, world, 0.).unwrap();
+            let tip = projection.screen(rect, [world[0] + 72. / scale, world[1]], 0.).unwrap();
+            assert!((tip.distance(anchor) - 72.).abs() < 0.1);
+        }
+    }
+    #[test]
     fn orbit_cache_direction_uses_target_instead_of_moving_eye() {
         let a = selection::Camera {
             distance: 1_000_000.,
@@ -3842,6 +3989,37 @@ mod remembered_scene_tests {
                 "操作の更新で形状遷移が始まった"
             );
         }
+        Ok(())
+    }
+    #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "実機 GPU で地形を準備する")]
+    fn observer_height_adjustment_does_not_restore_an_old_mesh() -> Result<()> {
+        let Some(app) = app() else {
+            return Ok(());
+        };
+        let mut terrain = TerrainView {
+            label: String::new(),
+            app,
+            automatic_maximum: None,
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let world = [0.8856, 0.3918];
+        terrain.set_observer_camera(world, 325., 0.2, 0.01, 0.86, rect);
+        let packet = Packet::constant_plane((13, 7254, 3209), 330.)?;
+        let current = terrain.app.renderer.upload(&packet, 4)?;
+        let old = terrain.app.renderer.upload(&packet, 8)?;
+        terrain.app.shown = vec![Arc::clone(&current)];
+        let mut remembered = terrain.app.camera.clone();
+        remembered.fov_y -= 0.01;
+        terrain.app.remembered.push_back(RememberedScene {
+            camera: remembered,
+            tiles: vec![old],
+            background: Vec::new(),
+        });
+        terrain.app.path = "terrain.sqlite3".into();
+        terrain.set_observer_camera(world, 312., 0.2, 0.01, 0.86, rect);
+        assert!(Arc::ptr_eq(&terrain.app.shown[0], &current));
+        assert!(terrain.app.queued);
         Ok(())
     }
     #[test]
