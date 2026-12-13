@@ -142,7 +142,9 @@ struct Params {
     gain_uv0: [f32; 4],
     gain_uv1: [f32; 4],
     visibility: [f32; 4],
+    grid: [f32; 4],
 }
+
 #[derive(Default)]
 struct Cache {
     uniform: Option<wgpu::Buffer>,
@@ -745,6 +747,7 @@ impl Renderer {
             .enumerate()
         {
             let mut params = command.map_or(Params::zeroed(), |c| Params {
+                grid: [0.; 4],
                 earth: [0.; 4],
                 eye: [0.; 4],
                 area: [
@@ -804,6 +807,14 @@ impl Renderer {
                             ),
                 ],
             });
+            if command.is_none() && camera.surface_grid {
+                // 表示をオンにした地点での水平距離を、固定した投影間隔へ換算する。
+                let reference_y = camera.surface_grid_reference_y.unwrap_or(camera.center[1]);
+                let scale = crate::globe::latitude(reference_y).cos();
+                let spacing = f64::from(camera.surface_grid_spacing_m.clamp(10, 10000)) / scale;
+                let [x, y] = camera.center.map(|v| v.rem_euclid(spacing) as f32);
+                params.grid = [x, y, spacing as f32, f32::from(heights == [0., 0.])];
+            }
             if command.is_none() && camera.globe {
                 let latitude = crate::globe::latitude(camera.center[1]);
                 let back = camera.back();
@@ -2257,6 +2268,9 @@ mod tests {
                 }
             }
             camera.globe = (10..=12).contains(&mode);
+            camera.surface_grid = mode == 35 || mode == 37;
+            camera.surface_grid_spacing_m = 16;
+            camera.surface_grid_reference_y = Some(WORLD / 2.);
             camera.height = if mode == 12 {
                 60000.
             } else if (10..=12).contains(&mode) {
@@ -2266,6 +2280,24 @@ mod tests {
             };
             let coordinates = (0..width)
                 .map(|x| {
+                    if mode >= 35 {
+                        return [
+                            (x + 16 + x.saturating_sub(64)) as f32,
+                            8.,
+                            if mode == 35 && x < 32 {
+                                0.55
+                            } else if mode == 35 && (64..96).contains(&x) {
+                                0.3
+                            } else if mode == 35 && (96..128).contains(&x) {
+                                0.4
+                            } else if x < 128 {
+                                1.
+                            } else {
+                                -1.
+                            },
+                            if x < 256 { 10000. } else { 0. },
+                        ];
+                    }
                     if (10..=12).contains(&mode) {
                         return [
                             ((if mode == 10 { 1. } else { 100000. }) / camera.scale()) as f32,
@@ -2449,7 +2481,13 @@ mod tests {
                 invisible.tint = [0.; 4];
                 commands.push(invisible);
             }
-            renderer.render(
+            let render = if mode == 37 {
+                Renderer::render_flat
+            } else {
+                Renderer::render
+            };
+            render(
+                &renderer,
                 &device,
                 &queue,
                 &mut encoder,
@@ -2483,6 +2521,38 @@ mod tests {
             rx.recv().unwrap().unwrap();
             let bytes = read.slice(..).get_mapped_range();
             for (x, pixel) in bytes.chunks_exact(4).enumerate() {
+                if mode >= 35 {
+                    if x >= 256 {
+                        assert_eq!(pixel[0], 0, "空にグリッドが出ている");
+                    } else {
+                        let show_grid = mode == 37 || (mode == 35 && x < 128);
+                        let cell = (x + x.saturating_sub(64)) % 16;
+                        let surface: f32 = if mode == 35 && x < 32 {
+                            140.25
+                        } else if mode == 35 && (64..96).contains(&x) {
+                            76.5
+                        } else if mode == 35 && (96..128).contains(&x) {
+                            102.
+                        } else {
+                            255.
+                        };
+                        if show_grid && cell == 0 {
+                            let expected = surface + (255. - surface) * 0.44;
+                            assert!(
+                                pixel[0].abs_diff(expected.round() as u8) <= 2,
+                                "格子線と地表の明暗差が不正: mode={mode}, x={x}, {pixel:?}"
+                            );
+                        } else if show_grid && x == 33 {
+                            assert!(pixel[0] < 230, "白い地表で格子線の縁が見えない");
+                        } else if !show_grid || cell == 8 {
+                            assert!(
+                                pixel[0].abs_diff(surface.round() as u8) <= 1,
+                                "背景や格子の外の色が変わった"
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if mode == 11 {
                     assert!(
                         pixel[0] < 248 && pixel[2] > pixel[0] + 3,

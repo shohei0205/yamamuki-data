@@ -2,6 +2,9 @@ use crate::shared_data::{ERRORS, Key, WORLD};
 use glam::DVec3;
 use std::collections::{BTreeSet, HashMap};
 
+pub(crate) const MAX_FOOT_LOWERING_RADIUS_M: u32 = 500;
+pub(crate) const MAX_FOOT_LOWERING_DEPTH_M: u32 = 500;
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
     pub center: [f64; 2],
@@ -23,6 +26,16 @@ pub struct Camera {
     pub fov_y: f64,
     /// 展望では読み込みと曲面評価を全方位で準備し、描画時だけ視野で絞る。
     pub observer: bool,
+    #[serde(default = "default_foot_lowering_radius")]
+    pub foot_lowering_radius_m: u32,
+    #[serde(default = "default_foot_lowering_depth")]
+    pub foot_lowering_depth_m: u32,
+    #[serde(default)]
+    pub surface_grid: bool,
+    #[serde(default = "default_surface_grid_spacing")]
+    pub surface_grid_spacing_m: u32,
+    #[serde(default)]
+    pub surface_grid_reference_y: Option<f64>,
     #[serde(default)]
     pub globe: bool,
     #[serde(default = "default_haze_strength")]
@@ -32,6 +45,15 @@ pub struct Camera {
     /// 可視判定・分割・接合計画もGPUに移す比較用の設定。
     #[serde(default)]
     pub gpu_planning: bool,
+}
+fn default_foot_lowering_radius() -> u32 {
+    50
+}
+fn default_surface_grid_spacing() -> u32 {
+    100
+}
+fn default_foot_lowering_depth() -> u32 {
+    5
 }
 fn default_haze_strength() -> f64 {
     1.
@@ -59,6 +81,11 @@ impl Default for Camera {
             mesh_pixels: 3.0,
             fov_y: std::f64::consts::FRAC_PI_4,
             observer: false,
+            foot_lowering_radius_m: default_foot_lowering_radius(),
+            foot_lowering_depth_m: default_foot_lowering_depth(),
+            surface_grid: false,
+            surface_grid_spacing_m: default_surface_grid_spacing(),
+            surface_grid_reference_y: None,
             globe: false,
             haze_strength: 1.,
             gpu_culling: false,
@@ -118,6 +145,18 @@ impl Camera {
             self.center[1] + back.z * self.distance / scale,
             self.height + back.y * self.distance,
         ]
+    }
+    pub fn surface_eye(&self) -> [f64; 3] {
+        if !self.globe {
+            return self.eye();
+        }
+        let eye = self.back() * self.distance + DVec3::Y * self.height;
+        let [x, y] = crate::globe::world(self.center, eye);
+        let vertical = eye.y + crate::globe::RADIUS;
+        let horizontal = eye.x.hypot(eye.z);
+        // 球の半径を直接引くより、地表付近で精度を保ちやすい。
+        let height = eye.y + horizontal.powi(2) / (vertical.hypot(horizontal) + vertical);
+        [x, y, height]
     }
     pub fn set_observer(
         &mut self,
@@ -494,7 +533,16 @@ pub(crate) fn progressive_selection(
         .collect()
 }
 
+#[cfg(test)]
 pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
+    select_with_coverage(catalog, camera, |_, _| true)
+}
+
+pub(crate) fn select_with_coverage(
+    catalog: &HashMap<Key, usize>,
+    camera: &Camera,
+    can_refine: impl Fn(Key, u32) -> bool,
+) -> Vec<Key> {
     let levels = catalog.keys().map(|k| k.0).collect::<BTreeSet<_>>();
     let Some(&minimum) = levels.first() else {
         return Vec::new();
@@ -535,7 +583,7 @@ pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
                 ))
                 .next()
                 .copied();
-            let children = if let Some(z) = next {
+            let children = if let Some(z) = next.filter(|&z| can_refine(key, z)) {
                 if z == key.0 + 1 {
                     (0..2)
                         .flat_map(|y| (0..2).map(move |x| (z, key.1 * 2 + x, key.2 * 2 + y)))
@@ -569,7 +617,14 @@ pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
             selected.remove(&key);
             selected.extend(children);
         }
-        balance_neighbors(&mut selected, catalog, camera, face_budget, tile_budget);
+        balance_neighbors(
+            &mut selected,
+            catalog,
+            camera,
+            face_budget,
+            tile_budget,
+            &can_refine,
+        );
     }
     selected.into_iter().collect()
 }
@@ -589,6 +644,7 @@ fn balance_neighbors(
     camera: &Camera,
     budget: usize,
     tile_budget: usize,
+    can_refine: &impl Fn(Key, u32) -> bool,
 ) {
     loop {
         let keys: Vec<_> = selected.iter().copied().collect();
@@ -603,6 +659,9 @@ fn balance_neighbors(
         let faces: usize = selected.iter().map(|k| catalog[k]).sum();
         let mut changed = false;
         for key in coarse {
+            if !can_refine(key, key.0 + 1) {
+                continue;
+            }
             let children: Vec<_> = (0..2)
                 .flat_map(|y| (0..2).map(move |x| (key.0 + 1, key.1 * 2 + x, key.2 * 2 + y)))
                 .filter(|k| catalog.contains_key(k) && camera.projected(*k).0)
@@ -773,13 +832,13 @@ mod tests {
         camera.pitch = 1.56;
         let mut catalog = HashMap::from([(coarse, 50), (fine, 50), ((7, 1, 0), 1000)]);
         let mut selected = BTreeSet::from([coarse, fine]);
-        balance_neighbors(&mut selected, &catalog, &camera, 100, 96);
+        balance_neighbors(&mut selected, &catalog, &camera, 100, 96, &|_, _| true);
         assert!(selected.contains(&fine));
         assert!(selected.contains(&coarse));
         for z in 7..=12 {
             catalog.insert((z, (1 << (z - 6)) - 1, 0), 50);
         }
-        balance_neighbors(&mut selected, &catalog, &camera, 250000, 96);
+        balance_neighbors(&mut selected, &catalog, &camera, 250000, 96, &|_, _| true);
         assert!(selected.contains(&fine));
         assert!(selected.contains(&(12, 63, 0)));
         assert!(selected.iter().map(|k| catalog[k]).sum::<usize>() <= 250000);
