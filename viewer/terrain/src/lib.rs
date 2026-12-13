@@ -16,6 +16,7 @@ mod landcover;
 mod point_visibility;
 #[path = "shared_selection.rs"]
 mod selection;
+pub use selection::OBSERVER_MIN_FOV_DEGREES;
 mod shared_data;
 mod shared_field;
 mod shared_patches;
@@ -112,7 +113,7 @@ fn worker(
             .map_or(2, usize::from)
             .clamp(1, 8);
         let mut next = None;
-        let mut last_selection: Option<Instant> = None;
+        let mut last_selection: Option<(Instant, selection::Camera, Vec<Key>)> = None;
         loop {
             let mut request = if let Some(request) = next.take() {
                 request
@@ -128,9 +129,14 @@ fn worker(
             request.camera.level_errors_m = db.level_errors;
             request.camera.coarse_level_errors_m = db.coarse_level_errors;
             let started = Instant::now();
-            let target = db.select(&request.camera);
+            // 同じ地点で拡大するときは、細かくした区画を予算内でさらに分割する。
+            let previous = last_selection
+                .as_ref()
+                .filter(|(_, camera, _)| request.camera.can_extend_observer_lod(camera))
+                .map_or(&[][..], |(_, _, keys)| keys);
+            let target = db.select(&request.camera, previous);
             // 目標との実際の差をワーカーで判定し、2段以上なら要求間隔も待たない。
-            if let (Some(displayed), Some(last)) = (&request.displayed, last_selection) {
+            if let (Some(displayed), Some((last, _, _))) = (&request.displayed, &last_selection) {
                 if selection::level_gap(&target, displayed) < 2 {
                     let wait = Duration::from_millis(200).saturating_sub(last.elapsed());
                     if !wait.is_zero() {
@@ -163,12 +169,12 @@ fn worker(
                 )));
                 continue;
             }
-            last_selection = Some(Instant::now());
             send(Message::Selected(
                 request.version,
                 keys.clone(),
                 remaining_gap,
             ));
+            last_selection = Some((Instant::now(), request.camera.clone(), target));
             let mut interrupted = false;
             // 近景の詳細待ちに全国最粗レベルを露出させない。祖先を先に背景へ渡す。
             let fallback = if request.camera.auto && request.displayed.is_some() {
@@ -258,20 +264,24 @@ type PlannedField = (Key, shared_field::Field, u32, f64, bool);
 // 同じ優先順位・同順位なら元の添字の小さい順を保ち、全区画の再走査を避ける。
 #[derive(Debug)]
 struct PreparationCandidate {
+    visible: bool,
     priority: f64,
     index: usize,
 }
 impl PartialEq for PreparationCandidate {
     fn eq(&self, other: &Self) -> bool {
-        self.priority.to_bits() == other.priority.to_bits() && self.index == other.index
+        self.visible == other.visible
+            && self.priority.to_bits() == other.priority.to_bits()
+            && self.index == other.index
     }
 }
 impl Eq for PreparationCandidate {}
 impl Ord for PreparationCandidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         other
-            .priority
-            .total_cmp(&self.priority)
+            .visible
+            .cmp(&self.visible)
+            .then_with(|| other.priority.total_cmp(&self.priority))
             .then_with(|| other.index.cmp(&self.index))
     }
 }
@@ -280,15 +290,23 @@ impl PartialOrd for PreparationCandidate {
         Some(self.cmp(other))
     }
 }
-fn limit_preparation_samples(planned: &mut [PlannedField], budget: u64) {
+fn limit_preparation_samples(
+    planned: &mut [PlannedField],
+    budget: u64,
+    visible: impl Fn(&PlannedField) -> bool,
+) {
     let mut samples = planned
         .iter()
         .map(|p| u64::from(p.2 + 1).pow(2))
         .sum::<u64>();
+    if samples <= budget {
+        return;
+    }
     let mut heap = std::collections::BinaryHeap::new();
     for (index, p) in planned.iter().enumerate() {
         if p.2 > 16 {
             heap.push(PreparationCandidate {
+                visible: visible(p),
                 priority: p.3 / p.2 as f64,
                 index,
             });
@@ -305,7 +323,7 @@ fn limit_preparation_samples(planned: &mut [PlannedField], budget: u64) {
         if p.2 > 16 {
             heap.push(PreparationCandidate {
                 priority: p.3 / p.2 as f64,
-                index: candidate.index,
+                ..candidate
             });
         }
     }
@@ -869,7 +887,10 @@ impl App {
                 planned.push((key, field, n, pixels, true));
             }
         }
-        limit_preparation_samples(&mut planned, sample_budget);
+        // 全方位の準備が予算を超えたら、画面外の格子から粗くする。
+        limit_preparation_samples(&mut planned, sample_budget, |&(key, field, _, _, _)| {
+            self.camera.observer && self.camera.may_be_visible(field.world_bounds(key))
+        });
         let planned = Arc::new(planned);
         self.preparation = Some((stamp, planned.clone()));
         self.preparation_camera = Some(self.camera.clone());
@@ -2043,10 +2064,13 @@ fn projected_material_bands(
         .fold(0., f64::max)
         .max(radius);
     let limit = if c.observer {
-        observer_limit.max(radius)
+        // 遠景は広域画像で覆い、画角を狭めても近・中景だけを精細化する。
+        const DETAIL_RADIUS_M: f64 = 64_000.;
+        observer_limit.min(DETAIL_RADIUS_M / (scale * shared_data::WORLD))
     } else {
         limit
     };
+    radius = radius.min(limit);
     for _ in 0..20 {
         let bounds = [
             center[0] - radius,
@@ -2066,6 +2090,9 @@ fn projected_material_bands(
             break;
         }
         radius *= 2.;
+        if c.observer {
+            radius = radius.min(limit);
+        }
     }
     result
 }
@@ -3399,7 +3426,7 @@ mod projection_tests {
             [area(0.1), area(0.00001), area(0.01)],
         );
         assert!(bands.len() > 8 && bands.len() <= 21);
-        for pair in bands[1..].windows(2) {
+        for pair in bands[1..bands.len() - 1].windows(2) {
             let r0 = pair[0].0[2] - pair[0].0[0];
             let r1 = pair[1].0[2] - pair[1].0[0];
             assert!((r1 / r0 - 2.).abs() < 1e-7);
@@ -3407,7 +3434,24 @@ mod projection_tests {
         }
         // 近景の外に出ても、数km先にz8等の広域密度を使わない。
         assert!(bands[4].1 > 14.);
-        assert!(bands.last().unwrap().0[0] <= area(0.01)[0]);
+        let detail_radius = |band: &([f64; 4], f64)| {
+            (band.0[2] - cx) * shared_data::WORLD * camera.preparation_scale()
+        };
+        assert!((detail_radius(bands.last().unwrap()) - 64_000.).abs() < 1e-6);
+        assert_eq!(bands[0].0, area(0.1));
+
+        let mut zoomed = camera.clone();
+        zoomed.fov_y = 15f64.to_radians();
+        let zoomed_bands = projected_material_bands(
+            &zoomed,
+            rect,
+            0.00002,
+            [area(0.1), area(0.00001), area(0.01)],
+        );
+        assert_eq!(zoomed_bands[0], bands[0]);
+        assert_eq!(zoomed_bands.len(), bands.len());
+        assert!((detail_radius(zoomed_bands.last().unwrap()) - 64_000.).abs() < 1e-6);
+        assert!(zoomed_bands[1].1 > bands[1].1);
     }
     #[test]
     fn tilted_orbit_uses_projected_density_beyond_the_near_texture() {
@@ -4165,6 +4209,16 @@ mod remembered_scene_tests {
         );
     }
     #[test]
+    fn preparation_budget_preserves_visible_terrain_first() {
+        let field = shared_field::Field::default();
+        let near = (13, 0, 0);
+        let mut planned = [(near, field, 64, 16., false), ((13, 0, 1), field, 64, 512., false)];
+        limit_preparation_samples(&mut planned, 65 * 65 + 17 * 17, |entry| entry.0 == near);
+        assert_eq!(planned[0].2, 64);
+        assert_eq!(planned[1].2, 16);
+    }
+
+    #[test]
     fn preparation_heap_keeps_the_exact_original_reduction_order() {
         for count in [1, 16, 80, 257] {
             let planned = (0..count)
@@ -4198,7 +4252,7 @@ mod remembered_scene_tests {
                     reference[index].2 /= 2;
                 }
                 let mut actual = planned.clone();
-                limit_preparation_samples(&mut actual, budget);
+                limit_preparation_samples(&mut actual, budget, |_| false);
                 assert_eq!(actual, reference, "count={count} budget={budget}");
             }
         }

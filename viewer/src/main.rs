@@ -3,7 +3,7 @@
     windows_subsystem = "windows"
 )]
 
-use yamamuki_terrain_view::direct_material::Interpolation;
+use yamamuki_terrain_view::{OBSERVER_MIN_FOV_DEGREES, direct_material::Interpolation};
 mod appearance;
 mod boundaries;
 mod coverage;
@@ -567,7 +567,7 @@ impl Viewer {
                             }
                         }
                         let mut degrees = self.observer.as_ref().map_or(self.observer_fov, |o| o.fov).to_degrees();
-                        if ui.add(egui::Slider::new(&mut degrees, 15.0..=100.0)
+                        if ui.add(egui::Slider::new(&mut degrees, OBSERVER_MIN_FOV_DEGREES..=100.0)
                             .text("視野角（度）")).changed() {
                             self.observer_fov = degrees.to_radians();
                             if let Some(observer) = &mut self.observer {
@@ -2950,7 +2950,7 @@ impl eframe::App for Viewer {
                                 observer.eye_offset += f64::from(scroll) / 10.;
                             } else {
                                 observer.fov = (observer.fov * (-f64::from(scroll) * 0.002).exp())
-                                    .clamp(15f64.to_radians(), 100f64.to_radians());
+                                    .clamp(OBSERVER_MIN_FOV_DEGREES.to_radians(), 100f64.to_radians());
                             }
                         } else if self.active_terrain().is_some() {
                             let center = self.view.center;
