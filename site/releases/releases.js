@@ -7,6 +7,7 @@ const categories = new Map([
   ["gsi-peaks", { label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
   ["gsi-terrain", { label: "地形", directory: "terrain" }],
   ["esa-worldcover", { label: "地表", directory: "surface/esa_worldcover" }],
+  ["gsi-elevation", { label: "全国標高", directory: "surface/gsi_elevation" }],
   ["viewer", { label: "データビューワ", directory: "viewer" }],
   ["other", { label: "その他", directory: "" }],
 ])
