@@ -2,6 +2,7 @@
 
 const repository = "shohei0205/yamamuki-data"
 const releaseBase = `https://github.com/${repository}/releases`
+const hiddenReleaseTags = new Set(["peaks-20261007T084736Z-37595744056-1"])
 const categories = new Map([
   ["peaks", { label: "山頂", directory: "points" }],
   ["terrain", { label: "地形", directory: "terrain" }],
@@ -39,7 +40,7 @@ async function fetchReleases() {
   const response = await fetch("releases.json", { cache: "no-cache" })
   if (!response.ok) throw new Error(`releases.json: ${response.status}`)
   const items = await response.json()
-  return items.map(item => {
+  return items.filter(item => !hiddenReleaseTags.has(item.tag_name)).map(item => {
     const dataset = [...datasets.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     const category = datasets.get(dataset)?.category ??
       [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`)) ?? "other"
