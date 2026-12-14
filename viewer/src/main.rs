@@ -135,6 +135,8 @@ struct Observer {
     from_pin: bool,
     point_index: Option<usize>,
     terrain_elevation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_ground_elevation: Option<f64>,
     height_revision: Option<(u32, i32, i32, u32)>,
     world: [f64; 2],
     elevation: f64,
@@ -328,6 +330,7 @@ impl Viewer {
                 self.observer_eye_offset = DEFAULT_OBSERVER_EYE_OFFSET;
                 self.observer_fov = DEFAULT_OBSERVER_FOV;
                 if let Some(observer) = &mut self.observer {
+                    observer.camera_ground_elevation = None;
                     observer.eye_offset = self.observer_eye_offset;
                     observer.fov = self.observer_fov;
                 }
@@ -563,6 +566,7 @@ impl Viewer {
                             .text("加算する高さ（m）")).changed() {
                             self.observer_eye_offset = height;
                             if let Some(observer) = &mut self.observer {
+                                observer.camera_ground_elevation = None;
                                 observer.eye_offset = height;
                             }
                         }
@@ -1322,6 +1326,7 @@ impl Viewer {
             } else {
                 from_pin.then_some(elevation)
             },
+            camera_ground_elevation: None,
             height_revision: if from_pin {
                 terrain.and_then(|t| t.elevation_revision(world))
             } else {
@@ -1415,12 +1420,7 @@ impl Viewer {
         let Some(observer) = self.observer.clone() else {
             return;
         };
-        let height = observer_height(
-            observer.elevation,
-            observer.terrain_elevation,
-            observer.from_pin,
-            observer.eye_offset,
-        );
+        let height = observer.height();
         let Some(terrain) = self.active_terrain_mut() else {
             return;
         };
@@ -1480,6 +1480,7 @@ impl Viewer {
         let observer = self.observer.as_mut().unwrap();
         if observer.point_index != self.selected {
             observer.terrain_elevation = None;
+            observer.camera_ground_elevation = None;
             observer.height_revision = None;
             observer.world = observer_relocated_world(observer.world, previous_origin, world);
         }
@@ -1491,6 +1492,7 @@ impl Viewer {
             self.observer_height_job = None;
             if let Some(observer) = self.observer.as_mut() {
                 observer.terrain_elevation = Some(0.);
+                observer.camera_ground_elevation = None;
                 observer.height_revision = None;
             }
             return;
@@ -1513,8 +1515,7 @@ impl Viewer {
             {
                 match reply {
                     Ok(height) => {
-                        observer.terrain_elevation = Some(height);
-                        observer.height_revision = revision;
+                        observer.update_terrain_elevation(height, revision);
                     }
                     Err(error) => {
                         self.error = Some(format!("地形標高を取得できません: {error:#}"));
@@ -2360,7 +2361,7 @@ impl eframe::App for Viewer {
                             ui.close_menu();
                         }
                         if self.snapshot_frozen && ui.button("固定を解除").clicked() {
-                            self.resume_snapshot();
+                            self.resume_snapshot_with_framing();
                             ui.close_menu();
                         }
                         if !self.snapshot_status.is_empty() {
@@ -2708,12 +2709,23 @@ impl eframe::App for Viewer {
                 let (response, painter) =
                     ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
                 let mut rect = response.rect;
-                if self.snapshot_frozen {
-                    if let Some(size) = self.snapshot_canvas {
+                if !self.snapshot_frozen
+                    && self.snapshot_canvas.is_some()
+                    && (response.drag_started()
+                        || (response.hovered()
+                            && ctx.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO)))
+                {
+                    self.snapshot_canvas = None;
+                }
+                if let Some(size) = self.snapshot_canvas {
+                    if self.operation_playback.is_some() {
                         rect.set_width(size[0]);
                         rect.set_height(size[1]);
+                    } else {
+                        rect = snapshot::fit_snapshot_canvas(rect, size);
                     }
-                } else {
+                }
+                if !self.snapshot_frozen || self.operation_playback.is_none() {
                     self.last_canvas_size = [rect.width(), rect.height()];
                 }
                 for surface in &mut self.surfaces {
@@ -3005,12 +3017,7 @@ impl eframe::App for Viewer {
                             self.view.zoom =
                                 self.active_terrain_mut().unwrap().set_observer_camera(
                                     observer.world,
-                                    observer_height(
-                                        observer.elevation,
-                                        observer.terrain_elevation,
-                                        observer.from_pin,
-                                        observer.eye_offset,
-                                    ),
+                                    observer.height(),
                                     observer.yaw,
                                     observer.pitch,
                                     observer.fov,
@@ -3197,8 +3204,7 @@ impl eframe::App for Viewer {
                 let mut badge_offset = zoom_height + 16.;
                 painter.galley(position, zoom, appearance::INK);
                 if let Some(observer) = self.observer.as_mut() {
-                    let height = observer_height(observer.elevation, observer.terrain_elevation,
-                        observer.from_pin, observer.eye_offset);
+                    let height = observer.height();
                     let mut edited = height;
                     egui::Area::new(egui::Id::new("observer-height-controls"))
                         .order(egui::Order::Foreground)
@@ -3228,6 +3234,9 @@ impl eframe::App for Viewer {
                     stats.surfaces += images;
                     stats.surface_bytes += bytes;
                     stats.surface_pending += pending;
+                }
+                if self.show_terrain && let Some(terrain) = &self.terrain {
+                    stats.terrain_progress = Some(terrain.loading_progress());
                 }
                 self.performance.paint(
                     ui,
@@ -3642,6 +3651,30 @@ fn main() -> Result<()> {
 }
 
 // 地点を選び直しても、右ドラッグで加えた水平移動量を引き継ぐ。
+impl Observer {
+    fn height(&self) -> f64 {
+        observer_height(
+            self.elevation,
+            self.camera_ground_elevation.or(self.terrain_elevation),
+            self.from_pin,
+            self.eye_offset,
+        )
+    }
+
+    fn update_terrain_elevation(
+        &mut self,
+        height: f64,
+        revision: Option<(u32, i32, i32, u32)>,
+    ) {
+        // 同じ場所でLODが変わっても、取得済みの視点標高を跳ねさせない。
+        if self.height_revision.is_some() && self.camera_ground_elevation.is_none() {
+            self.camera_ground_elevation = self.terrain_elevation;
+        }
+        self.terrain_elevation = Some(height);
+        self.height_revision = revision;
+    }
+}
+
 fn observer_relocated_world(
     world: [f64; 2],
     previous: Option<[f64; 2]>,
@@ -3834,6 +3867,21 @@ mod tests {
         assert_eq!(observer.eye_offset, 30.);
         assert_eq!(observer.fov, 60f64.to_radians());
     }
+    #[test]
+    fn observer_keeps_its_height_when_the_same_location_gets_a_new_lod() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
+        viewer.enter_observer_at([0.8, 0.4], 0., true, None);
+        let observer = viewer.observer.as_mut().unwrap();
+        observer.update_terrain_elevation(306.9, Some((11, 1, 1, 0)));
+        assert!((observer.height() - 308.9).abs() < 1e-8);
+
+        observer.update_terrain_elevation(333.8, Some((12, 2, 2, 0)));
+        assert!((observer.height() - 308.9).abs() < 1e-8);
+        assert_eq!(observer.terrain_elevation, Some(333.8));
+        assert_eq!(observer.height_revision, Some((12, 2, 2, 0)));
+    }
+
     #[test]
     fn observer_stands_above_both_point_and_current_terrain() {
         assert_eq!(observer_height(100., Some(120.), false, 2.), 122.);

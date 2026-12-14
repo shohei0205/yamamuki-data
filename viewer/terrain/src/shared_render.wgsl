@@ -429,21 +429,30 @@ fn gridVertex(id:u32,instance:u32)->Varying{return meshVertex(id,patches[instanc
 // 足元だけを下げても、すぐ横の斜面が視界を遮る。近い範囲では視点より下に抑える。
 fn lowerGroundAtEye(input:Varying)->Varying{
  var v=input;
- if (view.extra.w&128u)!=0u||view.surfaceEye.w<=0.{return v;}
+ if view.surfaceEye.w<=0.{return v;}
  let delta=v.position.xz-view.surfaceEye.xy*view.offset.z;
  let innerRadius=view.surfaceEye.w;
  let radius=2.*innerRadius;
  let distance=length(delta);
  if distance>=radius{return v;}
- let excess=v.height-(view.surfaceEye.z-view.offset.w);
- if excess<=0.{return v;}
+ let requestedHeight=view.surfaceEye.z-view.offset.w;
+ // 周囲がカメラより高くても、半径の内側には設定深さの範囲で最大2mの視界を確保する。
+ let clearanceHeight=view.surfaceEye.z-min(view.offset.w,2.);
+ let hasSurroundings=cameraGround.z>0.;
+ let fallbackHeight=v.height-0.2*innerRadius;
+ let referenceHeight=select(fallbackHeight,cameraGround.y,hasSurroundings);
+ let targetHeight=clamp(referenceHeight,requestedHeight,clearanceHeight);
+ let cut=v.height-targetHeight;
+ if cut<=0.{return v;}
  let t=clamp((distance-innerRadius)/(radius-innerRadius),0.,1.);
  let weight=1.-t*t*(3.-2.*t);
- v.height-=excess*weight;
+ v.height-=cut*weight;
  v.position.y=v.height;
  v.clip=view.matrix*vec4(earthLocal(v.position.xz/view.offset.z,v.height),1.);
- let gradient=(6.*excess*t*(1.-t)/(radius-innerRadius))*delta/max(distance,.0001);
- v.normal=normalize(vec3(v.normal.xz*(1.-weight)-gradient*v.normal.y,v.normal.y).xzy);
+ let gradient=(6.*cut*t*(1.-t)/(radius-innerRadius))*delta/max(distance,.0001);
+ let followsTerrain=!hasSurroundings&&fallbackHeight>requestedHeight&&fallbackHeight<clearanceHeight;
+ let terrainWeight=1.-select(weight,0.,followsTerrain);
+ v.normal=normalize(vec3(v.normal.xz*terrainWeight-gradient*v.normal.y,v.normal.y).xzy);
  return v;
 }
 fn linear(c:vec3<f32>)->vec3<f32>{
@@ -474,7 +483,7 @@ fn hiddenTerrain()->Fragment{
  return Fragment(vec4(.787412,.879100,.955105,1.),vec4(0.));
 }
 @fragment fn fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
- if (view.extra.w&128u)!=0u&&cameraGround>0.{discard;}
+ if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
  if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if !front{
   if (view.extra.w&128u)!=0u{return hiddenTerrain();}
@@ -525,7 +534,7 @@ fn hiddenTerrain()->Fragment{
  out.uv=(q-records[view.flags.w].tile.xy)/records[view.flags.w].tile.z;out.bary=vec3(select(0.,1.,id%3u==0u),select(0.,1.,id%3u==1u),select(0.,1.,id%3u==2u));return lowerGroundAtEye(out);
 }
 @fragment fn control_fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
- if (view.extra.w&128u)!=0u&&cameraGround>0.{discard;}
+ if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
  if coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if any(v.uv<vec2(0.))||any(v.uv>vec2(1.)){discard;}
  if !front{
@@ -564,7 +573,7 @@ fn space(ray:vec3<f32>,glow:f32)->vec3<f32>{
 }
 struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32>, @builtin(frag_depth) depth:f32 }
 @fragment fn globe_fs(@builtin(position)pixel:vec4<f32>)->GlobeFragment{
- if (view.extra.w&128u)!=0u&&cameraGround>0.{discard;}
+ if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
  let back=normalize(view.eye.xyz-vec3(0.,view.eye.w,0.));let right=normalize(vec3(back.z,0.,-back.x));let up=cross(back,right);
  let ray=right*((pixel.x-view.frame.x*.5)*2.*view.frame.z/view.frame.y)-up*((pixel.y-view.frame.y*.5)*2.*view.frame.z/view.frame.y)-back;
  let origin=view.eye.xyz;let r=view.earth.z;let a=dot(ray,ray);let b=dot(origin,ray)+r*ray.y;

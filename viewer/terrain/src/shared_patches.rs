@@ -15,6 +15,53 @@ pub struct Plan {
     pub patches: Vec<Patch>,
     pub groups: Vec<(u32, std::ops::Range<u32>)>,
 }
+impl Plan {
+    pub(crate) fn refine_foot(
+        &mut self,
+        origin: [f64; 2],
+        eye: [f64; 2],
+        scale: f64,
+        radius: f64,
+    ) -> bool {
+        let spacing = (radius / 12.).max(1.);
+        let mut changed = false;
+        for patch in &mut self.patches {
+            let [x, y, side, n] = patch.bounds.map(f64::from);
+            let x = origin[0] + x;
+            let y = origin[1] + y;
+            let dx = eye[0] - eye[0].clamp(x, x + side);
+            let dy = eye[1] - eye[1].clamp(y, y + side);
+            if dx.hypot(dy) * scale >= 2. * radius {
+                continue;
+            }
+            // 描画格子だけを増やし、隣接パッチとの共通辺は元の格子で接合する。
+            let needed = ((side * scale / spacing).ceil() as u32)
+                .clamp(1, 256)
+                .next_power_of_two();
+            if needed > n as u32 {
+                patch.bounds[3] = needed as f32;
+                changed = true;
+            }
+        }
+        if changed {
+            self.patches.sort_by_key(|p| p.bounds[3] as u32);
+            self.groups.clear();
+            for (index, patch) in self.patches.iter().enumerate() {
+                let index = index as u32;
+                let n = patch.bounds[3] as u32;
+                if let Some((old_n, range)) = self.groups.last_mut()
+                    && *old_n == n
+                {
+                    range.end = index + 1;
+                } else {
+                    self.groups.push((n, index..index + 1));
+                }
+            }
+        }
+        changed
+    }
+}
+
 #[derive(Clone)]
 pub struct Input {
     pub origin: [f64; 2],
@@ -389,6 +436,26 @@ mod tests {
             covered_by: Vec::new(),
         }
     }
+    #[test]
+    fn foot_refinement_updates_near_patches_but_keeps_their_seams() {
+        let patch = |x| Patch {
+            bounds: [x, 0., 128., 4.],
+            edges: [32.; 4],
+            origins: [0.; 4],
+            lines: [x, x + 128., 0., 128.],
+        };
+        let mut saved = Plan {
+            patches: vec![patch(0.), patch(512.)],
+            groups: vec![(4, 0..2)],
+        };
+        assert!(saved.refine_foot([0., 0.], [64., 64.], 1., 30.));
+        assert_eq!(saved.groups, vec![(4, 0..1), (64, 1..2)]);
+        assert_eq!(saved.patches[0].bounds, patch(512.).bounds);
+        assert_eq!(saved.patches[1].lines, patch(0.).lines);
+        assert_eq!(saved.patches[1].edges, patch(0.).edges);
+        assert!(!saved.refine_foot([0., 0.], [64., 64.], 1., 30.));
+    }
+
     #[test]
     fn observer_rotation_keeps_distant_patch_density() {
         let world = crate::selection::lonlat(140.1, 36.2);
