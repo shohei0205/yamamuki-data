@@ -231,6 +231,14 @@ class GsiReleaseTests(unittest.TestCase):
                     target.create_draft('test-1', Path(folder), channel='dev')
                 gh.assert_not_called()
 
+    def test_reference_requires_matching_vector_and_annotation_hashes(self):
+        info = json.loads((target.DATA / target.INFO).read_bytes())
+        with self.assertRaisesRegex(ValueError, "全国注記"):
+            list(target.reference_annotations(target.DATA / target.INFO, info))
+        info["sourceSnapshot"]["vector"]["files"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "PMTiles"):
+            list(target.reference_annotations(target.DATA / target.INFO, info))
+
     def test_uploaded_files_are_checked_without_publishing(self):
         for channel in ('stable', 'dev'):
             for corrupt in (False, True):
@@ -238,22 +246,27 @@ class GsiReleaseTests(unittest.TestCase):
                     root = Path(folder)
                     environment = {'GH_REPO': 'owner/repo', 'GITHUB_REF': 'refs/heads/main',
                                    'GITHUB_SHA': 'abc', 'GITHUB_RUN_ID': '123'}
+                    annotations = root / "annotations.json.gz"
+                    annotations.write_bytes(gzip.compress(json.dumps([
+                        dict(id="gsi-vector:123", name="峠", type=None, latitude=35, longitude=139, elevationM=120),
+                        dict(id="gsi-vector:456", name="旧山頂", type="peak", latitude=35, longitude=139)
+                    ]).encode()))
                     def gh(*args):
                         if args[:2] == ('release', 'download'):
                             checked = Path(args[args.index('--dir') + 1])
                             checked.mkdir()
                             from scripts.distribution_parts import filenames
-                            for name in (target.FILE, target.FILE + '.gz', 'manifest.json', target.INFO, 'LICENSE.txt', *filenames('gsi-peaks')):
+                            for name in (target.FILE, target.FILE + '.gz', 'manifest.json', target.INFO, 'LICENSE.txt', 'gsi-all-points.json.gz', 'gsi-all-points-manifest.json', *filenames('gsi-peaks')):
                                 shutil.copyfile(root / name, checked / name)
                             if corrupt:
                                 (checked / target.FILE).write_bytes(b'corrupt')
                         return 'https://github.com/owner/repo/releases/tag/untagged-123\n'
-                    with patch.dict(os.environ, environment), patch.object(target.release_data, 'gh', side_effect=gh) as calls, patch.object(target.release_data, 'append_summary') as summary:
+                    with patch.object(target, "ANNOTATION_SHA256", hashlib.sha256(annotations.read_bytes()).hexdigest()), patch.dict(os.environ, environment), patch.object(target.release_data, 'gh', side_effect=gh) as calls, patch.object(target.release_data, 'append_summary') as summary:
                         if corrupt:
                             with self.assertRaisesRegex(ValueError, '一致しません'):
-                                target.create_draft('test-1', root, channel=channel)
+                                target.create_draft('test-1', root, channel=channel, annotations=annotations)
                         else:
-                            target.create_draft('test-1', root, channel=channel)
+                            target.create_draft('test-1', root, channel=channel, annotations=annotations)
                         notes = (root / 'notes.md').read_text(encoding='utf-8')
                         self.assertTrue(notes.startswith('コミット済みの国土地理院の地点 JSON を配布します。'))
                         self.assertIn(target.release_data.TEMPORARY_DRAFT_MARKER, notes.splitlines())
@@ -266,6 +279,9 @@ class GsiReleaseTests(unittest.TestCase):
                         self.assertIn('--draft', create)
                         self.assertIn('--latest=false', create)
                         self.assertIn(str(root / 'LICENSE.txt'), create)
+                        self.assertIn(str(root / 'gsi-all-points.json.gz'), create)
+                        self.assertIn(str(root / 'gsi-all-points-manifest.json'), create)
+                        self.assertIn('参考用 SHA-256', notes)
                         manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
                         self.assertEqual(manifest['metadata']['authors'][0]['name'], 'The yamamuki Authors')
                         self.assertEqual(manifest['licenseUrl'], manifest['downloadUrl'].rsplit('/', 1)[0] + '/LICENSE.txt')

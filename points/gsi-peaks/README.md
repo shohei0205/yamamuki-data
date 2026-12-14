@@ -92,6 +92,8 @@
 |---|---|
 | `gsi-peaks.json.gz` | アプリが取得する地点データ。manifest の `downloadUrl` から取得する |
 | `manifest.json` | 地点データの取得先・サイズ・ハッシュ・件数・出典 |
+| `gsi-all-points.json.gz` | 参考用。補足済みの山頂と、山頂以外の名前付き注記 |
+| `gsi-all-points-manifest.json` | 参考用ファイルの取得先・サイズ・ハッシュ・件数・出典 |
 | `gsi-peaks.json` | 同じ地点データの非圧縮 JSON。確認用 |
 | `snapshot.json` | コミット済みオリジナル JSON のハッシュと、元資料の取得日時・出典の要約 |
 | `LICENSE.txt` | 出典ごとの利用条件・帰属表示と作成者。manifest の `licenseUrl` から参照する |
@@ -212,7 +214,7 @@ git add points/gsi-peaks/gsi-peaks-source.json points/gsi-peaks/supplements.json
 
 Release には「[アプリ用データと確認・編集用の添付](#アプリ用データと確認編集用の添付)」のファイルを添付する。生成 Action は下書きにアップロードした全ファイルを取り直し、バイト列の一致を確認する。Summary のリンクから内容を確認したあと、[共通の公開手順](../../README.md#確認済みデータの公開) に従って同じ Release を試用公開し、アプリで確認してから正式公開する。正式公開後は正式版カタログで取得できる。
 
-公開用ファイルの準備だけを手元で確認する場合は、次を実行する。外部通信は行わない。
+山頂版だけを手元で生成する場合は、次を実行する。外部通信は行わない。
 
 ```bash
 python points/gsi-peaks/scripts/release_snapshot.py prepare --channel stable --version local-test
@@ -256,6 +258,8 @@ Windows で公式 CSV の TLS を Python が扱えない場合は、Windows 標�
 | 出力 | 内容 |
 |---|---|
 | `gsi-peaks.json.gz` | 地点データ版6の gzip。比較・読み込みの試験用 |
+| `gsi-all-points.json.gz` | 参考用。補足済みの山頂と、山頂以外の名前付き注記 |
+| `gsi-all-points-manifest.json` | 参考用ファイルの取得先・サイズ・ハッシュ・件数・出典 |
 | `gsi-peaks.json` | 同じ地点配列の非圧縮 JSON。共通ビューアでも開ける |
 | `manifest.json` | 件数、サイズ、ハッシュ、出典、取得した各ファイルの情報 |
 | `report.json` | 収録範囲、読み・標高の件数、資料間の相違、外字による除外 |
@@ -276,9 +280,51 @@ python points/gsi-peaks/scripts/fetch_all.py
 
 全タイルの HTTP 状態・取得日時・200 の元ファイルとハッシュは SQLite に保存する。manifest の `sourceFiles` と report の `sources` には取得できた自然地名タイル、山岳一覧、標高タイルの情報を記載する。404 の明細は SQLite に残し、report の `scan` に取得範囲・全件数・404 件数・SQLite の SHA-256 を記録する。国土地理院がこの範囲で配信していない地点は補わず、全国の全山頂を網羅したとは扱わない。
 
-### 全部入り JSON の生成
+### 参考用の地点データを生成する
 
-山以外も含む確認用 JSON の生成方法は、[全部入り JSON の生成手順](../README.md#山以外も含む全部入り-json-を作る) を参照する。
+下書きの生成時に、[全国の注記に標高を補った版](https://github.com/shohei0205/yamamuki-data/releases/tag/issue-60-gsi-json-20261014-3d694f2) から山頂以外の注記を取り出す。山頂は今回の配布データを使うため、補足による追加・補正・除外も反映される。毎回の標高タイルの取得は不要。手元で同じファイルを作るにはリポジトリのルートで次を実行する。
+
+```bash
+gh release download issue-60-gsi-json-20261014-3d694f2 --pattern gsi-all-points.json.gz --dir build/gsi-input
+python points/gsi-peaks/scripts/release_snapshot.py prepare --channel stable --version local-test \
+  --annotations build/gsi-input/gsi-all-points.json.gz
+```
+
+#### 元の注記を更新する
+
+山頂版の PMTiles が変わった場合や、ダウンロードした gzip の SHA-256 が記録と異なる場合は生成を止める。PMTiles を更新するときは、山頂版と同じ資料から次の手順で注記を作り直す。新しい注記の配布後に、`release-gsi-peaks.yml` の取得先と `release_snapshot.py` の PMTiles・gzip の SHA-256 を更新する。
+
+```bash
+python -m pip install -r points/gsi-peaks/requirements-vector.txt
+python points/gsi-peaks/scripts/extract_annotations.py \
+  --archive build/gsi-vector-cache/optimal_bvmap-v1.pmtiles \
+  --database build/gsi-national-annotations/annotations.sqlite3
+python points/gsi-peaks/scripts/build_all.py \
+  --database build/gsi-national-annotations/annotations.sqlite3 \
+  --peaks points/gsi-peaks/gsi-peaks-source.json \
+  --comparison build/gsi-national-dem1a/vector-comparison.json \
+  --output build/gsi-all-base
+```
+
+ズーム 16 の `Anno` レイヤーから名前付きの単一点注記を抽出する。数字だけの注記・空名称・タイル外の複製は除く。抽出 DB に元の属性とタイル座標を残し、中断後はコミット済みのタイルの次から再開する。保存済みの同形式の `annotations.sqlite3` も再利用できる。山頂版と同時に生成した `vector-comparison.json` を使い、山頂版に対応する注記を除いて統合する。名前付き注記の集合であり、国土地理院の全地物を網羅するものではない。
+
+標高取得済みの全部入り JSON がある場合は、統合時に `--previous 保存済み/gsi-all-points.json` を指定すると、名前と座標が一致する注記の標高を引き継ぐ。
+
+#### 山頂以外の注記に標高を補う
+
+```bash
+python points/gsi-peaks/scripts/fill_annotation_heights.py \
+  --input build/gsi-all-base/gsi-all-points.json \
+  --output build/gsi-national-all-points \
+  --cache build/gsi-cache \
+  --offline
+```
+
+分類コード `311`・`312`・`313`・`314`・`315`・`316`・`323`・`331`・`332`・`333`・`810`・`830`・`831`・`832` のうち、標高のない山頂以外の注記を対象にする。`--codes` でこの中から対象を限定できる。DEM1A、DEM5A/B/C、DEM10B の順に、注記座標の地表標高を補う。混合分類には山以外の地形もあり、標高を補っても地点を山頂には変更しない。
+
+`--offline` では保存済みの応答だけを使い、必要なキャッシュがなければエラーにする。新たに取得するときは `--offline` を外す。取得した PNG と 404 の応答記録をキャッシュに保持し、429 や一時的なサーバーエラーでは間隔を空けて再試行する。並列数は `--workers` で 1～4 を指定でき、既定は 2。入力を残すため、出力には別フォルダーを指定する。中断後も同じ入力とキャッシュで再実行できる。
+
+GSI の出力は `gsi-all-points.json`、`gsi-all-points.json.gz`、`report.json`。標高補完では DEM の取得記録・地点ごとの割り当て・対象注記の JSON も出力する。標高がない地点は `elevationM: null` とし、`elevationSource` を省略する。元データの出典・ライセンスは [出典とライセンス](#出典とライセンス) を参照する。
 
 ## 地点の補足対応表
 

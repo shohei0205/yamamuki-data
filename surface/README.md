@@ -36,6 +36,8 @@ surface/
 
 ## 地表データの manifest
 
+地表 SQLite の検査と配布用 manifest の作成には、共通の `surface-tool` を使う。
+
 共通項目は [manifest フォーマットの「項目」](../formats/manifest.md#項目)、地表データの形式識別子とレイヤー別配布に使う項目は [山むき SQLite コンテナ仕様の「配布manifest」](../formats/sqlite.md#配布manifest)を参照する。
 
 ## 変更の確かめ方
@@ -128,7 +130,3 @@ Actionは添付したSQLite、manifest、ライセンスを取得し直し、収
 ## 地表 SQLite の形式
 
 ファイルの識別、データセット台帳、メタデータ、統合の決まりは [山むき SQLite コンテナ仕様](../formats/sqlite.md)にまとめている。地表画像のタイル座標・レベル・復号・合成方法は [地表画像の SQLite 形式](formats/sqlite.md)を参照する。
-
-## データを追加するとき
-
-`surface/<取得元と対象>/` に、README、生成処理、配布設定をまとめる。実装時にこの一覧を更新し、README に元データの取得方法・生成手順・出典と利用条件を書く。SQLite の検査や配布 manifest の作成には共通の `surface-tool` を使う。

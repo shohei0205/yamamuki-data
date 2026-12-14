@@ -25,6 +25,7 @@ from scripts.point_tags import validate_tags, validate_alias_readings
 from scripts.graphics import validate_graphics
 from document_metadata import validate_metadata, name_reading, metadata_maps
 from distribution_license import license_url
+import reference_points
 
 
 def release_tag(dataset, version, channel):
@@ -119,6 +120,8 @@ def validate(directory, dataset, tag, channel):
     validate_alias_readings(rows)
     validate_graphics(rows)
     validate_parts(directory, manifest, rows)
+    if reference_points.select(dataset, {p.name for p in directory.iterdir()}):
+        reference_points.validate(directory, manifest, rows)
     return manifest, rows
 
 
@@ -147,6 +150,7 @@ def data_assets(manifest, names):
         raise ValueError("配布ファイル名が不正です")
     parts = filenames(filename.removesuffix(".json.gz"))
     selected = [filename]
+    selected.extend(reference_points.select(filename.removesuffix(".json.gz"), names))
     if manifest.get("schemaVersion", 0) >= 6 and any(name in names for name in parts):
         if not all(name in names for name in parts):
             raise ValueError("オリジナル・補足と manifest がそろっていません")
@@ -205,6 +209,7 @@ def publish(dataset, tag, channel, sha256="", reason=""):
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         current = fetch(dataset, tag, root / "current", channel)
+        reference_points.verify_note(release, root / "current", dataset)
         if current[0]["sha256"] != checksum:
             raise ValueError("確認したファイルと SHA-256 が異なります")
         warning = ""
@@ -269,6 +274,7 @@ def publish_candidate(target, sha256="", reason="", *, preview=False):
         if manifest.get("schemaVersion") != 6:
             raise ValueError("試用・正式公開には共通形式の地点 manifest が必要です")
         current = fetch(dataset, tag, directory / "current", "stable")
+        reference_points.verify_note(release, directory / "current", dataset)
         checksum = sha256.strip() or site.reviewed_checksum(release)
         if checksum != current[0]["sha256"]:
             raise ValueError("確認したファイルと SHA-256 が異なります")

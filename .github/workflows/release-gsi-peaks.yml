@@ -32,11 +32,13 @@ jobs:
         run: |
           python -m unittest discover -s release_tools/tests -v
           python -m unittest discover -s points/gsi-peaks/tests -p test_release_snapshot.py -v
+      - name: 山頂と同じ版の標高補完済み注記を取得
+        run: gh release download issue-60-gsi-json-20261014-3d694f2 --pattern gsi-all-points.json.gz --dir build/gsi-input
       - name: 作業ブランチの配布ファイルを生成
         if: github.ref != 'refs/heads/main'
         run: |
           version="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          python points/gsi-peaks/scripts/release_snapshot.py prepare --version "$version" --channel "$RELEASE_CHANNEL"
+          python points/gsi-peaks/scripts/release_snapshot.py prepare --version "$version" --channel "$RELEASE_CHANNEL" --annotations build/gsi-input/gsi-all-points.json.gz
       - name: 作業ブランチの生成物を保存
         if: github.ref != 'refs/heads/main'
         uses: actions/upload-artifact@v7
@@ -49,4 +51,4 @@ jobs:
         if: github.ref == 'refs/heads/main'
         run: |
           version="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          python points/gsi-peaks/scripts/release_snapshot.py draft --version "$version" --channel "$RELEASE_CHANNEL"
+          python points/gsi-peaks/scripts/release_snapshot.py draft --version "$version" --channel "$RELEASE_CHANNEL" --annotations build/gsi-input/gsi-all-points.json.gz

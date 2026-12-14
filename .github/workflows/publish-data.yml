@@ -36,8 +36,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: 提供範囲の検証に使うライブラリを準備
-        run: python -m pip install -r ${{ github.workspace }}/points/requirements-geometry.txt
+      - name: PBF の読み込みと提供範囲の検証に使うライブラリを準備
+        run: python -m pip install -r requirements-all.txt
       - name: 実行パラメーターを Summary に表示
         working-directory: .
         env:
@@ -117,6 +117,7 @@ jobs:
         run: |
           version="$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           python scripts/build_data.py build/japan-latest.osm.pbf --version "$version"
+          python -m scripts.build_all --pbf build/japan-latest.osm.pbf --far-eastern-pbf build/far-eastern-fed-district.osm.pbf --output dist
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: 作業ブランチの生成物を保存
         if: github.ref != 'refs/heads/main'
