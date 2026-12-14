@@ -4668,10 +4668,13 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
+        let mut time = 0.;
         let mut frame = |viewer: &mut Viewer, events| {
+            time += 0.5;
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    time: Some(time),
                     events,
                     ..Default::default()
                 },
@@ -4706,7 +4709,7 @@ mod tests {
             matches!(command, egui::OutputCommand::CopyText(text) if text == &format!("{latitude:.6}, {longitude:.6}"))
         }));
         assert_eq!(viewer.map_pin, Some(pin));
-        let clear_button = output
+        let clear_button = copied
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
