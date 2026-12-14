@@ -42,6 +42,7 @@ surface/
 
 - [共通の確認](../README.md#変更の確かめ方)
 - [ESA WorldCover の確認](esa_worldcover/README.md#検査)
+- [標高データの生成テスト](gsi_elevation/README.md#確認)と[生成した SQLite の検査](gsi_elevation/README.md#全国標高-sqlite-の生成と配布)
 - [データビューワの確認](../viewer/README.md#確認)
 
 ### 検査と統合
