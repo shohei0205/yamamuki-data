@@ -8,21 +8,8 @@
 
 | 地表の版 | 収録できる地表レイヤー | タイル画像の幅・高さ |
 | --- | --- | --- |
-| [版1](#版1) | `rgb`、`mask`、`hillshade` | `tile_pixels` |
-| [版2](#版2) | 版1のレイヤーに加え、標高コードを格納する `elevation` | 標高は `tile_pixels + 2`、その他は `tile_pixels` |
-
-## 変更履歴
-
-### 版2
-
-- `id = 'elevation'`、`role = 'elevation'` のレイヤーを追加。画素は標高コードを表し、`settings_json` の `metersPerCode`、`offsetMeters`、`noData` で実標高と欠損を判定する。
-- 標高タイルは 8 ビットグレースケール PNG または可逆 WebP。補間用に四辺へ 1 画素ずつ加えるため、格納画像の一辺は `tile_pixels + 2`。標高レイヤーには少なくとも 1 レベルを収録し、`tile_pixels` は最大 4094。詳細は[標高の画素と変換式](#標高の画素と変換式)を参照。
-- 標高だけのデータセットも、版1のレイヤーを併せて収録したデータセットも格納できる。既存レイヤーの復号と合成は版1と同じ。
-
-### 版1
-
-- `surface_layers`、`surface_levels`、`surface_tiles` で、XYZ の地表画像をレイヤー別・レベル別に収録する。
-- `rgb` は地図画像、`mask` は森林・水域などの被覆濃度、`hillshade` は計算済みの陰影を表す。PNG・WebP・JPEG の画像寸法は、幅・高さともに `tile_pixels`。
+| [版1](#版12026-11-12107) | `rgb`、`mask`、`hillshade` | `tile_pixels` |
+| [版2](#版22026-12-08123) | 版1のレイヤーに加え、標高コードを格納する `elevation` | 標高は `tile_pixels + 2`、その他は `tile_pixels` |
 
 ## レイヤーとレベルを読み込む
 
@@ -151,3 +138,16 @@ shaded = clamp(round(out * gain), 0, 255)
 
 - [ESA WorldCover の全国データ](../esa_worldcover/README.md#全国データの収録内容)は、森林・水域・陰影のレイヤーを z5〜z12 に収録する。
 - [国土地理院の全国標高データ](../gsi_elevation/README.md#全国標高-sqlite-の生成と配布)は、標高レイヤーを可逆 WebP で z5〜z12 に収録する。
+
+## 変更履歴
+
+### 版2（2026-12-08、#123）
+
+- `id = 'elevation'`、`role = 'elevation'` のレイヤーを追加。画素は標高コードを表し、`settings_json` の `metersPerCode`、`offsetMeters`、`noData` で実標高と欠損を判定する。
+- 標高タイルは 8 ビットグレースケール PNG または可逆 WebP。補間用に四辺へ 1 画素ずつ加えるため、格納画像の一辺は `tile_pixels + 2`。標高レイヤーには少なくとも 1 レベルを収録し、`tile_pixels` は最大 4094。詳細は[標高の画素と変換式](#標高の画素と変換式)を参照。
+- 標高だけのデータセットも、版1のレイヤーを併せて収録したデータセットも格納できる。既存レイヤーの復号と合成は版1と同じ。
+
+### 版1（2026-11-12、#107）
+
+- `surface_layers`、`surface_levels`、`surface_tiles` で、XYZ の地表画像をレイヤー別・レベル別に収録する。
+- `rgb` は地図画像、`mask` は森林・水域などの被覆濃度、`hillshade` は計算済みの陰影を表す。PNG・WebP・JPEG の画像寸法は、幅・高さともに `tile_pixels`。
