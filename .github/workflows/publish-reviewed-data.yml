@@ -8,12 +8,6 @@ on:
     workflows: ['共通：Draft-release を試用公開']
     types: [completed]
     branches: [main]
-  push:
-    branches: [main]
-    paths:
-      - 'site/releases/**'
-      - 'release_tools/release_index.py'
-      - '.github/workflows/publish-reviewed-data.yml'
   workflow_dispatch:
     inputs:
       tag:
