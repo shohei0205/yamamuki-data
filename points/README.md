@@ -12,7 +12,7 @@
 
 ## データを取得して利用する
 
-[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)で「山頂」を選び、データセットと公開状態で絞り込む。利用する版の添付ファイルから `manifest.json` を取得する。
+[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=peaks)で「山頂」を選び、データセットと公開状態で絞り込む。利用する版の添付ファイルから `manifest.json` を取得する。
 
 - [OSM 山頂の取得手順](osm-peaks/README.md)
 - [国土地理院山頂の取得手順](gsi-peaks/README.md)

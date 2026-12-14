@@ -13,7 +13,7 @@
 
 公開済みの地表データは、次の手順で取得して利用できる。
 
-1. [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)で「地表」を選び、利用するデータセットと版を絞り込む。添付ファイルから、利用する SQLite に対応する `<SQLite の拡張子を除いた名前>.manifest.json` を取得する。タグと配布ファイル名は、各データセットの README を参照する。
+1. [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=surface)で「地表」を選び、利用するデータセットと版を絞り込む。添付ファイルから、利用する SQLite に対応する `<SQLite の拡張子を除いた名前>.manifest.json` を取得する。タグと配布ファイル名は、各データセットの README を参照する。
 2. manifest の `schemaVersion` とデータ本体の `dataSchemaVersion` に対応していることを確認する。
 3. `downloadUrl` から SQLite を取得し、ファイルの `sizeBytes` と `sha256` を照合する。
 4. [地表 SQLite の形式](#地表-sqlite-の形式)に従ってデータを読む。地図上で確認する場合は、[データビューワ](../viewer/README.md)の「地表を開く」でファイルを選ぶ。

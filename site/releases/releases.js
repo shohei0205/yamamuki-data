@@ -132,7 +132,8 @@ function showDatasets() {
 
 function showCategories() {
   const available = new Set(releases.map(item => item.category))
-  selectedCategory = releases[0]?.category
+  const requested = new URLSearchParams(window.location.search).get("group")
+  selectedCategory = available.has(requested) ? requested : releases[0]?.category
   showDatasets()
   categoryButtons.replaceChildren()
   for (const [key, { label }] of categories) {
