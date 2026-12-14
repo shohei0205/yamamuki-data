@@ -3,24 +3,21 @@
 const repository = "shohei0205/yamamuki-data"
 const releaseBase = `https://github.com/${repository}/releases`
 const categories = new Map([
-  ["osm-peaks", { label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
-  ["gsi-peaks", { label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
-  ["gsi-terrain", { label: "地形", directory: "terrain" }],
+  ["peaks", { label: "山頂", directory: "points" }],
+  ["terrain", { label: "地形", directory: "terrain" }],
   ["surface", { label: "地表", directory: "surface" }],
   ["viewer", { label: "データビューワ", directory: "viewer" }],
   ["other", { label: "その他", directory: "" }],
 ])
-const surfaceDatasets = new Map([
-  ["esa-worldcover", { label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
-  ["gsi-elevation", { label: "標高", directory: "surface/gsi_elevation" }],
+const datasets = new Map([
+  ["osm-peaks", { category: "peaks", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
+  ["gsi-peaks", { category: "peaks", label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
+  ["gsi-terrain", { category: "terrain", label: "国土地理院 DEM", directory: "terrain/gsi_dem" }],
+  ["esa-worldcover", { category: "surface", label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
+  ["gsi-elevation", { category: "surface", label: "国土地理院の標高", directory: "surface/gsi_elevation" }],
 ])
-const surfaceFilter = document.querySelector("#surface-filter")
-const surfaceDataset = document.querySelector("#surface-dataset")
-for (const [key, { label }] of surfaceDatasets) {
-  const option = element("option", label)
-  option.value = key
-  surfaceDataset.append(option)
-}
+const datasetFilter = document.querySelector("#dataset-filter")
+const datasetSelect = document.querySelector("#dataset")
 const categoryButtons = document.querySelector("#categories")
 const state = document.querySelector("#state")
 const query = document.querySelector("#query")
@@ -45,9 +42,9 @@ async function fetchReleases() {
   if (!response.ok) throw new Error(`releases.json: ${response.status}`)
   const items = await response.json()
   return items.map(item => {
-    const dataset = [...surfaceDatasets.keys()].find(key => item.tag_name.startsWith(`${key}-`))
-    const category = dataset ? "surface" :
-      [...categories.keys()].find(key => key !== "surface" && item.tag_name.startsWith(`${key}-`)) ?? "other"
+    const dataset = [...datasets.keys()].find(key => item.tag_name.startsWith(`${key}-`))
+    const category = datasets.get(dataset)?.category ??
+      [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`)) ?? "other"
     return { ...item, dataset, category, state: item.prerelease ? "preview" : "stable" }
   })
 }
@@ -69,7 +66,7 @@ function releaseRow(item) {
   const preview = item.state === "preview"
   const meta = element("div", undefined, "meta")
   meta.append(element("span", preview ? "試用版" : "正式版", preview ? "badge preview" : "badge"), time)
-  if (item.dataset) meta.append(element("span", surfaceDatasets.get(item.dataset).label, "badge"))
+  if (item.dataset) meta.append(element("span", datasets.get(item.dataset).label, "badge"))
   if (item.name && item.name !== item.tag_name) meta.append(element("code", item.tag_name))
   row.append(title, meta)
   const assets = item.assets
@@ -90,8 +87,7 @@ function releaseRow(item) {
 }
 
 function render() {
-  surfaceFilter.hidden = selectedCategory !== "surface"
-  const dataset = surfaceFilter.hidden ? "" : surfaceDataset.value
+  const dataset = datasetFilter.hidden ? "" : datasetSelect.value
   const term = query.value.trim().toLowerCase()
   const matches = releases.filter(item =>
     item.category === selectedCategory &&
@@ -107,7 +103,7 @@ function render() {
   const heading = element("h2", group.label)
   heading.id = "release-group"
   section.setAttribute("aria-labelledby", heading.id)
-  const directory = surfaceDatasets.get(dataset)?.directory ?? group.directory
+  const directory = datasets.get(dataset)?.directory ?? group.directory
   const source = element("a", directory ? "リポジトリのフォルダ" : "リポジトリのトップ")
   source.href = `https://github.com/${repository}${directory ? `/tree/main/${directory}` : ""}`
   const header = element("div", undefined, "group-heading")
@@ -121,9 +117,23 @@ function render() {
   results.append(section)
 }
 
+function showDatasets() {
+  const options = [...datasets].filter(([, dataset]) => dataset.category === selectedCategory)
+  datasetFilter.hidden = options.length < 2
+  const all = element("option", "すべて")
+  all.value = ""
+  datasetSelect.replaceChildren(all)
+  for (const [key, { label }] of options) {
+    const option = element("option", label)
+    option.value = key
+    datasetSelect.append(option)
+  }
+}
+
 function showCategories() {
   const available = new Set(releases.map(item => item.category))
   selectedCategory = releases[0]?.category
+  showDatasets()
   categoryButtons.replaceChildren()
   for (const [key, { label }] of categories) {
     if (!available.has(key)) continue
@@ -134,6 +144,7 @@ function showCategories() {
       categoryButtons.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false")
       button.setAttribute("aria-pressed", "true")
       selectedCategory = key
+      showDatasets()
       render()
     })
     categoryButtons.append(button)
@@ -154,7 +165,7 @@ async function load() {
   }
 }
 
-surfaceDataset.addEventListener("change", render)
+datasetSelect.addEventListener("change", render)
 state.addEventListener("change", render)
 query.addEventListener("input", render)
 retry.addEventListener("click", load)
