@@ -15,7 +15,7 @@ CREATE TABLE surface_layers (
     dataset_key INTEGER NOT NULL REFERENCES datasets CHECK(typeof(dataset_key) = 'integer'),
     layer_key INTEGER NOT NULL CHECK(typeof(layer_key) = 'integer'),
     id TEXT NOT NULL CHECK(typeof(id) = 'text'),
-    role TEXT NOT NULL CHECK(typeof(role) = 'text' AND role IN ('rgb', 'mask', 'hillshade', 'coverage')),
+    role TEXT NOT NULL CHECK(typeof(role) = 'text' AND role IN ('rgb', 'mask', 'hillshade', 'coverage', 'elevation')),
     draw_order INTEGER NOT NULL CHECK(typeof(draw_order) = 'integer'),
     source_names_json TEXT NOT NULL CHECK(typeof(source_names_json) = 'text'),
     settings_json TEXT NOT NULL CHECK(typeof(settings_json) = 'text'),

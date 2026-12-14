@@ -7,15 +7,16 @@
 | 対象・取得元 | 状態 | 詳細 |
 |---|---|---|
 | ESA WorldCover による日本全国の地表 | 森林・水域・陰影を収録した全国 SQLite をローカルで生成・検査し、Release で配布できる | [esa_worldcover](esa_worldcover/README.md) |
+| 国土地理院の全国標高 | 標高のみを可逆 WebP で収録した全国 SQLite（z5〜z12）を別 Release で配布する | [gsi_elevation](gsi_elevation/README.md#全国標高-sqlite-の生成と配布) |
 
 ## データを取得して利用する
 
 公開済みの地表データは、次の手順で取得して利用できる。
 
-1. [Releases 一覧](https://github.com/shohei0205/yamamuki-data/releases)で利用するデータセットと版を選び、Assets から、利用するSQLiteに対応する `<SQLite の拡張子を除いた名前>.manifest.json` を取得する。タグと配布ファイル名は、各データセットの README を参照する。
+1. [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=surface)で「地表」を選び、利用するデータセットと版を絞り込む。添付ファイルから、利用する SQLite に対応する `<SQLite の拡張子を除いた名前>.manifest.json` を取得する。タグと配布ファイル名は、各データセットの README を参照する。
 2. manifest の `schemaVersion` とデータ本体の `dataSchemaVersion` に対応していることを確認する。
 3. `downloadUrl` から SQLite を取得し、ファイルの `sizeBytes` と `sha256` を照合する。
-4. [地表 SQLite の形式](#地表-sqlite-の形式)に従ってデータを読む。地図上で確認する場合は、[データビューワ](../viewer/README.md)の「地表SQLiteを開く」でファイルを選ぶ。
+4. [地表 SQLite の形式](#地表-sqlite-の形式)に従ってデータを読む。地図上で確認する場合は、[データビューワ](../viewer/README.md)の「地表を開く」でファイルを選ぶ。
 5. データセットの README と manifest の `metadata.sources` で、出典表示と利用条件を確認する。
 
 ## フォルダ構成
@@ -28,6 +29,7 @@ surface/
   tools/            検査・manifest 作成・SQLite 統合を行う surface-tool
   scripts/          共通の配布準備・公開と元データの取得スクリプト
   esa_worldcover/   ESA WorldCover を使う地表データ
+  gsi_elevation/   全国標高 SQLite の生成・配布設定と比較用ツール
 ```
 
 元データの取得方法・収録範囲・生成方法・出典は、データセットごとの README を参照する。元データと生成物は `build/` などの Git 管理外に置く。
@@ -40,6 +42,7 @@ surface/
 
 - [共通の確認](../README.md#変更の確かめ方)
 - [ESA WorldCover の確認](esa_worldcover/README.md#検査)
+- [標高データの生成テスト](gsi_elevation/README.md#確認)と[生成した SQLite の検査](gsi_elevation/README.md#全国標高-sqlite-の生成と配布)
 - [データビューワの確認](../viewer/README.md#確認)
 
 ### 検査と統合

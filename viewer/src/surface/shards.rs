@@ -29,7 +29,7 @@ pub(super) fn recognizes(path: &Path) -> bool {
     path.to_string_lossy().ends_with(".range-surface.json")
 }
 
-pub(super) struct Catalog {
+pub(crate) struct Catalog {
     paths: HashMap<Tile, PathBuf>,
 }
 
@@ -38,6 +38,7 @@ fn max_level(dataset: &Dataset) -> Option<u32> {
         .layers
         .iter()
         .flat_map(|layer| &layer.levels)
+        .chain(dataset.elevation.iter().flat_map(|layer| layer.levels()))
         .map(|level| level.z)
         .max()
 }
@@ -88,6 +89,14 @@ impl Catalog {
                     dataset.key == part.key,
                     "地表区画のデータセット番号が一致しません"
                 );
+                ensure!(dataset.info.format_version == part.info.format_version, "地表区画の形式の版が一致しません");
+                if let Some(layer) = part.elevation {
+                    if let Some(existing) = &mut dataset.elevation {
+                        existing.append(layer)?;
+                    } else {
+                        dataset.elevation = Some(layer);
+                    }
+                }
                 for mut layer in part.layers {
                     if let Some(existing) =
                         dataset.layers.iter_mut().find(|item| item.key == layer.key)
@@ -146,13 +155,13 @@ impl Catalog {
     }
 }
 
-pub(super) struct Reader {
+pub(crate) struct Reader {
     catalog: Arc<Catalog>,
     opened: RefCell<HashMap<Tile, Connection>>,
 }
 
 impl Reader {
-    pub(super) fn new(catalog: Arc<Catalog>) -> Self {
+    pub(crate) fn new(catalog: Arc<Catalog>) -> Self {
         Self {
             catalog,
             opened: RefCell::default(),

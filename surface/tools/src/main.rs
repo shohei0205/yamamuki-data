@@ -9,6 +9,7 @@ use std::{
 };
 use surface_tool::write_database;
 use yamamuki_data_sqlite as db;
+mod elevation;
 
 fn surface_level_map<'a>(
     connection: &db::rusqlite::Connection,
@@ -122,6 +123,24 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             })
+        }
+        ("add-elevation", [input, output, version, tiles @ ..]) if !tiles.is_empty() => {
+            let tiles: Vec<_> = tiles.iter().map(Path::new).collect();
+            elevation::pack(
+                Some(Path::new(input)),
+                &tiles,
+                Path::new(output),
+                version.to_str().context("データ版が不正です")?,
+            )
+        }
+        ("pack-elevation", [output, version, tiles @ ..]) if !tiles.is_empty() => {
+            let tiles: Vec<_> = tiles.iter().map(Path::new).collect();
+            elevation::pack(
+                None,
+                &tiles,
+                Path::new(output),
+                version.to_str().context("データ版が不正です")?,
+            )
         }
         ("select-layers", [input, output, ids @ ..]) if !ids.is_empty() => {
             let ids = ids
@@ -247,6 +266,6 @@ fn main() -> Result<()> {
 
 fn usage() -> Result<()> {
     anyhow::bail!(
-        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | select-layers <入力> <出力> <レイヤーID>... | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> <生成日時UTC> | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
+        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | add-elevation <入力> <出力> <データ版> <標高タイル一覧>... | pack-elevation <出力> <データ版> <標高タイル一覧>... | select-layers <入力> <出力> <レイヤーID>... | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> <生成日時UTC> | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
     );
 }

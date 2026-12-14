@@ -84,8 +84,10 @@ jobs:
         run: python -m pip install -r ${{ github.workspace }}/points/requirements-geometry.txt
       - name: osmium を準備
         run: |
-          sudo apt-get update
-          sudo apt-get install -y osmium-tool
+          # osmium-tool は Ubuntu 標準のパッケージから取得する。
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" update
+          sudo apt-get "${apt_sources[@]}" install -y osmium-tool
       - name: 単体テストと小さな PBF での生成テスト
         run: |
           python -m pip install -r requirements-all.txt

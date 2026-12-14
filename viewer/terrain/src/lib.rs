@@ -2915,7 +2915,8 @@ impl TerrainView {
             .map(|k| k.0)
             .collect::<std::collections::BTreeSet<_>>();
         egui::ComboBox::from_id_salt("terrain-layer-lod")
-            .width(106.)
+            .width(ui.available_width().min(106.))
+            .truncate()
             .selected_text(label)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut selected, None, "自動");
@@ -2981,12 +2982,6 @@ impl TerrainView {
     }
     pub fn level_colors(&self) -> bool {
         self.app.colors
-    }
-    pub fn elevation_colors(&self) -> bool {
-        self.app.settings[2] >= 0.5
-    }
-    pub fn set_elevation_colors(&mut self, enabled: bool) {
-        self.app.settings[2] = if enabled { 1. } else { 0. };
     }
     pub fn set_surface_grid(&mut self, enabled: bool, spacing_m: u32, reference_y: Option<f64>) {
         self.app.camera.surface_grid = enabled;

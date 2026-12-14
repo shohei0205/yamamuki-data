@@ -12,14 +12,10 @@
 
 ## データを取得して利用する
 
-山頂データは、次の手順で取得して利用できる。正式版を選ぶときは、GitHub Releases の Pre-release を除く。
+[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=peaks)で「山頂」を選び、データセットと公開状態で絞り込む。利用する版の添付ファイルから `manifest.json` を取得する。
 
-| データ | 取得する版の選び方 |
-|---|---|
-| OSM 山頂 | [正式 Release 一覧](https://github.com/shohei0205/yamamuki-data/releases?q=%22osm-peaks-%22+draft%3Afalse+prerelease%3Afalse)から版を選び、添付の `manifest.json` を使う。[OSM 山頂の取得手順](osm-peaks/README.md) |
-| 国土地理院の山頂 | [正式 Release 一覧](https://github.com/shohei0205/yamamuki-data/releases?q=%22gsi-peaks-%22+draft%3Afalse+prerelease%3Afalse)から版を選び、添付の `manifest.json` を使う。[国土地理院山頂の取得手順](gsi-peaks/README.md) |
-
-試用版は Pre-release として公開した Release に添付された `manifest.json` から取得する。
+- [OSM 山頂の取得手順](osm-peaks/README.md)
+- [国土地理院山頂の取得手順](gsi-peaks/README.md)
 
 1. manifest を取得する。カタログを使う場合は、対象項目の `manifest` に同じ情報が入っているため、別途取得する必要はない。
 2. manifest の `schemaVersion` とデータ本体の `dataSchemaVersion` に対応していることを、それぞれ確認する。項目の説明は [配布データの取得情報](../README.md#配布データの取得情報manifestjson)、カタログからの判定方法は [カタログの読み込みと検証](formats/catalog.md#読み込みと検証)を参照する。
