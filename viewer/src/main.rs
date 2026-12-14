@@ -2123,7 +2123,7 @@ impl Viewer {
                     egui::pos2(right, card.bottom()),
                 );
                 let response = ui
-                    .interact(rect, ui.id().with(id), egui::Sense::click())
+                    .interact(rect, egui::Id::new(id), egui::Sense::click())
                     .on_hover_text(hint);
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint)
@@ -4670,7 +4670,7 @@ mod tests {
         };
         let mut time = 0.;
         let mut frame = |viewer: &mut Viewer, events| {
-            time += 0.5;
+            time += 0.05;
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
@@ -4691,17 +4691,13 @@ mod tests {
         assert!(output.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label)
         }));
-        // 字形の描画範囲ではなく、ボタン中央に揃えた文字列の配置を使う。
-        let copy_button = output
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == "コピー" => {
-                    Some(text.pos + text.galley.size() / 2.)
-                }
-                _ => None,
-            })
-            .expect("座標ラベルのコピーボタン");
+        let button_center = |id| {
+            ctx.read_response(egui::Id::new(id))
+                .expect("座標ピンの操作ボタン")
+                .interact_rect
+                .center()
+        };
+        let copy_button = button_center("map-pin-copy");
         frame(&mut viewer, vec![egui::Event::PointerMoved(copy_button)]);
         frame(&mut viewer, vec![button(copy_button, true)]);
         let copied = frame(&mut viewer, vec![button(copy_button, false)]);
@@ -4709,16 +4705,7 @@ mod tests {
             matches!(command, egui::OutputCommand::CopyText(text) if text == &format!("{latitude:.6}, {longitude:.6}"))
         }));
         assert_eq!(viewer.map_pin, Some(pin));
-        let clear_button = copied
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == "×" => {
-                    Some(text.pos + text.galley.size() / 2.)
-                }
-                _ => None,
-            })
-            .expect("座標ラベルの閉じるボタン");
+        let clear_button = button_center("map-pin-close");
         frame(&mut viewer, vec![egui::Event::PointerMoved(clear_button)]);
         frame(&mut viewer, vec![button(clear_button, true)]);
         let output = frame(&mut viewer, vec![button(clear_button, false)]);
