@@ -2,12 +2,12 @@
 
 const repository = "shohei0205/yamamuki-data"
 const releaseBase = `https://github.com/${repository}/releases`
+const hiddenReleaseTags = new Set(["peaks-20261007T084736Z-37595744056-1"])
 const categories = new Map([
   ["peaks", { label: "山頂", directory: "points" }],
   ["terrain", { label: "地形", directory: "terrain" }],
   ["surface", { label: "地表", directory: "surface" }],
   ["viewer", { label: "データビューワ", directory: "viewer" }],
-  ["other", { label: "その他", directory: "" }],
 ])
 const datasets = new Map([
   ["osm-peaks", { category: "peaks", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
@@ -16,8 +16,6 @@ const datasets = new Map([
   ["esa-worldcover", { category: "surface", label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
   ["gsi-elevation", { category: "surface", label: "国土地理院の標高", directory: "surface/gsi_elevation" }],
 ])
-const datasetFilter = document.querySelector("#dataset-filter")
-const datasetSelect = document.querySelector("#dataset")
 const categoryButtons = document.querySelector("#categories")
 const state = document.querySelector("#state")
 const query = document.querySelector("#query")
@@ -41,12 +39,12 @@ async function fetchReleases() {
   const response = await fetch("releases.json", { cache: "no-cache" })
   if (!response.ok) throw new Error(`releases.json: ${response.status}`)
   const items = await response.json()
-  return items.map(item => {
+  return items.filter(item => !hiddenReleaseTags.has(item.tag_name)).map(item => {
     const dataset = [...datasets.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     const category = datasets.get(dataset)?.category ??
-      [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`)) ?? "other"
+      [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     return { ...item, dataset, category, state: item.prerelease ? "preview" : "stable" }
-  })
+  }).filter(item => item.category)
 }
 
 function assetSize(bytes) {
@@ -66,7 +64,6 @@ function releaseRow(item) {
   const preview = item.state === "preview"
   const meta = element("div", undefined, "meta")
   meta.append(element("span", preview ? "試用版" : "正式版", preview ? "badge preview" : "badge"), time)
-  if (item.dataset) meta.append(element("span", datasets.get(item.dataset).label, "badge"))
   if (item.name && item.name !== item.tag_name) meta.append(element("code", item.tag_name))
   row.append(title, meta)
   const assets = item.assets
@@ -86,24 +83,11 @@ function releaseRow(item) {
   return row
 }
 
-function render() {
-  const dataset = datasetFilter.hidden ? "" : datasetSelect.value
-  const term = query.value.trim().toLowerCase()
-  const matches = releases.filter(item =>
-    item.category === selectedCategory &&
-    (!dataset || item.dataset === dataset) &&
-    (!state.value || item.state === state.value) &&
-    `${item.name ?? ""} ${item.tag_name}`.toLowerCase().includes(term)
-  )
-  status.textContent = matches.length ? `${matches.length} 件` : "該当するリリースがありません。"
-  results.replaceChildren()
-  const group = categories.get(selectedCategory)
-  if (!group) return
+function releaseSection(key, { label, directory }, matches) {
   const section = element("section")
-  const heading = element("h2", group.label)
-  heading.id = "release-group"
+  const heading = element("h2", label)
+  heading.id = `release-group-${key}`
   section.setAttribute("aria-labelledby", heading.id)
-  const directory = datasets.get(dataset)?.directory ?? group.directory
   const source = element("a", directory ? "リポジトリのフォルダ" : "リポジトリのトップ")
   source.href = `https://github.com/${repository}${directory ? `/tree/main/${directory}` : ""}`
   const header = element("div", undefined, "group-heading")
@@ -113,28 +97,40 @@ function render() {
     const list = element("ul", undefined, "releases")
     list.append(...matches.map(releaseRow))
     section.append(list)
+  } else {
+    section.append(element("p", "該当するリリースがありません。"))
   }
-  results.append(section)
+  return section
 }
 
-function showDatasets() {
-  const options = [...datasets].filter(([, dataset]) => dataset.category === selectedCategory)
-  datasetFilter.hidden = options.length < 2
-  const all = element("option", "すべて")
-  all.value = ""
-  datasetSelect.replaceChildren(all)
-  for (const [key, { label }] of options) {
-    const option = element("option", label)
-    option.value = key
-    datasetSelect.append(option)
+function render() {
+  const term = query.value.trim().toLowerCase()
+  const matches = releases.filter(item =>
+    item.category === selectedCategory &&
+    (!state.value || item.state === state.value) &&
+    `${item.name ?? ""} ${item.tag_name}`.toLowerCase().includes(term)
+  )
+  status.textContent = `${matches.length} 件`
+  results.replaceChildren()
+  const group = categories.get(selectedCategory)
+  if (!group) return
+
+  const sections = element("div", undefined, "release-groups")
+  const groupDatasets = [...datasets].filter(([, dataset]) => dataset.category === selectedCategory)
+  for (const [key, dataset] of groupDatasets) {
+    sections.append(releaseSection(key, dataset, matches.filter(item => item.dataset === key)))
   }
+  const uncategorized = matches.filter(item => !item.dataset)
+  if (!groupDatasets.length || uncategorized.length) {
+    sections.append(releaseSection(selectedCategory, group, uncategorized))
+  }
+  results.append(sections)
 }
 
 function showCategories() {
   const available = new Set(releases.map(item => item.category))
   const requested = new URLSearchParams(window.location.search).get("group")
   selectedCategory = available.has(requested) ? requested : releases[0]?.category
-  showDatasets()
   categoryButtons.replaceChildren()
   for (const [key, { label }] of categories) {
     if (!available.has(key)) continue
@@ -142,10 +138,12 @@ function showCategories() {
     button.type = "button"
     button.setAttribute("aria-pressed", String(key === selectedCategory))
     button.addEventListener("click", () => {
+      const url = new URL(window.location.href)
+      url.searchParams.set("group", key)
+      window.history.replaceState(window.history.state, "", url)
       categoryButtons.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false")
       button.setAttribute("aria-pressed", "true")
       selectedCategory = key
-      showDatasets()
       render()
     })
     categoryButtons.append(button)
@@ -166,7 +164,6 @@ async function load() {
   }
 }
 
-datasetSelect.addEventListener("change", render)
 state.addEventListener("change", render)
 query.addEventListener("input", render)
 retry.addEventListener("click", load)
