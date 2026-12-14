@@ -8,7 +8,6 @@ const categories = new Map([
   ["terrain", { label: "地形", directory: "terrain" }],
   ["surface", { label: "地表", directory: "surface" }],
   ["viewer", { label: "データビューワ", directory: "viewer" }],
-  ["other", { label: "その他", directory: "" }],
 ])
 const datasets = new Map([
   ["osm-peaks", { category: "peaks", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
@@ -43,9 +42,9 @@ async function fetchReleases() {
   return items.filter(item => !hiddenReleaseTags.has(item.tag_name)).map(item => {
     const dataset = [...datasets.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     const category = datasets.get(dataset)?.category ??
-      [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`)) ?? "other"
+      [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     return { ...item, dataset, category, state: item.prerelease ? "preview" : "stable" }
-  })
+  }).filter(item => item.category)
 }
 
 function assetSize(bytes) {
