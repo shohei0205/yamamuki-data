@@ -282,8 +282,8 @@ impl Database {
         })
     }
 
-    pub(crate) fn select(&self, camera: &crate::selection::Camera) -> Vec<Key> {
-        crate::selection::select_with_coverage(&self.catalog, camera, |(z, x, y), next| {
+    pub(crate) fn select(&self, camera: &crate::selection::Camera, previous: &[Key]) -> Vec<Key> {
+        crate::selection::select_with_coverage(&self.catalog, camera, previous, |(z, x, y), next| {
             let Some(shards) = &self.shards else {
                 return true;
             };
@@ -753,13 +753,13 @@ mod height_tests {
         };
 
         assert_eq!(crate::selection::select(&db.catalog, &camera), vec![child]);
-        assert_eq!(db.select(&camera), vec![parent]);
+        assert_eq!(db.select(&camera, &[]), vec![parent]);
 
         let [west, north, east, south] = bounds(child);
         let wide = camera.clone();
         camera.center = [(west + east) / 2., (north + south) / 2.];
         camera.distance = 4000.;
-        assert_eq!(db.select(&camera), vec![child]);
+        assert_eq!(db.select(&camera, &[]), vec![child]);
 
         // 取得済みの区画には、海など詳細タイルが存在しない場所もある。
         db.shards.as_mut().unwrap().parts.extend([
@@ -767,7 +767,7 @@ mod height_tests {
             part((9, 452, 201)),
             part((9, 453, 201)),
         ]);
-        assert_eq!(db.select(&wide), vec![child]);
+        assert_eq!(db.select(&wide, &[]), vec![child]);
     }
 
     #[test]

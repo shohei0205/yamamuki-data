@@ -2,6 +2,9 @@ use crate::shared_data::{ERRORS, Key, WORLD};
 use glam::DVec3;
 use std::collections::{BTreeSet, HashMap};
 
+/// 従来の最小視野角 15 度に対し、投影倍率が 5 倍になる角度。
+pub const OBSERVER_MIN_FOV_DEGREES: f64 = 3.01655599721239;
+
 pub(crate) const MAX_FOOT_LOWERING_RADIUS_M: u32 = 500;
 pub(crate) const MAX_FOOT_LOWERING_DEPTH_M: u32 = 500;
 
@@ -180,7 +183,7 @@ impl Camera {
         self.observer = true;
         self.yaw = yaw;
         self.pitch = pitch.clamp(-1.5, 1.5);
-        self.fov_y = fov.clamp(15f64.to_radians(), 100f64.to_radians());
+        self.fov_y = fov.clamp(OBSERVER_MIN_FOV_DEGREES.to_radians(), 100f64.to_radians());
         self.distance = 1000.;
         self.viewport = viewport;
         self.center = world;
@@ -392,6 +395,16 @@ impl Camera {
         minimum.is_finite().then_some(minimum.max(near))
     }
     pub(crate) fn same_preparation(&self, other: &Self) -> bool {
+        self.same_observer_lod_settings(other)
+            && self.fov_y == other.fov_y
+            && self.mesh_pixels == other.mesh_pixels
+    }
+
+    pub(crate) fn can_extend_observer_lod(&self, previous: &Self) -> bool {
+        self.auto && self.fov_y <= previous.fov_y && self.same_observer_lod_settings(previous)
+    }
+
+    fn same_observer_lod_settings(&self, other: &Self) -> bool {
         self.observer
             && other.observer
             && self
@@ -399,12 +412,10 @@ impl Camera {
                 .iter()
                 .zip(other.eye())
                 .all(|(a, b)| (*a - b).abs() < 0.01)
-            && self.fov_y == other.fov_y
             && self.viewport == other.viewport
             && self.maximum == other.maximum
             && self.auto == other.auto
             && self.lod_quality == other.lod_quality
-            && self.mesh_pixels == other.mesh_pixels
     }
     pub(crate) fn preparation_scale(&self) -> f64 {
         if self.observer {
@@ -535,12 +546,13 @@ pub(crate) fn progressive_selection(
 
 #[cfg(test)]
 pub fn select(catalog: &HashMap<Key, usize>, camera: &Camera) -> Vec<Key> {
-    select_with_coverage(catalog, camera, |_, _| true)
+    select_with_coverage(catalog, camera, &[], |_, _| true)
 }
 
 pub(crate) fn select_with_coverage(
     catalog: &HashMap<Key, usize>,
     camera: &Camera,
+    previous: &[Key],
     can_refine: impl Fn(Key, u32) -> bool,
 ) -> Vec<Key> {
     let levels = catalog.keys().map(|k| k.0).collect::<BTreeSet<_>>();
@@ -556,13 +568,17 @@ pub(crate) fn select_with_coverage(
             .copied()
             .unwrap_or(minimum)
     };
-    let face_budget = if camera.observer { 500_000 } else { 250_000 };
-    let tile_budget = if camera.observer { 192 } else { 96 };
-    let mut selected: BTreeSet<_> = catalog
-        .keys()
-        .filter(|k| k.0 == start && camera.projected(**k).0)
-        .copied()
-        .collect();
+    let face_budget = if camera.observer { 750_000 } else { 250_000 };
+    let tile_budget = if camera.observer { 256 } else { 96 };
+    let mut selected: BTreeSet<_> = if previous.is_empty() {
+        catalog
+            .keys()
+            .filter(|k| k.0 == start && camera.projected(**k).0)
+            .copied()
+            .collect()
+    } else {
+        previous.iter().copied().collect()
+    };
     if camera.auto {
         let mut faces: usize = selected.iter().map(|k| catalog[k]).sum();
         let mut blocked = BTreeSet::new();
@@ -743,6 +759,68 @@ mod tests {
         }
     }
     use super::*;
+    #[test]
+    fn observer_zoom_in_keeps_previous_detail_when_the_budget_is_full() {
+        let world = lonlat(138.727, 35.36);
+        let side = WORLD / 1024.;
+        let x = (world[0] / side) as i32;
+        let y = (world[1] / side) as i32;
+        let root = (10, x, y);
+        let children = [(11, x * 2, y * 2), (11, x * 2 + 1, y * 2)];
+        let catalog = HashMap::from([
+            (root, 1),
+            (children[0], 375_000),
+            (children[1], 375_000),
+            ((12, x * 4, y * 4), 375_001),
+        ]);
+        let mut wide = Camera::default();
+        wide.set_observer(world, 1502., 0., 0., 0.8, [1200., 800.]);
+        let mut narrow = wide.clone();
+        narrow.set_observer(world, 1502., 0., 0., 0., [1200., 800.]);
+        assert!(narrow.can_extend_observer_lod(&wide));
+        assert!(!wide.can_extend_observer_lod(&narrow));
+        let ratio = (15f64.to_radians() / 2.).tan() / (narrow.fov_y / 2.).tan();
+        assert!((ratio - 5.).abs() < 1e-12);
+        assert_eq!(
+            select_with_coverage(&catalog, &narrow, &children, |_, _| true),
+            children
+        );
+    }
+
+    #[test]
+    fn observer_refines_more_tiles_within_its_lod_budget() {
+        let world = lonlat(138.727, 35.36);
+        let side = WORLD / 1024.;
+        let root_x = (world[0] / side) as i32;
+        let root_y = (world[1] / side) as i32;
+        let mut camera = Camera::default();
+        camera.set_observer(world, 1502., 0., 0., 0.8, [1200., 800.]);
+        camera.maximum = 11;
+        camera.level_errors_m = [10_000.; 8];
+        let catalog = |child_faces| {
+            let mut tiles = HashMap::new();
+            for y in root_y - 4..root_y + 4 {
+                for x in root_x - 4..root_x + 4 {
+                    tiles.insert((10, x, y), 1);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            tiles.insert((11, x * 2 + dx, y * 2 + dy), child_faces);
+                        }
+                    }
+                }
+            }
+            tiles
+        };
+        let selected = select(&catalog(1), &camera);
+        assert_eq!(selected.len(), 256);
+        assert!(selected.iter().all(|key| key.0 == 11));
+
+        let face_limited = catalog(3_000);
+        let selected = select(&face_limited, &camera);
+        let faces: usize = selected.iter().map(|key| face_limited[key]).sum();
+        assert!((738_001..=750_000).contains(&faces));
+    }
+
     #[test]
     fn observer_prepares_all_directions_without_changing_draw_culling() {
         let world = lonlat(138.727, 35.36);

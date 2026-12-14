@@ -77,10 +77,27 @@ pub(crate) fn prepare(path: &Path) -> Result<Prepared> {
     } else {
         Box::new(input)
     };
-    let snapshot: Snapshot = serde_json::from_reader(std::io::BufReader::new(
-        std::io::Read::take(reader, 256 * 1024 * 1024),
-    ))?;
-    prepare_value(snapshot)
+    const MAX_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
+    prepare_value(read_snapshot_json(reader, MAX_EXPANDED_BYTES)?)
+}
+
+fn read_snapshot_json<T: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    limit: u64,
+) -> Result<T> {
+    use std::io::BufReader;
+    let mut reader = BufReader::new(reader.take(limit));
+    let parsed = serde_json::from_reader(&mut reader);
+    if reader.get_ref().limit() == 0 {
+        // JSON が上限ちょうどで終わる場合は許可し、続きがある場合だけサイズ超過にする。
+        let mut tail = [0];
+        ensure!(
+            reader.get_mut().get_mut().read(&mut tail)? == 0,
+            "スナップショットの展開後サイズが読み込み上限（{} バイト）を超えています",
+            limit
+        );
+    }
+    Ok(parsed?)
 }
 pub(crate) fn prepare_value(mut snapshot: Snapshot) -> Result<Prepared> {
     if let Some(recording) = &snapshot.recording {
@@ -123,7 +140,23 @@ pub(crate) fn prepare_value(mut snapshot: Snapshot) -> Result<Prepared> {
         surfaces,
     })
 }
+pub(crate) fn fit_snapshot_canvas(rect: Rect, canvas: [f32; 2]) -> Rect {
+    let [width, height] = canvas;
+    if !(width > 0. && height > 0. && width.is_finite() && height.is_finite()) {
+        return rect;
+    }
+    let scale = (rect.width() / width).min(rect.height() / height);
+    Rect::from_center_size(rect.center(), egui::vec2(width * scale, height * scale))
+}
+
 impl Viewer {
+    pub(crate) fn resume_snapshot_with_framing(&mut self) {
+        let canvas = self.snapshot_canvas;
+        self.resume_snapshot();
+        // 固定を解除する操作だけでは、表示の縦横比や中心を変えない。
+        self.snapshot_canvas = canvas;
+    }
+
     pub(crate) fn resume_snapshot(&mut self) {
         self.snapshot_frozen = false;
         self.snapshot_canvas = None;
@@ -406,12 +439,7 @@ impl Viewer {
             if let Some(observer) = &self.observer {
                 flat.set_observer_camera(
                     observer.world,
-                    observer_height(
-                        observer.elevation,
-                        observer.terrain_elevation,
-                        observer.from_pin,
-                        observer.eye_offset,
-                    ),
+                    observer.height(),
                     observer.yaw,
                     observer.pitch,
                     observer.fov,
@@ -435,6 +463,31 @@ impl Viewer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_json_reports_size_limit_separately_from_incomplete_json() -> Result<()> {
+        let json = b"[123]";
+        let value: Vec<u32> = super::read_snapshot_json(json.as_slice(), 5)?;
+        assert_eq!(value, [123]);
+        let oversized = super::read_snapshot_json::<Vec<u32>>(json.as_slice(), 4).unwrap_err();
+        assert!(oversized.to_string().contains("読み込み上限"));
+        let oversized =
+            super::read_snapshot_json::<Vec<u32>>(b"[123] x".as_slice(), 5).unwrap_err();
+        assert!(oversized.to_string().contains("読み込み上限"));
+        let incomplete =
+            super::read_snapshot_json::<Vec<u32>>(b"[123".as_slice(), 5).unwrap_err();
+        assert!(incomplete.downcast_ref::<serde_json::Error>().unwrap().is_eof());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_canvas_preserves_framing_at_a_different_window_size() {
+        let available = egui::Rect::from_min_size(egui::pos2(20., 40.), egui::vec2(800., 600.));
+        let fitted = super::fit_snapshot_canvas(available, [2174., 1276.]);
+        assert_eq!(fitted.center(), available.center());
+        assert!((fitted.width() / fitted.height() - 2174. / 1276.).abs() < 1e-5);
+        assert!(available.contains_rect(fitted));
+    }
+
     use super::*;
     #[test]
     fn immediate_save_keeps_captured_state_and_never_overwrites() -> Result<()> {
