@@ -142,6 +142,9 @@ function showCategories() {
     button.type = "button"
     button.setAttribute("aria-pressed", String(key === selectedCategory))
     button.addEventListener("click", () => {
+      const url = new URL(window.location.href)
+      url.searchParams.set("group", key)
+      window.history.replaceState(window.history.state, "", url)
       categoryButtons.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false")
       button.setAttribute("aria-pressed", "true")
       selectedCategory = key
