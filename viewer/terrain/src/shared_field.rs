@@ -26,7 +26,7 @@ impl Field {
         )
     }
     /// 視点中心の一枚だけでなく、可視部分をすべて覆う四分木の葉を返す。
-    pub fn visible(key: Key, camera: &Camera) -> Vec<Self> {
+    pub(crate) fn visible(key: Key, camera: &Camera, limit: usize) -> Vec<Self> {
         let root = Self::default();
         let Some(pixels) = root.pixels(key, camera) else {
             return Vec::new();
@@ -55,7 +55,7 @@ impl Field {
                 })
                 .filter_map(|f| f.pixels(key, camera).map(|p| (f, p)))
                 .collect::<Vec<_>>();
-            if leaves.len() + children.len() > 64 {
+            if leaves.len() + children.len() > limit {
                 leaves.push((field, pixels));
                 break;
             }
@@ -150,7 +150,7 @@ mod tests {
             height: 500.,
             ..Default::default()
         };
-        let fields = Field::visible(key, &camera);
+        let fields = Field::visible(key, &camera, 64);
         assert!(fields.len() > 1 && fields.len() <= 64);
         let rect = eframe::egui::Rect::from_min_size(
             eframe::egui::Pos2::ZERO,
@@ -185,7 +185,7 @@ mod tests {
             ..Default::default()
         };
         let key = (6, 31, 27);
-        let fields = Field::visible(key, &camera);
+        let fields = Field::visible(key, &camera, 64);
         for (i, a) in fields.iter().enumerate() {
             for b in &fields[i + 1..] {
                 let a = a.world_bounds(key);

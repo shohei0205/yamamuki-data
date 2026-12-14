@@ -397,14 +397,34 @@ impl TerrainView {
         self.app.queued = false;
     }
     pub fn unfreeze(&mut self) {
-        if self.app.previous.is_empty() && self.app.frozen_morph.unwrap_or(1.) >= 1. {
-            self.app.remember_scene();
-        }
-        self.app.frozen_morph = None;
+        let Some(morph) = self.app.frozen_morph.take() else {
+            return;
+        };
         self.app.renderer.frozen_layout = None;
-        self.app.previous.clear();
-        self.app.transition = Instant::now() - Duration::from_secs(1);
+        if self.app.previous.is_empty() || morph >= 1. || !self.app.animate {
+            if self.app.previous.is_empty() && morph >= 1. {
+                self.app.remember_scene();
+            }
+            self.app.previous.clear();
+            self.app.transition = Instant::now() - self.app.transition_duration;
+        } else {
+            // 固定した高さの補間割合から残りの遷移を再開する。
+            let mut lower = 0.;
+            let mut upper = 1.;
+            for _ in 0..20 {
+                let t = (lower + upper) * 0.5;
+                if t * t * (3. - 2. * t) < morph {
+                    lower = t;
+                } else {
+                    upper = t;
+                }
+            }
+            self.app.transition =
+                Instant::now() - self.app.transition_duration.mul_f32((lower + upper) * 0.5);
+        }
         if !self.app.path.is_empty() {
+            // 復元時には選択目標がまだない。新しい選択結果を受け取るまで保存時の地形を表示する。
+            self.app.remembered_until_selection = Some(self.app.version + 1);
             self.app.queued = true;
             self.app.scene_pending = true;
         }
@@ -2458,7 +2478,8 @@ mod tests {
         let prepared = snapshot.prepare()?;
         let mut replay =
             TerrainView::from_snapshot(&egui::Context::default(), &app.renderer.state, prepared)?;
-        if std::env::var_os("YAMAMUKI_SNAPSHOT_RELOAD").is_some() {
+        if let Some(reload) = std::env::var_os("YAMAMUKI_SNAPSHOT_RELOAD") {
+            let stop_at_lod = reload == "lod";
             let mut db = Database::open(std::path::Path::new(&replay.app.path))?;
             replay.app.wanted = db.select(&replay.app.camera, &[]);
             replay.app.catalog = db.catalog.clone();
@@ -2482,6 +2503,10 @@ mod tests {
             let mut done = false;
             for i in 0..1000 {
                 done = replay.app.scene()?;
+                if stop_at_lod {
+                    let shown: HashSet<_> = replay.app.shown.iter().map(|tile| tile.key).collect();
+                    done = replay.app.wanted.iter().all(|key| shown.contains(key));
+                }
                 let _ = replay
                     .app
                     .renderer
@@ -2664,6 +2689,18 @@ mod tests {
         assert_eq!(after, draw(&mut replay)?, "時間経過で固定表示が変わった");
         replay.unfreeze();
         assert!(replay.app.frozen_morph.is_none());
+        assert_eq!(replay.app.previous.len(), 1, "固定解除で遷移元の地形を捨てた");
+        let t = replay.app.transition.elapsed().as_secs_f32()
+            / replay.app.transition_duration.as_secs_f32();
+        assert!((t * t * (3. - 2. * t) - 0.37).abs() < 0.05);
+        assert!(replay.app.wanted.is_empty());
+        let saved_meshes = replay.app.shown.clone();
+        replay.app.camera.yaw += 0.05;
+        assert!(!replay.app.scene()?);
+        assert!(
+            super::super::same_meshes(&replay.app.shown, &saved_meshes),
+            "固定解除直後のカメラ操作で保存済みの地形が消えた"
+        );
         drop(db);
         drop(source);
         drop(replay);

@@ -6,13 +6,14 @@ use eframe::{
 };
 use std::collections::VecDeque;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 pub struct CacheStats {
     pub maps: usize,
     pub map_pending: usize,
     pub surfaces: usize,
     pub surface_bytes: usize,
     pub surface_pending: usize,
+    pub terrain_progress: Option<String>,
 }
 
 #[derive(Default)]
@@ -90,7 +91,7 @@ impl Overlay {
                 )
             },
         );
-        let text = format!(
+        let mut text = format!(
             "{frame} / CPU {cpu}\n{gpu}\n地図 {}枚 (待ち{}) / 地表 {}画像 {:.1} MiB (待ち{})",
             cache.maps,
             cache.map_pending,
@@ -98,6 +99,10 @@ impl Overlay {
             mib(cache.surface_bytes as u64),
             cache.surface_pending
         );
+        if let Some(terrain) = cache.terrain_progress {
+            text.push('\n');
+            text.push_str(&terrain);
+        }
         let painter = ui.painter();
         let label = painter.layout(
             text,
@@ -116,7 +121,7 @@ impl Overlay {
         );
         painter.galley(position, label, appearance::INK);
         ui.interact(badge,ui.id().with("performance-information"),egui::Sense::hover()).on_hover_text(format!(
-            "{}\nFPSは実際の描画更新頻度です。無操作時は連続描画しません。\nCPUは前フレームのアプリ処理時間です。GPUの実行時間ではありません。\nGPU確保・予約はこのアプリのwgpuアロケーターの報告値です。GPU全体の使用量・総VRAM容量ではありません。\n地表画像のMiBは画像サイズから数えた容量で、GPUメモリの内訳とは一致しません。\nGPU統計は描画時に最大毎秒1回取得します。",
+            "{}\nFPSは実際の描画更新頻度です。無操作時は連続描画しません。\nCPUは前フレームのアプリ処理時間です。GPUの実行時間ではありません。\nGPU確保・予約はこのアプリのwgpuアロケーターの報告値です。GPU全体の使用量・総VRAM容量ではありません。\n地表画像のMiBは画像サイズから数えた容量で、GPUメモリの内訳とは一致しません。\n地形の「読込」は復号済み、「表示」は主表示に切り替え済みのタイル数です。\nGPU統計は描画時に最大毎秒1回取得します。",
             self.adapter.as_deref().unwrap_or("GPU準備中")));
     }
 }
@@ -177,6 +182,7 @@ mod tests {
                                 surfaces: 30,
                                 surface_bytes: 1024 * 1024,
                                 surface_pending: 3,
+                                terrain_progress: Some("地形 描画準備中 / 読込 12/16 / 表示 4/16".into()),
                             },
                         );
                     });
@@ -198,6 +204,7 @@ mod tests {
         assert!(rect.contains_rect(bounds));
         assert!(bounds.bottom() < rect.bottom() - 60.);
         assert!(label.galley.text().contains("待ち3"));
+        assert!(label.galley.text().contains("地形 描画準備中 / 読込 12/16 / 表示 4/16"));
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
                 > std::time::Duration::from_secs(1),

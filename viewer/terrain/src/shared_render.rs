@@ -339,7 +339,7 @@ impl PreviousMesh {
         });
         let camera_ground = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("カメラと足元の地表"),
-            size: 4,
+            size: 16,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -948,7 +948,7 @@ fn render_shader_source() -> String {
         source,
         include_str!("globe.wgsl"),
         include_str!("atmosphere.wgsl"),
-        "@group(2) @binding(0) var<storage,read> previousVertices:array<vec4<f32>>;\n@group(2) @binding(2) var<storage,read> cameraGround:f32;"
+        "@group(2) @binding(0) var<storage,read> previousVertices:array<vec4<f32>>;\n@group(2) @binding(2) var<storage,read> cameraGround:vec4<f32>;"
     )
 }
 // 通常表示では旧スナップショットの変形を使わない。分岐をGPUへ残すだけでも
@@ -3037,6 +3037,22 @@ impl CallbackTrait for Frame {
                 std::time::Duration::from_millis(100).saturating_sub(cache.last_plan.elapsed()),
             );
         }
+        let foot_radius = if camera.observer && (all.len() != 1 || all[0].key != (0, 0, 0)) {
+            camera.foot_lowering_radius_m.min(crate::selection::MAX_FOOT_LOWERING_RADIUS_M) as f64
+        } else {
+            0.
+        };
+        let [eye_x, eye_y, eye_height] = camera.surface_eye();
+        if foot_radius > 0.
+            && (!cache.plans_uploaded
+                || camera.foot_lowering_radius_m != cache.render_camera.foot_lowering_radius_m)
+        {
+            for (plan, tile) in cache.plans.iter_mut().zip(all[..current].iter()) {
+                if plan.refine_foot(tile.origin, [eye_x, eye_y], f64::from(scale), foot_radius) {
+                    cache.plans_uploaded = false;
+                }
+            }
+        }
         if !cache.plans_uploaded {
             if let Some(scene) = &mut cache.gpu_cull {
                 scene.invalidate_plan();
@@ -3142,16 +3158,11 @@ impl CallbackTrait for Frame {
         cache.pixels_per_point = self.size[0] as f32 / camera.viewport[0] as f32;
         queue.write_buffer(&cache.metadata, 0, bytemuck::cast_slice(&cache.records));
         let uniform_started = std::time::Instant::now();
-        let [eye_x, eye_y, eye_height] = camera.surface_eye();
         let surface_eye = [
             (eye_x - camera.center[0]) as f32,
             (eye_y - camera.center[1]) as f32,
             eye_height as f32,
-            if all.len() == 1 && all[0].key == (0, 0, 0) {
-                0.
-            } else {
-                camera.foot_lowering_radius_m.min(crate::selection::MAX_FOOT_LOWERING_RADIUS_M) as f32
-            },
+            foot_radius as f32,
         ];
         for (i, tile) in all[..current].iter().enumerate() {
             // 地球背景・地点照会は先頭の共通視点を参照する。それ以外は実際に
@@ -3210,7 +3221,8 @@ impl CallbackTrait for Frame {
                         | u32::from(cache.clipped_background) * 16
                         | 32
                         | 64
-                        | u32::from(self.settings[2] >= 0.5) * 128,
+                        | u32::from(self.settings[2] >= 0.5) * 128
+                        | u32::from(camera.observer) * 256,
                 ],
             };
             let start = (cache.view_slots[i] * cache.view_stride) as usize;
@@ -3310,8 +3322,10 @@ impl CallbackTrait for Frame {
             );
             cache.previous_mesh.stamp = Some(previous_stamp);
         }
-        // 俯瞰で地中にいるかを1フレームにつき一度だけ判定する。
-        if !camera.observer && let Some(binding) = cache.bindings.first() {
+        // 俯瞰では地中かどうか、景色モードでは足元の下限を一度だけ求める。
+        if (!camera.observer || surface_eye[3] > 0.)
+            && let Some(binding) = cache.bindings.first()
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("カメラと地表の位置関係"),
                 timestamp_writes: None,
@@ -4840,6 +4854,42 @@ mod upload_roundtrip_tests {
         ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
     )]
     fn terrain_depth_preserves_sky_and_hides_the_view_through_terrain() -> anyhow::Result<()> {
+        check_terrain_depth(false, [
+            (false, None, true, 0., 50, 5),
+            (true, None, true, 0.6, 50, 5),
+            (true, Some(1498.), true, -0.6, 50, 5),
+            (true, Some(1498.), false, -0.6, 50, 5),
+            (true, Some(1498.), true, 0.6, 50, 5),
+            (true, Some(1498.), false, 0.6, 50, 5),
+            (true, Some(1498.), true, 1.2, 50, 5),
+            (true, Some(1498.), true, 1.5, 50, 100),
+            (true, Some(1502.), true, 1.5, 50, 100),
+            (true, Some(1498.), true, 1.2, 0, 5),
+            (true, Some(1502.), false, 0.6, 50, 5),
+        ])
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
+    )]
+    fn foot_lowering_removes_a_narrow_peak_without_digging_below_its_base() -> anyhow::Result<()> {
+        check_terrain_depth(false, [
+            (true, Some(1502.), true, 1.5, 30, 200),
+            (true, Some(1498.), true, 1.5, 30, 5),
+            (true, Some(1498.), true, 1.5, 30, 200),
+        ])?;
+        check_terrain_depth(true, [
+            (true, Some(1502.), true, 1.5, 30, 200),
+            (true, Some(1502.), true, 1.5, 30, 5),
+        ])
+    }
+
+    fn check_terrain_depth(
+        narrow_peak: bool,
+        cases: impl IntoIterator<Item = (bool, Option<f64>, bool, f64, u32, u32)>,
+    ) -> anyhow::Result<()> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
         else {
@@ -4860,22 +4910,13 @@ mod upload_roundtrip_tests {
         };
         let ctx = egui::Context::default();
         let mut renderer = Renderer::new(state.clone(), &ctx);
-        for (lower_background, camera_height, observer, pitch, lowering_radius, lowering_depth) in [
-            (false, None, true, 0., 50, 5),
-            (true, None, true, 0.6, 50, 5),
-            (true, Some(1498.), true, -0.6, 50, 5),
-            (true, Some(1498.), false, -0.6, 50, 5),
-            (true, Some(1498.), true, 0.6, 50, 5),
-            (true, Some(1498.), false, 0.6, 50, 5),
-            (true, Some(1498.), true, 1.2, 50, 5),
-            (true, Some(1498.), true, 1.5, 50, 100),
-            (true, Some(1502.), true, 1.5, 50, 100),
-            (true, Some(1498.), true, 1.2, 0, 5),
-            (true, Some(1502.), false, 0.6, 50, 5),
-        ] {
+        for (lower_background, camera_height, observer, pitch, lowering_radius, lowering_depth) in cases
+        {
             let fine = renderer.upload(
                 &Packet::constant_plane(
-                    if pitch > 1. {
+                    if narrow_peak {
+                        (22, 7220 * 512 + 256, 3200 * 512 + 256)
+                    } else if pitch > 1. {
                         (20, 7220 * 128 + 64, 3200 * 128 + 64)
                     } else if lower_background {
                         (13, 7220, 3200)
@@ -4893,7 +4934,15 @@ mod upload_roundtrip_tests {
                     } else {
                         (0, 0, 0)
                     },
-                    if lower_background { 500. } else { 2000. },
+                    if narrow_peak {
+                        1400.
+                    } else if pitch > 1. {
+                        1500.
+                    } else if lower_background {
+                        500.
+                    } else {
+                        2000.
+                    },
                 )?,
                 if lower_background { 32 } else { 1 },
             )?;
@@ -5031,10 +5080,14 @@ mod upload_roundtrip_tests {
                             pixel[67]
                         );
                     } else if pitch > 1. {
+                        let target = height as f32 - lowering_depth as f32;
+                        let surroundings: f32 = if narrow_peak { 1400. } else { 1500. };
+                        let clearance = height as f32 - (lowering_depth as f32).min(2.);
+                        let expected = surroundings.clamp(target, clearance).min(1500.);
                         assert!(
-                            (pixel[67] - (10000. + height as f32 - lowering_depth as f32)).abs() < 0.5,
-                            "景色モードの足元が視点より低くなっていない: {}",
-                            pixel[67]
+                            (pixel[67] - (10000. + expected)).abs() < 0.5,
+                            "足元の標高が想定と異なる: {} (TIN={tin}, 半径={lowering_radius}, 深さ={lowering_depth})",
+                            pixel[67] - 10000.
                         );
                     } else if camera.globe {
                         // 裏面が画面外にあっても、景色モードでは奥の球面が見える。
@@ -5162,7 +5215,7 @@ mod upload_roundtrip_tests {
             camera.set_map_view(center, zoom, 0., 0.8, [1600., 1000.]);
             let start = std::time::Instant::now();
             let mut current = Vec::new();
-            for field in crate::shared_field::Field::visible(packet.key, &camera) {
+            for field in crate::shared_field::Field::visible(packet.key, &camera, 64) {
                 while !renderer.can_upload(128) {
                     let _ = renderer.state.device.poll(wgpu::Maintain::Wait);
                 }

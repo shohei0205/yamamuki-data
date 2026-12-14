@@ -49,6 +49,44 @@ enum Message {
     Error(String),
     Preparing(String),
 }
+fn prioritize_terrain_tiles(
+    camera: &selection::Camera,
+    keys: impl IntoIterator<Item = Key>,
+) -> Vec<(Key, bool)> {
+    let mut ranked = keys
+        .into_iter()
+        .map(|key| {
+            let visible = camera.may_be_visible(shared_data::bounds(key));
+            (key, visible, camera.projected(key).1)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+    ranked.into_iter().map(|(key, visible, _)| (key, visible)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn visible_observer_tiles_are_read_before_nearer_tiles_behind_the_camera() {
+    let eye_tile = (13, 7220, 3200);
+    let [left, top, right, bottom] = shared_data::bounds(eye_tile);
+    let mut camera = selection::Camera::default();
+    camera.set_observer(
+        [(left + right) / 2., (top + bottom) / 2.],
+        1502.,
+        0.,
+        0.,
+        0.8,
+        [1200., 800.],
+    );
+    let front = (13, 7220, 3197);
+    let behind = (13, 7220, 3201);
+    assert!(camera.projected(behind).1 > camera.projected(front).1);
+    assert_eq!(
+        prioritize_terrain_tiles(&camera, [behind, front]),
+        vec![(front, true), (behind, false)]
+    );
+}
+
 fn same_meshes(a: &[Arc<shared_render::Tile>], b: &[Arc<shared_render::Tile>]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -68,14 +106,46 @@ fn same_meshes(a: &[Arc<shared_render::Tile>], b: &[Arc<shared_render::Tile>]) -
     b.sort_unstable();
     a == b
 }
+fn terrain_load_counts(
+    wanted: &[Key],
+    is_read: impl Fn(Key) -> bool,
+    shown: impl IntoIterator<Item = Key>,
+) -> (usize, usize, usize) {
+    let read = wanted.iter().filter(|&&key| is_read(key)).count();
+    let mut remaining: HashSet<_> = wanted.iter().copied().collect();
+    for key in shown {
+        remaining.remove(&key);
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    (read, wanted.len() - remaining.len(), wanted.len())
+}
+
+#[cfg(test)]
+#[test]
+fn terrain_progress_counts_source_tiles_once_and_excludes_old_lod() {
+    let old = (12, 10, 10);
+    let front = (13, 20, 20);
+    let side = (13, 21, 20);
+    let rear = (13, 20, 21);
+    assert_eq!(
+        terrain_load_counts(&[front, side, rear], |key| key != rear, [old, front, front]),
+        (2, 1, 3)
+    );
+}
+
 fn drain_messages(receiver: &mpsc::Receiver<Message>) -> Vec<Message> {
     receiver.try_iter().collect()
 }
+type LiveTerrainCamera = Arc<std::sync::Mutex<Option<selection::Camera>>>;
+
 fn worker(
     path: PathBuf,
     requests: mpsc::Receiver<Request>,
     messages: mpsc::Sender<Message>,
     ctx: egui::Context,
+    live_camera: LiveTerrainCamera,
 ) {
     let send = |message| {
         let _ = messages.send(message);
@@ -208,14 +278,9 @@ fn worker(
                 .copied()
                 .filter(|k| !request.resident.contains(k))
                 .collect::<Vec<_>>();
-            pending.sort_by(|a, b| {
-                request
-                    .camera
-                    .projected(*b)
-                    .1
-                    .total_cmp(&request.camera.projected(*a).1)
-            });
-            for batch in pending.chunks(parallelism) {
+            let mut offset = 0;
+            let mut last_direction = None;
+            while offset < pending.len() {
                 match requests.try_recv() {
                     Ok(new) => {
                         next = Some(new);
@@ -225,9 +290,25 @@ fn worker(
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
-                db.packet_batch(batch, &|packet| {
+                let current = live_camera.lock().unwrap().clone();
+                let camera = current
+                    .as_ref()
+                    .filter(|camera| request.camera.same_preparation(camera))
+                    .unwrap_or(&request.camera);
+                let direction = (camera.yaw, camera.pitch);
+                if last_direction != Some(direction) {
+                    // 見回したときは未取得分だけ並べ替え、済んだ復号やLOD選択をやり直さない。
+                    let ranked = prioritize_terrain_tiles(camera, pending[offset..].iter().copied());
+                    for (key, (ranked_key, _)) in pending[offset..].iter_mut().zip(ranked) {
+                        *key = ranked_key;
+                    }
+                    last_direction = Some(direction);
+                }
+                let end = (offset + parallelism).min(pending.len());
+                db.packet_batch(&pending[offset..end], &|packet| {
                     send(Message::Packet(request.version, packet, false))
                 })?;
+                offset = end;
             }
             if interrupted {
                 continue;
@@ -265,12 +346,16 @@ type PlannedField = (Key, shared_field::Field, u32, f64, bool);
 #[derive(Debug)]
 struct PreparationCandidate {
     visible: bool,
+    retained: u32,
+    minimum: u32,
+    reduces_displayed_detail: bool,
     priority: f64,
     index: usize,
 }
 impl PartialEq for PreparationCandidate {
     fn eq(&self, other: &Self) -> bool {
         self.visible == other.visible
+            && self.reduces_displayed_detail == other.reduces_displayed_detail
             && self.priority.to_bits() == other.priority.to_bits()
             && self.index == other.index
     }
@@ -281,6 +366,7 @@ impl Ord for PreparationCandidate {
         other
             .visible
             .cmp(&self.visible)
+            .then_with(|| other.reduces_displayed_detail.cmp(&self.reduces_displayed_detail))
             .then_with(|| other.priority.total_cmp(&self.priority))
             .then_with(|| other.index.cmp(&self.index))
     }
@@ -293,7 +379,7 @@ impl PartialOrd for PreparationCandidate {
 fn limit_preparation_samples(
     planned: &mut [PlannedField],
     budget: u64,
-    visible: impl Fn(&PlannedField) -> bool,
+    priority: impl Fn(&PlannedField) -> (bool, u32, u32),
 ) {
     let mut samples = planned
         .iter()
@@ -304,9 +390,13 @@ fn limit_preparation_samples(
     }
     let mut heap = std::collections::BinaryHeap::new();
     for (index, p) in planned.iter().enumerate() {
-        if p.2 > 16 {
+        let (visible, retained, minimum) = priority(p);
+        if p.2 > minimum {
             heap.push(PreparationCandidate {
-                visible: visible(p),
+                visible,
+                retained,
+                minimum,
+                reduces_displayed_detail: p.2 / 2 < retained,
                 priority: p.3 / p.2 as f64,
                 index,
             });
@@ -320,22 +410,27 @@ fn limit_preparation_samples(
         samples -= u64::from(p.2 + 1).pow(2);
         p.2 /= 2;
         samples += u64::from(p.2 + 1).pow(2);
-        if p.2 > 16 {
+        if p.2 > candidate.minimum {
             heap.push(PreparationCandidate {
                 priority: p.3 / p.2 as f64,
+                reduces_displayed_detail: p.2 / 2 < candidate.retained,
                 ..candidate
             });
         }
     }
 }
-// 曲面の完成まで必要な局所メッシュと、穴を塞ぐ元タイルの背景を一緒に保護する。
+fn needs_background_mesh(field: shared_field::Field, n: u32) -> bool {
+    field.depth > 0 || n != 32
+}
+
+// 曲面の完成まで必要なメッシュと、穴を塞ぐ元タイルの背景を一緒に保護する。
 fn preparing_meshes(
     plan: impl IntoIterator<Item = (Key, shared_field::Field, u32)>,
 ) -> HashSet<MeshKey> {
     let mut protected = HashSet::new();
     for (key, field, n) in plan {
         protected.insert((key, n, field));
-        if field.depth > 0 {
+        if needs_background_mesh(field, n) {
             protected.insert((key, 32, shared_field::Field::default()));
         }
     }
@@ -381,6 +476,7 @@ struct App {
     renderer: shared_render::Renderer,
     send: mpsc::Sender<Request>,
     receive: mpsc::Receiver<Message>,
+    live_camera: LiveTerrainCamera,
     camera: selection::Camera,
     catalog: HashMap<Key, usize>,
     base_level: u32,
@@ -406,6 +502,7 @@ struct App {
     preparation: Option<(u64, Arc<Vec<PlannedField>>)>,
     preparation_camera: Option<selection::Camera>,
     version: u64,
+    selected_version: Option<u64>,
     queued: bool,
     last_frame: Instant,
     fps: f32,
@@ -419,6 +516,7 @@ struct App {
     animate: bool,
     resolution: u32,
     status: String,
+    load_failed: bool,
     loading: bool,
     path: String,
     generation: String,
@@ -451,8 +549,10 @@ impl App {
         let (messages, receive) = mpsc::channel();
         let context = ctx.clone();
         let worker_path = path.clone();
+        let live_camera = LiveTerrainCamera::default();
         if !path.as_os_str().is_empty() {
-            std::thread::spawn(move || worker(worker_path, requests, messages, context));
+            let camera = Arc::clone(&live_camera);
+            std::thread::spawn(move || worker(worker_path, requests, messages, context, camera));
         }
         let mut app = Self {
             frozen_morph: None,
@@ -460,6 +560,7 @@ impl App {
             renderer: shared_render::Renderer::new(state, ctx),
             send,
             receive,
+            live_camera,
             camera: selection::Camera::default(),
             catalog: HashMap::new(),
             base_level: 6,
@@ -485,6 +586,7 @@ impl App {
             preparation: None,
             preparation_camera: None,
             version: 0,
+            selected_version: None,
             queued: true,
             last_frame: Instant::now(),
             fps: 0.,
@@ -498,6 +600,7 @@ impl App {
             animate: true,
             resolution: 512,
             status: "全国z6の制御点を読み込み中".into(),
+            load_failed: false,
             loading: true,
             path: path.to_string_lossy().into(),
             generation: String::new(),
@@ -603,11 +706,11 @@ impl App {
         self.gpu.insert((key, n), tile.clone());
         Ok(Some(tile))
     }
-    fn fields(&self, key: Key) -> Vec<shared_field::Field> {
+    fn fields(&self, key: Key, limit: usize) -> Vec<shared_field::Field> {
         if self.resolution == 0 || self.wire >= 3 {
             vec![shared_field::Field::default()]
         } else {
-            shared_field::Field::visible(key, &self.camera)
+            shared_field::Field::visible(key, &self.camera, limit)
         }
     }
     fn cached_local(
@@ -687,6 +790,7 @@ impl App {
         keys.extend(
             self.roots
                 .iter()
+                .chain(&self.local_background)
                 .filter(|tile| {
                     !self
                         .shown
@@ -866,9 +970,16 @@ impl App {
         }
         let sample_budget = self.renderer.sample_budget();
         let mut planned = Vec::new();
+        // 最小密度でも全区画を予算に収められるよう、先に評価区画の分割数を抑える。
+        let field_limit = if c.observer {
+            (sample_budget as usize / 17usize.pow(2) / (self.wanted.len() + roots.len()).max(1))
+                .clamp(1, 64)
+        } else {
+            64
+        };
 
         for &key in &self.wanted {
-            for field in self.fields(key) {
+            for field in self.fields(key, field_limit) {
                 let (n, pixels) = self.desired_resolution(key, field);
                 planned.push((key, field, n, pixels, false));
             }
@@ -879,7 +990,7 @@ impl App {
             .keys()
             .filter(|k| k.0 == self.base_level && self.packets.contains_key(k))
         {
-            for field in self.fields(key) {
+            for field in self.fields(key, field_limit) {
                 if covered.covers(key, field) {
                     continue;
                 }
@@ -887,10 +998,42 @@ impl App {
                 planned.push((key, field, n, pixels, true));
             }
         }
-        // 全方位の準備が予算を超えたら、画面外の格子から粗くする。
+        // 拡大時は画面外の格子と、画面内でまだ表示していない細かさから先に削る。
+        let mut retained = HashMap::new();
+        if self.preparation_camera.as_ref().is_some_and(|old| {
+            c.can_extend_observer_lod(old) && c.yaw == old.yaw && c.pitch == old.pitch
+        }) {
+            retained.extend(self.shown.iter().map(|tile| ((tile.key, tile.field), tile.n)));
+        }
+        for (key, field, n, _, _) in &mut planned {
+            if let Some(&old) = retained.get(&(*key, *field)) {
+                if old > *n && c.may_be_visible(field.world_bounds(*key)) {
+                    *n = old.min(self.resolution.max(32));
+                }
+            }
+        }
         limit_preparation_samples(&mut planned, sample_budget, |&(key, field, _, _, _)| {
-            self.camera.observer && self.camera.may_be_visible(field.world_bounds(key))
+            let visible = c.may_be_visible(field.world_bounds(key));
+            let minimum = if c.observer && !visible { 8 } else { 16 };
+            (visible, retained.get(&(key, field)).copied().unwrap_or(0), minimum)
         });
+        if c.observer {
+            // 一枚ずつ切り替えられるよう、画面内に掛かるタイルの区画をまとめて準備する。
+            let mut visible = HashMap::<Key, u32>::new();
+            for &(key, field, n, _, _) in &planned {
+                if c.may_be_visible(field.world_bounds(key)) {
+                    let density = visible.entry(key).or_default();
+                    *density = (*density).max(n);
+                }
+            }
+            planned.sort_by_key(|&(key, _, _, _, background)| {
+                (background, std::cmp::Reverse(visible.get(&key).copied().unwrap_or(0)))
+            });
+        } else {
+            planned.sort_by_cached_key(|&(key, field, _, _, background)| {
+                (!c.may_be_visible(field.world_bounds(key)), background)
+            });
+        }
         let planned = Arc::new(planned);
         self.preparation = Some((stamp, planned.clone()));
         self.preparation_camera = Some(self.camera.clone());
@@ -923,6 +1066,12 @@ impl App {
         if !self.animate || self.transition.elapsed() >= self.transition_duration {
             self.previous.clear();
         }
+        if self.camera.auto
+            && !self.wanted.is_empty()
+            && let Some(done) = self.prepare_tile_lod()?
+        {
+            return Ok(done);
+        }
         let mut next = Vec::new();
         let mut background = Vec::new();
         let sample_budget = self.renderer.sample_budget();
@@ -935,27 +1084,34 @@ impl App {
             .iter()
             .map(|(_, _, n, _, _)| u64::from(*n + 1).pow(2))
             .sum::<u64>();
+        let mut pending_tiles = HashSet::new();
         for (key, field, n, _, is_background) in planned.iter().copied() {
+            let mut mark_pending = || {
+                incomplete = true;
+                if !is_background {
+                    pending_tiles.insert(key);
+                }
+            };
             let samples = u64::from(n + 1).pow(2);
             required_samples -= samples;
             let available_samples = remaining_samples.saturating_sub(required_samples);
             if !self.packets.contains_key(&key) {
-                incomplete = true;
+                mark_pending();
                 continue;
             }
-            if (field.depth > 0 || n != 32) && background_keys.insert(key) {
+            if needs_background_mesh(field, n) && background_keys.insert(key) {
                 if !self.gpu.contains_key(&(key, 32)) {
                     if uploaded >= shared_render::MAX_UPLOAD_JOBS
                         || (uploaded > 0 && upload_time >= Duration::from_millis(2))
                     {
-                        incomplete = true;
+                        mark_pending();
                         continue;
                     }
                     uploaded += 1;
                 }
                 let upload_started = Instant::now();
                 let Some(base) = self.tile(key, 32)? else {
-                    incomplete = true;
+                    mark_pending();
                     continue;
                 };
                 upload_time += upload_started.elapsed();
@@ -980,7 +1136,7 @@ impl App {
                 || (uploaded > 0 && upload_time >= Duration::from_millis(2))
                 || !self.renderer.can_upload(n)
             {
-                incomplete = true;
+                mark_pending();
                 continue;
             }
             uploaded += 1;
@@ -993,7 +1149,7 @@ impl App {
                 tile
             } else {
                 let Some(tile) = self.tile(key, n)? else {
-                    incomplete = true;
+                    mark_pending();
                     continue;
                 };
                 tile
@@ -1007,23 +1163,134 @@ impl App {
             }
         }
         if incomplete {
+            if self.camera.auto {
+                // タイルの全区画が揃ったものだけ切り替え、未準備の地形を残す。
+                let prepared: HashSet<_> = self
+                    .wanted
+                    .iter()
+                    .copied()
+                    .filter(|key| {
+                        !pending_tiles.contains(key)
+                            && self.camera.may_be_visible(shared_data::bounds(*key))
+                    })
+                    .collect();
+                next.retain(|tile| prepared.contains(&tile.key));
+                next.extend(
+                    self.shown
+                        .iter()
+                        .filter(|tile| !prepared.contains(&tile.key))
+                        .cloned(),
+                );
+                // 完成時の予算には遷移用の余裕がある。旧区画と新しい格子が
+                // 一時的に混ざるときは、実際の描画アトラスの上限で判定する。
+                let samples = next.iter().chain(&self.local_background).chain(&self.roots)
+                    .chain(&self.previous)
+                    .map(|tile| u64::from(tile.n + 1).pow(2))
+                    .sum::<u64>();
+                let atlas_limit = self.renderer.state.device.limits().max_storage_buffer_binding_size;
+                if samples.saturating_mul(32) <= u64::from(atlas_limit)
+                    && !same_meshes(&self.shown, &next)
+                {
+                    self.install_prepared_scene(next, self.local_background.clone());
+                }
+            }
             return Ok(false);
         }
+        let installed = self.install_prepared_scene(next, background);
+        if installed {
+            self.trim_gpu_cache(&HashSet::new());
+        }
+        Ok(installed)
+    }
+
+    fn prepare_tile_lod(&mut self) -> Result<Option<bool>> {
+        let wanted: HashSet<_> = self.wanted.iter().copied().collect();
+        let shown: HashSet<_> = self.shown.iter().map(|tile| tile.key).collect();
+        if wanted == shown {
+            // 中間LODはすでに表示できる。細かい格子を待たず次の選択へ進む。
+            return Ok(self.refinement_pending.map(|_| true));
+        }
+        let base = shared_field::Field::default();
+        let protected = preparing_meshes(wanted.iter().map(|&key| (key, base, 32)));
+        self.trim_gpu_cache(&protected);
+        let pending = prioritize_terrain_tiles(
+            &self.camera,
+            self.wanted.iter().copied().filter(|key| !shown.contains(key)),
+        );
+        let mut ready = Vec::new();
+        let mut uploaded = 0;
+        let started = Instant::now();
+        for (key, visible) in pending.iter().copied() {
+            if !self.packets.contains_key(&key) {
+                continue;
+            }
+            if !self.gpu.contains_key(&(key, 32)) {
+                if uploaded >= shared_render::MAX_UPLOAD_JOBS
+                    || (uploaded > 0 && started.elapsed() >= Duration::from_millis(2))
+                {
+                    continue;
+                }
+                uploaded += 1;
+            }
+            if let Some(tile) = self.tile(key, 32)? {
+                ready.push((tile, visible));
+            }
+        }
+        let complete = ready.len() == pending.len();
+        let mut next = ready
+            .into_iter()
+            .filter_map(|(tile, visible)| (complete || visible).then_some(tile))
+            .collect::<Vec<_>>();
+        if !complete && next.is_empty() {
+            return Ok(Some(false));
+        }
+
+        // 子だけ先に届いても、まだ子が覆わない部分には元の親を背景として残す。
+        let replacements = next.iter().map(|tile| tile.key).collect::<Vec<_>>();
+        let mut background = self.local_background.clone();
+        let mut background_keys: HashSet<_> = background
+            .iter()
+            .map(|tile| (tile.key, tile.n, tile.field))
+            .collect();
+        for tile in &self.shown {
+            if replacements.iter().any(|&key| selection::ancestor(tile.key, key)) {
+                if background_keys.insert((tile.key, tile.n, tile.field)) {
+                    background.push(tile.clone());
+                }
+            } else if wanted.contains(&tile.key)
+                || (!complete && !replacements.iter().any(|&key| selection::ancestor(key, tile.key)))
+            {
+                next.push(tile.clone());
+            }
+        }
+        let installed = self.install_prepared_scene(next, background);
+        if installed {
+            self.trim_gpu_cache(&protected);
+        }
+        Ok(Some(installed && complete && self.refinement_pending.is_some()))
+    }
+
+    fn install_prepared_scene(
+        &mut self,
+        next: Vec<Arc<shared_render::Tile>>,
+        background: Vec<Arc<shared_render::Tile>>,
+    ) -> bool {
         // 同じ評価区画の順番だけが変わっても、再遷移やその完了待ちを発生させない。
         let changed = !same_meshes(&self.shown, &next);
         if changed
             && !self.previous.is_empty()
             && self.transition.elapsed() < self.transition_duration
         {
-            return Ok(false);
+            return false;
         }
-        // 全領域が揃ってから背景と本体を同時に切り替え、準備途中の穴を作らない。
+        // 呼び出し元で未準備の区画を補い、背景と本体を同時に切り替える。
         if changed {
-            let lod_changed = self.shown.iter().any(|old| {
-                next.iter().any(|new| {
-                    old.key.0 != new.key.0
-                        && (selection::ancestor(old.key, new.key)
-                            || selection::ancestor(new.key, old.key))
+            let old_keys: HashSet<_> = self.shown.iter().map(|tile| tile.key).collect();
+            let new_keys: HashSet<_> = next.iter().map(|tile| tile.key).collect();
+            let lod_changed = old_keys != new_keys && old_keys.iter().any(|&old| {
+                new_keys.iter().any(|&new| {
+                    old.0 != new.0
+                        && (selection::ancestor(old, new) || selection::ancestor(new, old))
                 })
             });
             let prior = if self.animate && lod_changed {
@@ -1062,8 +1329,7 @@ impl App {
             self.previous.clear();
         }
         self.remember_scene();
-        self.trim_gpu_cache(&HashSet::new());
-        Ok(true)
+        true
     }
     fn open_landcover(&mut self, ctx: &egui::Context) {
         self.renderer.clear_landcover();
@@ -1155,12 +1421,16 @@ impl App {
         let (messages, receive) = mpsc::channel();
         let path = PathBuf::from(&self.path);
         let context = ctx.clone();
-        std::thread::spawn(move || worker(path, requests, messages, context));
+        self.live_camera = LiveTerrainCamera::default();
+        let camera = Arc::clone(&self.live_camera);
+        std::thread::spawn(move || worker(path, requests, messages, context, camera));
         self.send = send;
         self.receive = receive;
     }
     fn open(&mut self, ctx: &egui::Context) {
         self.start_worker(ctx);
+        self.selected_version = None;
+        self.load_failed = false;
         self.catalog.clear();
         self.packets.clear();
         self.gpu.clear();
@@ -1281,6 +1551,8 @@ impl eframe::App for App {
                     }
                     Message::Selected(version, keys, remaining_gap) => {
                         if version == self.version {
+                            self.selected_version = Some(version);
+                            self.load_failed = false;
                             if self
                                 .remembered_until_selection
                                 .is_some_and(|v| version >= v)
@@ -1333,6 +1605,7 @@ impl eframe::App for App {
                         self.status = message;
                     }
                     Message::Error(error) => {
+                        self.load_failed = true;
                         self.refinement_pending = None;
                         self.remembered_until_selection = None;
                         eprintln!("地形読込: {error}");
@@ -1365,6 +1638,7 @@ impl eframe::App for App {
                     Ok(done) => self.scene_pending = !done,
                     Err(e) => {
                         self.status = format!("{e:#}");
+                        self.load_failed = true;
                         self.loading = false;
                         self.scene_pending = false;
                         self.refinement_pending = None;
@@ -1610,6 +1884,7 @@ impl eframe::App for App {
         }
         if self.queued && !self.catalog.is_empty() {
             self.version += 1;
+            self.load_failed = false;
             self.loading = true;
             self.queued = false;
             self.ready_since = None;
@@ -2178,7 +2453,7 @@ impl DisplaySettings {
                 .suffix(" m")
                 .text("足元を下げる深さ"),
         )
-        .on_hover_text("設定した半径の内側を、カメラから何 m 下まで下げるかを指定します。");
+        .on_hover_text("カメラより何 m 低くするかを指定します。半径の縁で測った周囲の標高を目安にし、足元は視点より下に保ちます。");
         ui.add_enabled_ui(!self.gpu_planning, |ui| {
             ui.checkbox(&mut self.gpu_culling, "GPUカリング＋間接描画（試験）");
         });
@@ -2488,7 +2763,8 @@ impl TerrainView {
             fov,
             [rect.width() as f64, rect.height() as f64],
         ) {
-            // 方角だけなら全方位の準備を中断せず、そのまま描画方向だけ変える。
+            *self.app.live_camera.lock().unwrap() = Some(self.app.camera.clone());
+            // 方角だけなら全方位の準備を中断せず、描画方向と未取得分の優先順位を変える。
             if !self.app.path.is_empty() && !before.same_preparation(&self.app.camera) {
                 let after = &self.app.camera;
                 let height_only = before.observer
@@ -2546,6 +2822,9 @@ impl TerrainView {
     }
     pub fn level_label(&self) -> String {
         let levels = self.displayed_levels();
+        if levels.is_empty() && self.app.frozen_morph.is_some() {
+            return "固定表示".into();
+        }
         let level = match (levels.first(), levels.last()) {
             (Some(first), Some(last)) if first != last => format!("z{first}〜z{last}"),
             (Some(z), _) => format!("z{z}"),
@@ -2579,6 +2858,48 @@ impl TerrainView {
         self.app.settled = false;
         self.app.last_interaction = Instant::now();
     }
+    pub fn loading_progress(&self) -> String {
+        let a = &self.app;
+        if a.frozen_morph.is_some() {
+            return "地形 固定表示".into();
+        }
+        let counts = a.selected_version.map(|_| {
+            terrain_load_counts(
+                &a.wanted,
+                |key| a.packets.contains_key(&key),
+                a.shown.iter().map(|tile| tile.key),
+            )
+        });
+        let stage = if a.load_failed {
+            "読み込み失敗"
+        } else if a.catalog.is_empty() {
+            "データ準備中"
+        } else if a.queued || a.selected_version != Some(a.version) {
+            "LOD 選択中"
+        } else if let Some((read, shown, total)) = counts {
+            if a.loading && read < total {
+                "タイル読込中"
+            } else if a.scene_pending && shown < total {
+                "描画準備中"
+            } else if a.scene_pending || a.refinement_pending.is_some() {
+                "精細化中"
+            } else if shown == 0 {
+                "表示なし"
+            } else {
+                "表示中"
+            }
+        } else {
+            "LOD 選択中"
+        };
+        if !a.load_failed
+            && let Some((read, shown, total)) = counts.filter(|&(_, _, total)| total > 0)
+        {
+            format!("地形 {stage} / 読込 {read}/{total} / 表示 {shown}/{total}")
+        } else {
+            format!("地形 {stage}")
+        }
+    }
+
     pub fn layer_lod(&mut self, ui: &mut egui::Ui) {
         let before = (!self.app.camera.auto).then_some(self.app.camera.maximum);
         let mut selected = before;
@@ -2903,7 +3224,7 @@ mod notification_tests {
                 .map(|k| (*k, false))
                 .chain(db.catalog.keys().filter(|k| k.0 == 6).map(|k| (*k, true)))
             {
-                for field in shared_field::Field::visible(key, &camera) {
+                for field in shared_field::Field::visible(key, &camera, 64) {
                     if background && coverage.covers(key, field) {
                         continue;
                     }
@@ -2951,7 +3272,7 @@ mod notification_tests {
         let (messages, rx) = mpsc::channel();
         let source = path.clone();
         let handle = std::thread::spawn(move || {
-            worker(source, requests, messages, egui::Context::default())
+            worker(source, requests, messages, egui::Context::default(), Default::default())
         });
         let mut displayed = Vec::new();
         for z in [6, 12, 13] {
@@ -3095,7 +3416,7 @@ mod notification_tests {
         })?;
         let source = path.clone();
         let handle = std::thread::spawn(move || {
-            worker(source, requests, messages, egui::Context::default())
+            worker(source, requests, messages, egui::Context::default(), Default::default())
         });
         let mut resident = HashSet::new();
         loop {
@@ -3176,7 +3497,7 @@ mod notification_tests {
         }
         let source = path.clone();
         let handle = std::thread::spawn(move || {
-            worker(source, requests, messages, egui::Context::default())
+            worker(source, requests, messages, egui::Context::default(), Default::default())
         });
         let db = shared_data::Database::open(&path)?;
         let expected_fallback =
@@ -4209,11 +4530,46 @@ mod remembered_scene_tests {
         );
     }
     #[test]
+    fn zoom_budget_preserves_visible_grid_already_on_screen() {
+        let field = shared_field::Field::default();
+        let shown = (13, 7254, 3209);
+        let new = (13, 7254, 3210);
+        let outside = (13, 7255, 3209);
+        let mut planned = [
+            (shown, field, 128, 80., false),
+            (new, field, 128, 320., false),
+            (outside, field, 128, 640., false),
+        ];
+        let budget = 129 * 129 + 65 * 65 + 17 * 17;
+        limit_preparation_samples(&mut planned, budget, |entry| {
+            (entry.0 != outside, if entry.0 == shown { 128 } else { 0 }, 16)
+        });
+        assert_eq!(planned.map(|entry| entry.2), [128, 64, 16]);
+    }
+
+    #[test]
+    fn offscreen_minimum_leaves_room_for_the_zoomed_view() {
+        let field = shared_field::Field::default();
+        let mut planned = vec![((13, 7254, 3209), field, 512, 2000., false)];
+        planned.extend((0..5500).map(|i| ((13, i, 3209), field, 16, 8., false)));
+        let budget = 1_800_000;
+        limit_preparation_samples(&mut planned, budget, |entry| {
+            let visible = entry.0.1 == 7254;
+            (visible, 0, if visible { 16 } else { 8 })
+        });
+        assert_eq!(planned[0].2, 512);
+        assert!(planned[1..].iter().any(|entry| entry.2 == 8));
+        assert!(
+            planned.iter().map(|entry| u64::from(entry.2 + 1).pow(2)).sum::<u64>() <= budget
+        );
+    }
+
+    #[test]
     fn preparation_budget_preserves_visible_terrain_first() {
         let field = shared_field::Field::default();
         let near = (13, 0, 0);
         let mut planned = [(near, field, 64, 16., false), ((13, 0, 1), field, 64, 512., false)];
-        limit_preparation_samples(&mut planned, 65 * 65 + 17 * 17, |entry| entry.0 == near);
+        limit_preparation_samples(&mut planned, 65 * 65 + 17 * 17, |entry| (entry.0 == near, 0, 16));
         assert_eq!(planned[0].2, 64);
         assert_eq!(planned[1].2, 16);
     }
@@ -4252,7 +4608,7 @@ mod remembered_scene_tests {
                     reference[index].2 /= 2;
                 }
                 let mut actual = planned.clone();
-                limit_preparation_samples(&mut actual, budget, |_| false);
+                limit_preparation_samples(&mut actual, budget, |_| (false, 0, 16));
                 assert_eq!(actual, reference, "count={count} budget={budget}");
             }
         }
@@ -4471,6 +4827,151 @@ mod remembered_scene_tests {
         Ok(())
     }
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "実機GPUでの描画検査")]
+    fn scenery_installs_visible_detail_while_offscreen_detail_is_pending() -> Result<()> {
+        let Some(mut app) = app() else {
+            return Ok(());
+        };
+        let front = (13, 7220, 3197);
+        let behind = (13, 7220, 3201);
+        let [left, top, right, bottom] = shared_data::bounds((13, 7220, 3200));
+        app.camera.set_observer(
+            [(left + right) / 2., (top + bottom) / 2.], 1502., 0., 0., 0.8, [1200., 800.],
+        );
+        app.camera.auto = true;
+        app.animate = false;
+        app.loading = true;
+        app.wanted = vec![behind, front];
+        for key in [behind, front] {
+            let packet = Arc::new(Packet::constant_plane(key, 1500.)?);
+            app.shown.push(app.renderer.upload(&packet, 32)?);
+            if key == front {
+                app.packets.insert(key, packet);
+            }
+        }
+        app.resolution = 64;
+        let old_front = app.shown[1].clone();
+        let old_behind = app.shown[0].clone();
+        let plan = app.preparation_plan();
+        assert_eq!(plan[0].0, front);
+        for _ in 0..25 {
+            assert!(!app.scene()?);
+            let _ = app.renderer.state.device.poll(eframe::wgpu::Maintain::Wait);
+            if !app.shown.iter().any(|tile| Arc::ptr_eq(tile, &old_front)) {
+                break;
+            }
+        }
+        assert!(app.shown.iter().any(|tile| Arc::ptr_eq(tile, &old_behind)));
+        assert!(app.shown.iter().any(|tile| tile.key == front && !Arc::ptr_eq(tile, &old_front)));
+        assert!(!app.shown.iter().any(|tile| Arc::ptr_eq(tile, &old_front)));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUでの描画検査"
+    )]
+    fn overview_shows_ready_lod_before_all_tiles_and_fields_are_prepared() -> Result<()> {
+        let Some(mut app) = app() else {
+            return Ok(());
+        };
+        let parent = (12, 3610, 1600);
+        let ready = (13, 7220, 3200);
+        let missing = (13, 7221, 3200);
+        let [left, top, right, bottom] = shared_data::bounds(ready);
+        app.camera.center = [(left + right) / 2., (top + bottom) / 2.];
+        app.camera.height = 1500.;
+        app.camera.distance = 500.;
+        app.camera.auto = true;
+        app.camera.observer = false;
+        app.animate = false;
+        let old = app.renderer.upload(&Packet::constant_plane(parent, 1400.)?, 32)?;
+        app.shown = vec![old.clone()];
+        app.wanted = vec![missing, ready];
+        app.loading = true;
+        app.packets
+            .insert(ready, Arc::new(Packet::constant_plane(ready, 1500.)?));
+
+        assert!(app.camera.may_be_visible(shared_data::bounds(ready)));
+        assert!(!app.scene()?);
+        assert_eq!(app.shown[0].key, ready);
+        assert!(Arc::ptr_eq(&app.local_background[0], &old));
+        assert!(app.local_gpu.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
+    )]
+    fn observer_shows_ready_front_lod_while_another_tile_is_missing() -> Result<()> {
+        let Some(mut app) = app() else {
+            return Ok(());
+        };
+        let parent = (12, 3610, 1600);
+        let front = (13, 7220, 3200);
+        let other = (13, 7220, 3201);
+        let old = Packet::constant_plane(parent, 1400.)?;
+        app.shown = vec![app.renderer.upload(&old, 32)?];
+        let [left, top, right, bottom] = shared_data::bounds(other);
+        app.camera.set_observer(
+            [(left + right) / 2., (top + bottom) / 2.],
+            1502.,
+            0.,
+            0.,
+            0.8,
+            [1200., 800.],
+        );
+        assert!(app.camera.may_be_visible(shared_data::bounds(front)));
+        app.animate = false;
+        app.wanted = vec![other, front];
+        app.packets.insert(front, Arc::new(Packet::constant_plane(front, 1500.)?));
+        app.refinement_pending = Some((Instant::now(), 1));
+
+        assert!(!app.scene()?);
+        assert_eq!(app.shown[0].key, front);
+        assert_eq!(app.local_background[0].key, parent);
+        assert!(app.local_gpu.is_empty());
+
+        app.packets.insert(other, Arc::new(Packet::constant_plane(other, 1500.)?));
+        assert!(app.scene()?);
+        assert!(app.shown.iter().any(|tile| tile.key == front));
+        assert!(app.shown.iter().any(|tile| tile.key == other));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
+    )]
+    fn observer_shows_the_next_lod_before_refining_its_grid() -> Result<()> {
+        let Some(mut app) = app() else {
+            return Ok(());
+        };
+        let parent = (12, 3610, 1600);
+        let next = (13, 7220, 3200);
+        let old = Packet::constant_plane(parent, 1400.)?;
+        let new = Packet::constant_plane(next, 1500.)?;
+        app.local_background = vec![app.renderer.upload(&old, 32)?];
+        assert_eq!(app.displayed_levels(), vec![parent]);
+        app.catalog.insert(next, 100);
+        app.packets.insert(next, Arc::new(new));
+        app.wanted = vec![next];
+        app.camera.observer = true;
+        app.camera.auto = true;
+        app.refinement_pending = Some((Instant::now(), 1));
+
+        assert!(app.scene()?);
+        assert_eq!(app.displayed_levels(), vec![parent, next]);
+        assert_eq!(app.shown[0].n, 32);
+        assert!(app.local_gpu.is_empty(), "中間LODの表示が局所格子の準備を待っている");
+        Ok(())
+    }
+
+    #[test]
     #[cfg_attr(
         not(feature = "gpu-tests"),
         ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
@@ -4485,8 +4986,9 @@ mod remembered_scene_tests {
             y: 0,
         };
         let key = (13, 7220, 3200);
-        let other = (13, 7221, 3200);
-        for (k, n) in [(key, 32), (key, 16), (other, 16)] {
+        let whole_tile = (13, 7221, 3200);
+        let other = (13, 7222, 3200);
+        for (k, n) in [(key, 32), (whole_tile, 32), (other, 16)] {
             let mut tile = app.renderer.upload(&Packet::constant_plane(k, 1500.)?, n)?;
             Arc::get_mut(&mut tile).unwrap().bytes = 200 * 1024 * 1024;
             app.gpu.insert((k, n), tile);
@@ -4494,11 +4996,17 @@ mod remembered_scene_tests {
                 .insert((k, n, shared_field::Field::default()), Instant::now());
         }
         let _ = app.renderer.state.device.poll(eframe::wgpu::Maintain::Wait);
-        app.trim_gpu_cache(&preparing_meshes([(key, field, 128)]));
-        assert!(
-            app.gpu.contains_key(&(key, 32)),
-            "準備途中の背景が毎回消されるとGPU準備が完了しない"
-        );
+        let preparing = preparing_meshes([
+            (key, field, 128),
+            (whole_tile, shared_field::Field::default(), 128),
+        ]);
+        app.trim_gpu_cache(&preparing);
+        for needed in [key, whole_tile] {
+            assert!(
+                app.gpu.contains_key(&(needed, 32)),
+                "準備途中の背景が毎回消されるとGPU準備が完了しない: {needed:?}"
+            );
+        }
         assert!(app.gpu.len() < 3, "未使用のメッシュは整理する");
         Ok(())
     }
