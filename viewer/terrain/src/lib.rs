@@ -1066,7 +1066,14 @@ impl App {
         if !self.animate || self.transition.elapsed() >= self.transition_duration {
             self.previous.clear();
         }
+        // 地図で詳細区画を表示中は、タイル全体の仮格子を経由すると
+        // 同一レベルでも一瞬粗くなる。次の区画を準備してから直接切り替える。
+        let detailed_map = !self.camera.observer
+            && self.camera.auto
+            && self.shown.iter().any(|t| t.field.depth > 0 || t.n > 128);
         if self.camera.auto
+            && !detailed_map
+            && (self.resolution != 0 || self.refinement_pending.is_some())
             && !self.wanted.is_empty()
             && let Some(done) = self.prepare_tile_lod()?
         {
@@ -1163,7 +1170,7 @@ impl App {
             }
         }
         if incomplete {
-            if self.camera.auto {
+            if self.camera.auto && !detailed_map {
                 // タイルの全区画が揃ったものだけ切り替え、未準備の地形を残す。
                 let prepared: HashSet<_> = self
                     .wanted
@@ -1188,7 +1195,9 @@ impl App {
                     .map(|tile| u64::from(tile.n + 1).pow(2))
                     .sum::<u64>();
                 let atlas_limit = self.renderer.state.device.limits().max_storage_buffer_binding_size;
-                if samples.saturating_mul(32) <= u64::from(atlas_limit)
+                // 地図では次のズームでこの混在した面も遷移元になる。
+                let budget = if self.camera.observer { u64::from(atlas_limit) } else { u64::from(atlas_limit) / 2 };
+                if samples.saturating_mul(32) <= budget
                     && !same_meshes(&self.shown, &next)
                 {
                     self.install_prepared_scene(next, self.local_background.clone());
@@ -1203,6 +1212,30 @@ impl App {
         Ok(installed)
     }
 
+    // 地図のズーム中も、画面内を一律32分割の仮表示に戻さない。
+    // 全対象に予算を分け、到着順で密度が変わるのを防ぐ。
+    fn tile_lod_density(&self) -> HashMap<Key, u32> {
+        let base = shared_field::Field::default();
+        let map = !self.camera.observer && self.resolution > 0 && self.wire < 3;
+        let mut plan = self
+            .wanted
+            .iter()
+            .map(|&key| {
+                let (n, pixels) = if map && self.camera.may_be_visible(shared_data::bounds(key)) {
+                    let (n, pixels) = self.desired_resolution(key, base);
+                    // 分割区画が届くまでの格子は、旧地形と重ねられるよう128分割までにする。
+                    (n.clamp(32, 128), pixels)
+                } else {
+                    (32, 0.)
+                };
+                (key, base, n, pixels, false)
+            })
+            .collect::<Vec<_>>();
+        // 先に届いたタイルを表示するとき、入れ替え前の区画にも半分を残す。
+        limit_preparation_samples(&mut plan, self.renderer.sample_budget() / 2, |_| (true, 0, 32));
+        plan.into_iter().map(|(key, _, n, _, _)| (key, n)).collect()
+    }
+
     fn prepare_tile_lod(&mut self) -> Result<Option<bool>> {
         let wanted: HashSet<_> = self.wanted.iter().copied().collect();
         let shown: HashSet<_> = self.shown.iter().map(|tile| tile.key).collect();
@@ -1211,7 +1244,8 @@ impl App {
             return Ok(self.refinement_pending.map(|_| true));
         }
         let base = shared_field::Field::default();
-        let protected = preparing_meshes(wanted.iter().map(|&key| (key, base, 32)));
+        let density = self.tile_lod_density();
+        let protected = preparing_meshes(density.iter().map(|(&key, &n)| (key, base, n)));
         self.trim_gpu_cache(&protected);
         let pending = prioritize_terrain_tiles(
             &self.camera,
@@ -1224,7 +1258,8 @@ impl App {
             if !self.packets.contains_key(&key) {
                 continue;
             }
-            if !self.gpu.contains_key(&(key, 32)) {
+            let n = density[&key];
+            if !self.gpu.contains_key(&(key, n)) {
                 if uploaded >= shared_render::MAX_UPLOAD_JOBS
                     || (uploaded > 0 && started.elapsed() >= Duration::from_millis(2))
                 {
@@ -1232,7 +1267,7 @@ impl App {
                 }
                 uploaded += 1;
             }
-            if let Some(tile) = self.tile(key, 32)? {
+            if let Some(tile) = self.tile(key, n)? {
                 ready.push((tile, visible));
             }
         }
@@ -1262,6 +1297,15 @@ impl App {
             {
                 next.push(tile.clone());
             }
+        }
+        // ズームを続けると、前の範囲の親や細分化済みの区画も同時に残る。
+        // 新旧の面を重ねられなければ、仮表示を挟まず通常の区画準備へ進む。
+        let samples = next.iter().chain(&background).chain(&self.roots)
+            .map(|tile| u64::from(tile.n + 1).pow(2))
+            .sum::<u64>();
+        let limit = self.renderer.state.device.limits().max_storage_buffer_binding_size;
+        if samples.saturating_mul(32) > u64::from(limit) / 2 {
+            return Ok(None);
         }
         let installed = self.install_prepared_scene(next, background);
         if installed {
@@ -4201,6 +4245,87 @@ mod remembered_scene_tests {
     #[test]
     #[cfg_attr(
         not(feature = "gpu-tests"),
+        ignore = "実機GPUで地図の切り替え途中の密度を検査する"
+    )]
+    fn detailed_map_keeps_subdivisions_until_replacement_is_ready() -> Result<()> {
+        let Some(mut app) = app() else {
+            return Ok(());
+        };
+        let parent = (6, 56, 25);
+        let child = (7, 112, 50);
+        let [left, top, right, bottom] = shared_data::bounds(child);
+        app.camera.center = [(left + right) / 2., (top + bottom) / 2.];
+        app.camera.distance = 500_000.;
+        app.camera.viewport = [2174., 1276.];
+        app.camera.pitch = 1.56;
+        app.camera.mesh_pixels = 0.5;
+        app.camera.auto = true;
+        app.camera.observer = false;
+        app.animate = false;
+        app.loading = true;
+        for (from, to) in [(child, parent), (parent, child)] {
+            let field = shared_field::Field { depth: 2, x: 2, y: 2 };
+            let old = app.renderer.upload_field(&Packet::constant_plane(from, 1200.)?, 128, field)?;
+            app.shown = vec![old.clone()];
+            app.packets.insert(to, Arc::new(Packet::constant_plane(to, 1200.)?));
+            // 別のタイルが未着でも、表示中の詳細区画を仮の一枚に置き換えない。
+            app.wanted = vec![to, (6, 57, 25)];
+            assert!(!app.scene()?);
+            assert!(Arc::ptr_eq(&app.shown[0], &old));
+            app.wanted = vec![to];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let done = app.scene()?;
+                assert!(app.shown.iter().all(|t| Arc::ptr_eq(t, &old)
+                    || (t.key == to && (t.field.depth > 0 || t.n > 128))));
+                if done {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "詳細区画への切り替えが完了しません");
+                let _ = app.renderer.state.device.poll(eframe::wgpu::Maintain::Wait);
+            }
+            assert!(app.shown.iter().any(|t| t.key == to));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "実機GPUでズーム中の地形の分割数を検査する"
+    )]
+    fn zoom_keeps_visible_map_tiles_detailed_within_sample_budget() -> Result<()> {
+        let Some(mut app) = app() else {
+            return Ok(());
+        };
+        app.camera.center = [35379194.9, 15709839.9];
+        app.camera.viewport = [2174., 1276.];
+        app.camera.height = 500.;
+        app.camera.yaw = 0.228;
+        app.camera.pitch = 0.831;
+        app.camera.mesh_pixels = 0.5;
+        app.camera.globe = true;
+        app.camera.observer = false;
+        app.resolution = 512;
+        let center = (12, 3616, 1605);
+        app.wanted = (3610..3622)
+            .flat_map(|x| (1601..1609).map(move |y| (12, x, y)))
+            .collect();
+        for distance in [51000., 75000., 51000.] {
+            app.camera.distance = distance;
+            let density = app.tile_lod_density();
+            assert!(density[&center] >= 64);
+            let samples: u64 = density.values().map(|n| u64::from(n + 1).pow(2)).sum();
+            assert!(samples <= app.renderer.sample_budget() / 2);
+        }
+        app.resolution = 0;
+        assert!(app.tile_lod_density().values().all(|&n| n == 32));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
         ignore = "実機GPUで段階ごとの表示完了を検査する"
     )]
     fn progressive_gpu_scene_commits_catchup_then_final_refinement() -> Result<()> {
@@ -4891,6 +5016,7 @@ mod remembered_scene_tests {
         assert!(app.camera.may_be_visible(shared_data::bounds(ready)));
         assert!(!app.scene()?);
         assert_eq!(app.shown[0].key, ready);
+        assert!(app.shown[0].n > 32);
         assert!(Arc::ptr_eq(&app.local_background[0], &old));
         assert!(app.local_gpu.is_empty());
         Ok(())
