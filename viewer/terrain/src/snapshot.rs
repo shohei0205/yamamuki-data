@@ -916,7 +916,9 @@ mod tests {
             }
             let mut counts = std::collections::BTreeMap::new();
             for t in &replay.app.shown {
-                *counts.entry((t.key.0, t.n)).or_insert(0usize) += 1;
+                // 区画の分割数をタイル全体の密度に換算し、ズーム中の粗い面を見分ける。
+                let density = u64::from(t.n) << t.field.depth;
+                *counts.entry((t.key.0, density)).or_insert(0usize) += 1;
             }
             eprintln!(
                 "連続記録 frame={i} update={update_ms:.2}ms draw={:.2}ms shown={} roots={} pending={} meshes={counts:?}",

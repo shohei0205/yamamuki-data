@@ -4660,8 +4660,9 @@ mod tests {
             .build()
             .unwrap();
         let mut viewer = Viewer::new(&ctx, client, None);
+        viewer.show_online_map = false;
         let mut app_frame = eframe::Frame::_new_kittest();
-        let pos = egui::pos2(430., 310.);
+        let pos = egui::pos2(500., 350.);
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -4673,7 +4674,7 @@ mod tests {
             time += 0.05;
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.))),
                     time: Some(time),
                     events,
                     ..Default::default()
@@ -4681,6 +4682,10 @@ mod tests {
                 |ctx| viewer.update(ctx, &mut app_frame),
             )
         };
+        // フォントやサイドパネルの幅が決まってから地図をクリックする。
+        for _ in 0..3 {
+            frame(&mut viewer, vec![]);
+        }
         frame(&mut viewer, vec![egui::Event::PointerMoved(pos)]);
         frame(&mut viewer, vec![button(pos, true)]);
         let output = frame(&mut viewer, vec![button(pos, false)]);
@@ -4691,6 +4696,10 @@ mod tests {
         assert!(output.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label)
         }));
+        // ピンを置いた次のフレームから「選択座標から見る」も表示される。
+        // レイアウト更新後のボタンの位置を使い、押下と解放は1回ずつ送る。
+        frame(&mut viewer, vec![]);
+        frame(&mut viewer, vec![]);
         let button_center = |id| {
             ctx.read_response(egui::Id::new(id))
                 .expect("座標ピンの操作ボタン")
@@ -4703,7 +4712,8 @@ mod tests {
         let copied = frame(&mut viewer, vec![button(copy_button, false)]);
         assert!(copied.platform_output.commands.iter().any(|command| {
             matches!(command, egui::OutputCommand::CopyText(text) if text == &format!("{latitude:.6}, {longitude:.6}"))
-        }));
+        }), "コピー位置 {copy_button:?}、現在の位置 {:?}、出力 {:?}",
+            button_center("map-pin-copy"), copied.platform_output.commands);
         assert_eq!(viewer.map_pin, Some(pin));
         let clear_button = button_center("map-pin-close");
         frame(&mut viewer, vec![egui::Event::PointerMoved(clear_button)]);
