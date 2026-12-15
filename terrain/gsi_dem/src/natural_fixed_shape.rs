@@ -479,6 +479,7 @@ mod tests {
             let inputs = (-1..=1)
                 .flat_map(|y| {
                     (-1..=1).map(move |x| Input {
+                        detail: None,
                         x,
                         y,
                         sha: String::new(),
@@ -539,6 +540,7 @@ mod tests {
         let inputs = (-1..=1)
             .flat_map(|y| {
                 (-1..=1).map(move |x| Input {
+                    detail: None,
                     x,
                     y,
                     sha: String::new(),

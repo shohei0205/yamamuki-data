@@ -2,6 +2,8 @@
 mod reduction;
 #[path = "natural_saved_identity.rs"]
 mod saved_identity;
+#[path = "detail.rs"]
+pub(crate) mod detail;
 pub use reduction::{prepare_shape_reduction, resume_shape_reduction_copy};
 #[path = "natural_shared_fit_cache.rs"]
 mod fit_cache;
@@ -62,6 +64,7 @@ fn fixed_job(job: &Value) -> bool {
 
 #[derive(Clone)]
 struct Input {
+    detail: Option<Arc<detail::Sources>>,
     x: i32,
     y: i32,
     sha: String,
@@ -480,6 +483,7 @@ fn initialize_internal(
     let inputs = st
         .query_map([], |r| {
             Ok(Input {
+                detail: None,
                 x: r.get(0)?,
                 y: r.get(1)?,
                 sha: r.get(2)?,
@@ -549,6 +553,10 @@ fn audit_region_until(
     range: [usize; 4],
     limit: f64,
 ) -> Result<Audit> {
+    if i.detail.is_some() {
+        let mut work = Work::at_face(p.hint_face);
+        return detail::audit(i, raster, range, limit, |q| p.evaluate(q, &mut work));
+    }
     let mut w = Work::at_face(p.hint_face);
     let mut a = Audit {
         max: 0.,
@@ -621,6 +629,9 @@ fn region_bound(
     Ok(Some((up.max(down), count)))
 }
 fn audit_fit_region(p: &Patch, i: &Input, raster: &[f64], range: [usize; 4]) -> Result<Audit> {
+    if i.detail.is_some() {
+        return audit_region(p, i, raster, range);
+    }
     match region_bound(p, i, raster, range)? {
         None => Ok(Audit {
             max: 0.,
@@ -646,6 +657,9 @@ fn region_within_error(
     range: [usize; 4],
     error: f64,
 ) -> Result<Option<[f64; 3]>> {
+    if i.detail.is_some() {
+        return detail::witness(p, i, raster, range, error, |_| true);
+    }
     for y in (range[1]..range[3]).step_by(16) {
         for x in (range[0]..range[2]).step_by(16) {
             let r = [x, y, (x + 16).min(range[2]), (y + 16).min(range[3])];
@@ -669,6 +683,11 @@ fn region_within_error(
     Ok(None)
 }
 fn remember_witness(points: &mut Vec<[f64; 3]>, p: [f64; 3]) {
+    // z15、z17 の画素は周囲の標高範囲で判定する。中心の標高だけを
+    // 再利用すると削除できる点まで残るため、z14 の画素中心だけ覚える。
+    if p[..2].iter().any(|v| ((v / STEP).fract() - 0.5).abs() > 1e-7) {
+        return;
+    }
     if points.len() >= 64 {
         points.remove(0);
     }
@@ -1061,6 +1080,12 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
                 "shape",
                 high - low,
             ));
+        }
+        if input.detail.is_some()
+            && let Some(peak) = detail::summit(input, &center)?
+            && peak[2] > low + 1.
+        {
+            anchors.push((quant(peak)?, 13, "peak", peak[2] - low));
         }
         if !anchors.is_empty() {
             // 既存のXYは、画素中心そのものの保護標高へ揃えてから追加する。
@@ -1651,7 +1676,7 @@ fn fit_finest_budget(
                     reused_total += 1;
                     continue;
                 }
-                if raster.iter().any(|h| h.is_finite()) {
+                if i.detail.is_some() || raster.iter().any(|h| h.is_finite()) {
                     pending.push((i.clone(), raster));
                 } else {
                     verified.mark(i);
@@ -1983,7 +2008,9 @@ fn prune_serial(
         // 削除点の元画素だけでも違反する場合、周囲を監査する必要はない。
         let gx = (q[0] / STEP - 0.5).round() as i32;
         let gy = (q[1] / STEP - 0.5).round() as i32;
-        if let Some(input) = source.get(&(gx.div_euclid(256), gy.div_euclid(256))) {
+        if let Some(input) = source.get(&(gx.div_euclid(256), gy.div_euclid(256)))
+            && input.detail.is_none()
+        {
             let h = dem.read(input)?[(gy.rem_euclid(256) * 256 + gx.rem_euclid(256)) as usize];
             if h.is_finite() {
                 let at = [(gx as f64 + 0.5) * STEP, (gy as f64 + 0.5) * STEP];
@@ -3307,6 +3334,7 @@ pub fn pack_completed(source: &Path, output: &Path, zooms: &[i64]) -> Result<()>
     let inputs = q
         .query_map([], |r| {
             Ok(Input {
+                detail: None,
                 x: r.get(0)?,
                 y: r.get(1)?,
                 sha: r.get(2)?,
@@ -3532,6 +3560,13 @@ fn audit_saved_levels(
             let blocks = (0..16)
                 .into_par_iter()
                 .map(|block| -> Result<(f64, f64, u64)> {
+                    if z == 13 && i.detail.is_some() {
+                        let mut w = Work::default();
+                        let a = detail::audit(i, &raster, [0, block * 16, 256, (block + 1) * 16], f64::INFINITY, |q| {
+                            model.evaluate([q[0] - key.1 as f64 * side, q[1] - key.2 as f64 * side], &mut w)
+                        })?;
+                        return Ok((a.up, a.down, a.valid));
+                    }
                     let mut w = Work::default();
                     let mut up = 0f64;
                     let mut down = 0f64;
@@ -3757,6 +3792,7 @@ pub fn benchmark_shape(
     let inputs = stmt
         .query_map([], |r| {
             Ok(Input {
+                detail: None,
                 x: r.get(0)?,
                 y: r.get(1)?,
                 sha: r.get(2)?,
@@ -3809,7 +3845,10 @@ pub fn benchmark_prune(root: &Path, z: i64, limit: usize) -> Result<()> {
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(configured_threads(12))
         .build_global();
-    let (s, job, inputs) = initialize_internal(root, limit, &[], true)?;
+    let (s, job, mut inputs) = initialize_internal(root, limit, &[], true)?;
+    if z == 13 {
+        detail::attach(&job, &mut inputs)?;
+    }
     let mut dem = Dem {
         root: job["identity"]["cache"]
             .as_str()
@@ -3910,10 +3949,11 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
         window
     };
     let result = (|| -> Result<()> {
-        let (s, job, inputs) = initialize(root, limit, &window)?;
+        let (s, job, mut inputs) = initialize(root, limit, &window)?;
         if mode == "finalize-saved" {
             return finalize_saved_checkpoint(&s, &job, &inputs, root, &window);
         }
+        detail::attach(&job, &mut inputs)?;
         if mode == "init" {
             progress(
                 root,
@@ -4012,6 +4052,10 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
         timed(root, "fixed-shape-13", || {
             fixed_shape::certify(&s, 13, &inputs, &mut dem, root)
         })?;
+        // 粗いレベルは従来の平滑化標高を基準にして、z13 の点から削減する。
+        for input in &mut inputs {
+            input.detail = None;
+        }
         for pair in LEVELS.windows(2) {
             let (fine, _) = pair[0];
             let (z, e) = pair[1];
@@ -4121,7 +4165,7 @@ mod tests {
                 .as_nanos()
         ))
     }
-    fn fixture(root: &Path) -> Result<()> {
+    pub(super) fn fixture(root: &Path) -> Result<()> {
         fs::create_dir_all(root.join("cache/14/14500"))?;
         let mut raw = Vec::new();
         {
@@ -4474,6 +4518,7 @@ mod tests {
             dem.insert_cached((x, 0), Arc::new(vec![x as f64]), 3);
         }
         let input = |x| Input {
+            detail: None,
             x,
             y: 0,
             sha: String::new(),
@@ -5157,6 +5202,7 @@ mod tests {
         s.insert(13, [0, 0, 0], true)?;
         let inputs = (12000..12600)
             .map(|x| Input {
+                detail: None,
                 x,
                 y: 6400,
                 sha: String::new(),
@@ -5242,6 +5288,7 @@ mod tests {
         }
         assert!(outside > 1000);
         let remote = Input {
+            detail: None,
             x: 15000,
             y: 6400,
             sha: String::new(),

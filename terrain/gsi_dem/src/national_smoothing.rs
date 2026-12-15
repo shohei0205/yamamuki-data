@@ -181,6 +181,17 @@ pub fn prepare_fixed(
     seed_database: &Path,
     output: &Path,
 ) -> Result<()> {
+    prepare_fixed_with_detail(prepared, smoothed, seed_database, output, None)
+}
+
+/// 高精度 DEM を標準の配置とは別の場所からも読み込めるようにする。
+pub fn prepare_fixed_with_detail(
+    prepared: &Path,
+    smoothed: &Path,
+    seed_database: &Path,
+    output: &Path,
+    detail_root: Option<&Path>,
+) -> Result<()> {
     ensure!(
         !output.exists(),
         "固定曲面の準備先は新規ディレクトリを指定してください"
@@ -254,6 +265,20 @@ pub fn prepare_fixed(
     job["settings"]["generation"]["lod_feature_policy"] = crate::natural_lod_policy::descriptor();
     job["settings"]["generation"]["source_smoothing"] = identity["config"].clone();
     job["source_smoothing"] = json!({"mode":"ridge-preserving-gaussian-v2","config":identity["config"],"chunkTiles":8,"haloTiles":1,"sourceGenerationId":original["generation_id"],"rawInputManifestSha256":original["input_manifest_sha256"],"targetTileInventorySha256":target_hash,"targetQuantizationMetres":0.01,"tiles":count});
+    // 標準配置なら DEM10B と並ぶ高精度 DEM を自動検出する。
+    let raw = Path::new(original["identity"]["cache"].as_str().context("原DEMキャッシュなし")?);
+    let sibling = raw.parent().filter(|_| raw.ends_with("DEM10B"));
+    let detected = match sibling {
+        Some(p) if p.join("DEM1A/17").try_exists()? || p.join("DEM5A/15").try_exists()? => Some(p),
+        _ => None,
+    };
+    if let Some(root) = detail_root.or(detected) {
+        let root = root.canonicalize()?;
+        let (_, info) = crate::natural_shared_pipeline::detail::Sources::scan(&root)?;
+        job["identity"]["detail_root"] = json!(root);
+        job["source_smoothing"]["detail"] = info.clone();
+        job["settings"]["generation"]["z13_detail"] = info;
+    }
     job["identity"]["seed_database"] = json!(seed_database.to_string_lossy());
     job["identity"]["seed_database_sha256"] = json!(natural_inventory::hash_file(&seed_database)?);
     job["identity"]["raw_cache"] = original["identity"]["cache"].clone();

@@ -112,6 +112,9 @@ pub fn import_shared(destination: &mut Connection, path: &Path, identifier: &str
         metadata["generation"]["errorEvaluationMultiplier"] = json!(1);
         metadata["generation"]["fixedSlopeAdjustment"] = extra["fixedSlopeAdjustment"].clone();
         metadata["generation"]["sourceSmoothing"] = extra["sourceSmoothing"].clone();
+        if extra["sourceSmoothing"]["detail"].is_object() {
+            metadata["sources"][0]["name"] = json!("国土地理院の標高タイル（DEM1A・DEM5A・DEM10B）");
+        }
         metadata["sources"][0]["changes"] = json!(smoothed_changes(&extra["sourceSmoothing"])?);
     }
     let title = if national {
@@ -127,6 +130,11 @@ pub fn import_shared(destination: &mut Connection, path: &Path, identifier: &str
         if fixed_generation.is_some() {
             settings["slopeMode"] = json!("local-hermite-v1");
             settings["errorReference"] = json!("smoothed-dem");
+            if z == 13 && metadata["generation"]["sourceSmoothing"]["detail"].is_object() {
+                settings["errorReference"] = json!("multi-resolution-dem");
+                settings["horizontalToleranceMetres"] =
+                    metadata["generation"]["sourceSmoothing"]["detail"]["horizontalMetres"].clone();
+            }
         }
         tx.execute(
             "INSERT INTO terrain_levels VALUES(?1,?2,?2,?3)",
@@ -204,8 +212,13 @@ fn smoothed_changes(smoothing: &serde_json::Value) -> Result<String> {
         limit.is_finite() && limit > 0.,
         "平滑化の最大標高変化量が不正です"
     );
+    let detail = if smoothing["detail"].is_object() {
+        "。z13 は DEM1A、DEM5A の順に優先し、水平 5 m 以内の標高範囲からの誤差で判定"
+    } else {
+        ""
+    };
     Ok(format!(
-        "主要な山頂・稜線を保護して斜面の短周期起伏を平滑化（最大{limit}m）し、固定係数1の局所Hermite曲面を平滑化後DEMへ適合・削減。自由配置制御点と独立・差分圧縮の地形タイルに加工"
+        "主要な山頂・稜線を保護して斜面の短周期起伏を平滑化（最大{limit}m）し、固定係数1の局所Hermite曲面を平滑化後DEMへ適合・削減。自由配置制御点と独立・差分圧縮の地形タイルに加工{detail}"
     ))
 }
 

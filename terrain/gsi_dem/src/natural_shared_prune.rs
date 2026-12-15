@@ -344,6 +344,11 @@ fn region_within_changed_error_policy(
     work: &mut Work,
     hermite_bounds: bool,
 ) -> Result<Option<[f64; 3]>> {
+    if i.detail.is_some() {
+        return detail::witness(p, i, raster, range, error, |q| {
+            circles.iter().any(|&c| circle_hits_point(c, q))
+        });
+    }
     work.set_start(p.hint_face);
     let min_bound_pixels = std::env::var("TERRAIN_PRUNE_BOUND_MIN_PIXELS")
         .ok()
@@ -437,6 +442,9 @@ fn source_at(
     let Some(i) = source.get(&(x.div_euclid(256), y.div_euclid(256))) else {
         return Ok(None);
     };
+    if i.detail.is_some() {
+        return Ok(None);
+    }
     let h = dem.read(i)?[(y.rem_euclid(256) * 256 + x.rem_euclid(256)) as usize];
     Ok(h.is_finite()
         .then_some([(x as f64 + 0.5) * STEP, (y as f64 + 0.5) * STEP, h]))
@@ -1412,6 +1420,7 @@ mod tests {
             certified_bounds: [0., 0., side, side],
         };
         let i = Input {
+            detail: None,
             x: 0,
             y: 0,
             sha: String::new(),
@@ -1480,6 +1489,7 @@ mod tests {
     {
         let side = STEP * 256.;
         let i = Input {
+            detail: None,
             x: 14500,
             y: 6400,
             sha: String::new(),

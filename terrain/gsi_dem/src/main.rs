@@ -20,6 +20,9 @@ struct Args {
 enum Command {
     /// 完成した全国平滑化キャッシュから固定係数1の生成設定を作る。
     PrepareFixedTerrain {
+        /// DEM1A/17 と DEM5A/15 を置くルート。省略時は DEM10B と同じ親を探す。
+        #[arg(long)]
+        detail_root: Option<PathBuf>,
         #[arg(long)]
         seed_database: PathBuf,
         #[arg(long)]
@@ -251,15 +254,17 @@ fn qualify(prepared: &Path, pilots: &[PathBuf]) -> Result<()> {
 fn main() -> Result<()> {
     match Args::parse().command {
         Command::PrepareFixedTerrain {
+            detail_root,
             seed_database,
             prepared,
             smoothed,
             output,
-        } => terrain_gsi_dem::national_smoothing::prepare_fixed(
+        } => terrain_gsi_dem::national_smoothing::prepare_fixed_with_detail(
             &prepared,
             &smoothed,
             &seed_database,
             &output,
+            detail_root.as_deref(),
         ),
         Command::PrepareSmoothedSlopes { prepared, output } => {
             terrain_gsi_dem::national_smoothing::prepare(&prepared, &output)

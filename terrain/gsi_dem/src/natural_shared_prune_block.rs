@@ -67,6 +67,7 @@ pub(super) fn evaluate(mut j: BlockJob, error: f64, root: &Path) -> Result<Block
     let source = j
         .rasters
         .iter()
+        .filter(|(i, _)| i.detail.is_none())
         .map(|(i, a)| ((i.x, i.y), a))
         .collect::<HashMap<_, _>>();
     let started = Instant::now();
@@ -307,6 +308,7 @@ mod tests {
                 rows,
                 rasters: vec![(
                     Input {
+                        detail: None,
                         x: 0,
                         y: 0,
                         sha: String::new(),
@@ -383,6 +385,7 @@ mod tests {
         ));
         fs::create_dir(&root)?;
         let input = Input {
+            detail: None,
             x: 0,
             y: 0,
             sha: String::new(),
