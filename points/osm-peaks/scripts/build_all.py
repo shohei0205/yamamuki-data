@@ -89,12 +89,54 @@ def build(pbf, output, peaks=None):
     return report
 
 
+def release_annotations(pbf, far_pbf, manifest):
+    """追加範囲の重複ノードは新しい版を優先する。山頂は配布版から別に取り込む。"""
+    import osmium
+    if __package__:
+        from .source_regions import in_source_region
+    else:
+        from source_regions import in_source_region
+
+    def nodes(path, region):
+        url = verified_source_url(path, region)
+        record = json.loads(Path(str(path) + ".source.json").read_bytes())
+        if not any(row["url"] == url and row["md5"] == record["md5"] for row in manifest["sourcePbfs"]):
+            raise ValueError("山頂版と参考用の PBF が一致しません")
+        for node in osmium.FileProcessor(str(path), entities=osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("name", "name:ja")):
+            if not node.location.valid():
+                continue
+            lat, lon = node.location.lat, node.location.lon
+            if region != "japan" and (not in_source_region(region, lat, lon) or not node.tags.get("name:ja", "").strip()):
+                continue
+            point = node_point(node.id, lat, lon, dict(node.tags))
+            if point:
+                yield node.id, ((node.version, node.timestamp), point)
+
+    remaining = dict(nodes(far_pbf, "far-eastern-fed-district"))
+    for identifier, (revision, point) in nodes(pbf, "japan"):
+        other = remaining.pop(identifier, None)
+        if other and other[0] == revision and other[1] != point:
+            raise ValueError(f"同じ版のノード {identifier} の内容が取得元によって異なります")
+        if other and other[0] > revision:
+            point = other[1]
+        yield point
+    for _, point in remaining.values():
+        yield point
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pbf", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--peaks", type=Path, help="同じ PBF から生成した山頂版。補足済みの地点を引き継ぐ")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--peaks", type=Path, help="同じ PBF から生成した山頂版。補足済みの地点を引き継ぐ")
+    mode.add_argument("--far-eastern-pbf", type=Path, help="山頂版の出力先に参考用ファイルを作る場合に指定する")
     args = parser.parse_args()
+    if args.far_eastern_pbf:
+        from reference_points import build as build_reference
+        manifest = json.loads((args.output / "manifest.json").read_bytes())
+        build_reference(args.output, release_annotations(args.pbf, args.far_eastern_pbf, manifest))
+        return
     report = build(args.pbf, args.output, args.peaks)
     print(json.dumps({key: report[key] for key in ("pointCount", "peakCount", "elevationCount")}, ensure_ascii=False))
 

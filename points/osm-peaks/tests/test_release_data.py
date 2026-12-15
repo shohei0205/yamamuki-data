@@ -236,6 +236,21 @@ class ReleaseDataTests(unittest.TestCase):
                 release_data.publish("osm-peaks-test", "a" * 64, manual=True, reason="確認済み")
             update.assert_not_called()
 
+    def test_reference_files_attached_to_draft(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(release_data, "validate", return_value=self.current), \
+                patch.object(release_data, "previous_release", return_value=None), \
+                patch.object(common, "gh", return_value="draft") as gh, \
+                patch.object(release_data.reference_points, "validate") as verify:
+            verify.return_value = dict(fileName="osm-all-points.json.gz", metadata={"pointCount": 3}, sha256="b"*64)
+            pair = release_data.reference_points.filenames("osm-peaks")
+            for name in pair:
+                (Path(folder) / name).touch()
+            release_data.prepare(folder, require_reference=True)
+            verify.assert_called_once()
+            for name in pair:
+                self.assertIn(str(Path(folder) / name), gh.call_args.args)
+
     def test_dev_preparation_creates_prerelease_draft(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(release_data, "validate", return_value=self.current), \

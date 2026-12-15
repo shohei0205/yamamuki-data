@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.build_all import node_point, build
+from scripts.build_all import node_point, build, release_annotations
 
 
 class AllOsmTests(unittest.TestCase):
@@ -25,6 +25,31 @@ class AllOsmTests(unittest.TestCase):
         self.assertEqual(peak["type"], "peak")
         self.assertEqual(peak["elevationM"], 30.48)
         self.assertEqual(peak["provenance"]["elevationSource"], "osm")
+
+    @unittest.skipUnless(importlib.util.find_spec("osmium"), "Pyosmium が必要です")
+    def test_release_uses_both_verified_sources_and_filters_islands(self):
+        import osmium
+        from scripts.source_regions import SOURCES
+        with tempfile.TemporaryDirectory() as folder:
+            paths, records = [], []
+            for index, region in enumerate(("japan", "far-eastern-fed-district")):
+                path = Path(folder) / (region + ".osm.pbf")
+                paths.append(path)
+                with osmium.SimpleWriter(str(path)) as writer:
+                    writer.add_node(osmium.osm.mutable.Node(id=1, version=index + 1, location=(146, 44),
+                                                          tags={"name:ja": ["旧港", "新港"][index]}))
+                    if index:
+                        writer.add_node(osmium.osm.mutable.Node(id=2, location=(146, 44), tags={"name": "対象外"}))
+                        writer.add_node(osmium.osm.mutable.Node(id=3, location=(150, 50), tags={"name:ja": "範囲外"}))
+                        writer.add_node(osmium.osm.mutable.Node(id=4, location=(146, 44), tags={"name:ja": "岬"}))
+                record = dict(url=SOURCES[region] + "-261003.osm.pbf", sizeBytes=path.stat().st_size,
+                              md5=hashlib.md5(path.read_bytes()).hexdigest())
+                records.append(record)
+                Path(str(path) + ".source.json").write_text(json.dumps(record), encoding="utf-8")
+            rows = list(release_annotations(*paths, {"sourcePbfs": records}))
+            self.assertEqual([p["name"] for p in rows], ["新港", "岬"])
+            with self.assertRaisesRegex(ValueError, "PBF が一致"):
+                list(release_annotations(*paths, {"sourcePbfs": records[:1]}))
 
     def test_peak_and_all_nodes_use_same_global_id(self):
         from scripts.build_data import read_mountains

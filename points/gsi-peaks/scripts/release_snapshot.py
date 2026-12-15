@@ -170,20 +170,46 @@ def prepare(version, directory, channel, source=DATA):
     return tag, manifest
 
 
-def create_draft(version, directory, source=DATA, *, channel):
+# 全国の山頂と同じ PMTiles から抽出し、標高を補った注記を再利用する。
+ANNOTATION_SHA256 = "ae718134d2a0e4b88153fbc243be67b5a99a0f2d7aa88df95180319f8256f545"
+VECTOR_SHA256 = "e8e84ba5ae6f565f3bed4d30191189d77e3cbd32b38236eb4e8f3f6e61e39ee7"
+
+
+def reference_annotations(path, snapshot):
+    from all_points_io import file_hash, read_points
+    if snapshot["sourceSnapshot"]["vector"]["files"][0]["sha256"] != VECTOR_SHA256:
+        raise ValueError("山頂の PMTiles が変わりました。同じ版から参考用の注記を生成し直してください")
+    if file_hash(path) != ANNOTATION_SHA256:
+        raise ValueError("全国注記の SHA-256 が一致しません")
+    yield from read_points(path)
+
+
+def prepare_reference(directory, annotations):
+    import reference_points
+    snapshot_info = json.loads((directory / INFO).read_bytes())
+    return reference_points.build(directory, reference_annotations(annotations, snapshot_info))
+
+
+def create_draft(version, directory, source=DATA, *, channel, annotations=None):
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("下書き Release の作成は main ブランチ限定です")
+    import reference_points
+    if annotations is None:
+        raise ValueError("参考用データの生成には全国注記が必要です")
     tag, manifest = prepare(version, directory, channel, source)
+    reference = prepare_reference(directory, annotations)
+    extra = reference_points.filenames("gsi-peaks")
+    reference_note = reference_points.note(reference)
     notes = directory / "notes.md"
     notes.write_text("コミット済みの国土地理院の地点 JSON を配布します。\n\n"
                      + f"- 地点数: {manifest['metadata']['pointCount']}\n- SHA-256: `{manifest['sha256']}`\n"
                      + f"- 入力コミット: `{os.environ['GITHUB_SHA']}`\n"
-                     + "\n## 出典\n\n"
+                     + reference_note + "\n## 出典\n\n"
                      + "".join(f"- {key}: {value.get('attribution','')} / {value.get('license','')}\n" for key,value in metadata_maps(manifest["metadata"])["sources"].items())
                      + f"\n{release_data.TEMPORARY_DRAFT_MARKER}\n", encoding="utf-8", newline="\n")
     from scripts.distribution_parts import filenames
     from distribution_license import LICENSE_FILE
-    names = (FILE, FILE + ".gz", "manifest.json", INFO, LICENSE_FILE, *filenames("gsi-peaks"))
+    names = (FILE, FILE + ".gz", "manifest.json", INFO, LICENSE_FILE, *filenames("gsi-peaks"), *extra)
     _, url = release_data.create_verified_release(tag, directory, names, notes, tag, channel, publish=False)
     release_data.append_summary(f"\n## 国土地理院の山頂\n\n{manifest['metadata']['pointCount']:,} 地点を下書き Release に保存しました。\n\n"
                                 f"- [下書き Release を開く]({url})\n"
@@ -197,6 +223,7 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--directory", type=Path, default=ROOT / "build/gsi-release")
     parser.add_argument("--version")
+    parser.add_argument("--annotations", type=Path, help="標高補完済みの全国注記を含む gzip")
     parser.add_argument("--channel", choices=("stable", "dev"))
     args = parser.parse_args()
     if args.command == "snapshot":
@@ -206,13 +233,17 @@ def main():
     else:
         if args.version is None:
             parser.error("--version が必要です")
+        if args.annotations is None and args.command == "draft":
+            parser.error("下書きには --annotations が必要です")
         source = args.source or DATA
         if args.command == "draft":
             if args.channel is None:
                 parser.error("draft には --channel が必要です")
-            create_draft(args.version, args.directory, source, channel=args.channel)
+            create_draft(args.version, args.directory, source, channel=args.channel, annotations=args.annotations)
         else:
             prepare(args.version, args.directory, args.channel or "dev", source)
+            if args.annotations:
+                prepare_reference(args.directory, args.annotations)
 
 
 if __name__ == "__main__":

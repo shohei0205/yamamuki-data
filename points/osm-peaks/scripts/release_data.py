@@ -18,6 +18,7 @@ from scripts.build_data import FILE_NAME
 from scripts.supplements import COMPANION_FILES, LEGACY_COMPANION_FILE
 from scripts.check_release import assess, report, validate
 from scripts.release_channels import check_branch, check_tag, prefix, release_tag, download_url
+import reference_points
 
 
 def fetch(tag, directory, channel="stable"):
@@ -37,7 +38,12 @@ def fetch(tag, directory, channel="stable"):
         files = (*COMPANION_FILES, LEGACY_COMPANION_FILE) if LEGACY_COMPANION_FILE in names else COMPANION_FILES
         patterns = [part for name in files for part in ("--pattern", name)]
         shared.gh("release", "download", tag, *patterns, "--dir", str(directory))
-    return validate(directory, tag=tag, channel=channel)
+    current = validate(directory, tag=tag, channel=channel)
+    pair = reference_points.select("osm-peaks", names)
+    if pair:
+        shared.gh("release", "download", tag, *[v for name in pair for v in ("--pattern", name)], "--dir", str(directory))
+        reference_points.validate(directory, *current)
+    return current
 
 
 def find_release(target, channel="stable"):
@@ -113,10 +119,14 @@ def previous_release(directory, channel="stable"):
     return previous
 
 
-def prepare(directory, channel="stable"):
+def prepare(directory, channel="stable", *, require_reference=False):
     check_branch(channel)
     logging.info("生成した配布ファイルを検証しています")
     current = validate(directory, channel=channel)
+    pair = reference_points.select("osm-peaks", {p.name for p in Path(directory).glob("*")})
+    reference_note = ""
+    if require_reference or pair:
+        reference_note = reference_points.note(reference_points.validate(directory, *current))
     tag = release_tag(current[0]["version"], channel)
     check_tag(tag, channel)
     with tempfile.TemporaryDirectory() as temporary:
@@ -135,13 +145,13 @@ def prepare(directory, channel="stable"):
         if warnings:
             # Release 一覧で目に入るよう、要確認の理由を本文の先頭に書く。
             contents = f"{shared.REVIEW_HEADING}\n\n" + "".join(f"- {warning}\n" for warning in warnings) + "\n" + contents
-        contents += f"\n{shared.TEMPORARY_DRAFT_MARKER}\n"
+        contents += reference_note + f"\n{shared.TEMPORARY_DRAFT_MARKER}\n"
         shared.write_report(notes, contents)
         logging.info("下書き Release を作成します: %s", tag)
         from scripts.distribution_parts import filenames
         from distribution_license import LICENSE_FILE, ODBL_FILE
         url = shared.gh("release", "create", tag, str(Path(directory) / FILE_NAME), str(Path(directory) / "manifest.json"),
-           *[str(Path(directory) / name) for name in (*filenames("osm-peaks"), LICENSE_FILE, ODBL_FILE) if (Path(directory) / name).exists()],
+           *[str(Path(directory) / name) for name in (*filenames("osm-peaks"), *pair, LICENSE_FILE, ODBL_FILE) if (Path(directory) / name).exists()],
            "--draft", "--latest=false", "--target", os.environ["GITHUB_SHA"], "--title", "[draft] " + tag,
            "--notes-file", str(notes), f"--prerelease={str(not stable).lower()}").strip()
         shared.append_summary(f"\n## 生成したリリース\n\n[生成したリリースを開く]({url})\n\n"
@@ -169,6 +179,11 @@ def publish(tag, expected_sha256="", *, manual=False, reason="", channel="stable
         root = Path(temporary)
         logging.info("下書きのファイルを取得し、公開前に再検証します: %s", tag)
         current = fetch(tag, root / "current", channel)
+        reference_points.verify_note(release, root / "current", "osm-peaks")
+        reference_note = ""
+        sidecar = root / "current" / reference_points.filenames("osm-peaks")[1]
+        if sidecar.exists():
+            reference_note = reference_points.note(json.loads(sidecar.read_bytes()))
         if current[0]["sha256"] != expected_sha256:
             raise ValueError("確認したファイルと下書きの SHA-256 が異なります。公開しません")
         try:
@@ -189,7 +204,7 @@ def publish(tag, expected_sha256="", *, manual=False, reason="", channel="stable
         if manual:
             contents += f"\n## 手動公開の確認\n\n確認者: {os.environ.get('GITHUB_ACTOR', '不明')}\n\n{reason.strip() or '理由の記入なし'}\n"
         notes = root / "notes.md"
-        contents += f"\n{shared.TEMPORARY_DRAFT_MARKER}\n"
+        contents += reference_note + f"\n{shared.TEMPORARY_DRAFT_MARKER}\n"
         shared.write_report(notes, contents)
         if release["draft"]:
             shared.gh("release", "edit", tag, "--notes-file", str(notes))
@@ -225,7 +240,7 @@ def main():
     removal.add_argument("--channel", choices=("stable", "dev"), required=True)
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.directory, args.channel)
+        prepare(args.directory, args.channel, require_reference=True)
     elif args.command == "publish":
         publish(args.tag, args.sha256, manual=args.manual, reason=args.reason, channel=args.channel)
     elif args.command == "remove-dataset":

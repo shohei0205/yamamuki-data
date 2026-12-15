@@ -10,7 +10,7 @@ from pathlib import Path
 from document_metadata import distributed_point, validate_point_identifiers, metadata_arrays, metadata_maps, FIELDS, validate_metadata, ordered_point, alias_objects
 
 
-def read_points(path, chunk_size=1024 * 1024, metadata=None):
+def read_points(path, chunk_size=1024 * 1024, metadata=None, *, expected_size=None):
     """通常の JSON 配列を読む。整形・改行の有無や gzip に依存しない。"""
     path = Path(path)
     opener = gzip.open if path.suffix == ".gz" else open
@@ -148,6 +148,8 @@ def read_points(path, chunk_size=1024 * 1024, metadata=None):
             if "schemaVersion" not in document_metadata:
                 raise ValueError("版6の地点 JSON には schemaVersion が必要です")
             validate_metadata({**document_metadata, "tags":tags}, point_count)
+        if expected_size is not None and stream.buffer.tell() != expected_size:
+            raise ValueError("展開後のサイズが manifest と一致しません")
         if metadata is not None:
             metadata.update(document_metadata, tags=tags)
         if position < len(buffer):

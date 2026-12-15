@@ -84,6 +84,7 @@ Pages の初期設定、サイト全体の一覧・履歴の引き継ぎ、配�
 | データ JSON | manifest | 内容 |
 |---|---|---|
 | `osm-peaks.json.gz` | `manifest.json` | 補足適用済みの地点データ。原本と補足の出典を保持する |
+| `osm-all-points.json.gz` | `osm-all-points-manifest.json` | 参考用。補足済みの山頂と、山頂以外の名前付きノード |
 | `osm-peaks-source.json.gz` | `osm-peaks-source-manifest.json` | 補足適用前のオリジナル地点データ |
 | `supplements.json.gz` | `supplements-manifest.json` | タグ・名称・読み・別名の補正、配布除外を指定する補足データ |
 
@@ -255,9 +256,19 @@ python scripts/build_data.py build/japan-latest.osm.pbf \
 
 元データの取得には数 GB の通信量と空き容量が必要。元データは `points/osm-peaks/build/`、配布ファイルは `points/osm-peaks/dist/` に保存し、どちらも git に入れない。
 
-### 全部入り JSON の生成
+### 参考用の地点データを生成する
 
-山以外も含む確認用 JSON の生成方法は、[全部入り JSON の生成手順](../README.md#山以外も含む全部入り-json-を作る) を参照する。
+下書きの生成時に、山頂版と同じ 2 つの PBF から名前付きノードを抽出する。日本では `name:ja` または `name` のあるノード、ロシア極東では山頂版と同じ追加範囲にある `name:ja` 付きのノードを使う。線・面・relation から代表点は作らない。山頂には補足適用後の配布データを使い、除外された地点は収録しない。山頂以外は分類を `provenance.classification` に記録し、標高は `ele` を解釈できた場合だけ採用する。
+
+手元では、上の手順で山頂版を生成したあとに `points/osm-peaks/` で次を実行する。
+
+```bash
+python -m pip install -r requirements-all.txt
+python -m scripts.build_all --pbf build/japan-latest.osm.pbf \
+  --far-eastern-pbf build/far-eastern-fed-district.osm.pbf --output dist
+```
+
+
 ## 地点の補足対応表
 
 [supplements.json](supplements.json) 一つでタグと補正を管理する。補足 JSON 版3では `points` の `add: true` で、元データにない地点も追加できる。追加地点の名称・座標・出典を指定する手順は[地点ビューア](../README.md#地点データをブラウザで確認する)を参照する。`id` で地点を指定し、補足適用前のオリジナルへタグの追加・削除、表示名・読みの補正、別名の追加・削除、配布対象からの除外を適用する。全国版の生成スクリプトでは `--supplements` で別の補足 JSON を指定できる。不正値・追加指定のない未知の ID・重複 ID・想定値の不一致はエラーとし、別の地点へ自動で付け替えない。

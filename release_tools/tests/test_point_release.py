@@ -46,6 +46,35 @@ class PointReleaseTests(unittest.TestCase):
         (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         return directory, tag, manifest
 
+    def test_reference_keeps_corrected_peaks_and_excludes_removed_ids(self):
+        import reference_points
+        for dataset in ("osm-peaks", "gsi-peaks"):
+            directory, tag, main = self.fixture(dataset)
+            main["licenseUrl"] = main["downloadUrl"].rsplit("/", 1)[0] + "/LICENSE.txt"
+            (directory / "manifest.json").write_text(json.dumps(main), encoding="utf-8")
+            peak = json.loads(gzip.decompress((directory / main["fileName"]).read_bytes()))["points"][0]
+            removed = dict(peak, id="fixture:2", type=None)
+            source = directory / (dataset + "-source.json.gz")
+            source.write_bytes(gzip.compress(json.dumps([removed]).encode()))
+            station = dict(peak, id="fixture:3", name="駅", type=None)
+            ref = reference_points.build(directory, [dict(peak, name="旧名"), removed, station])
+            archive, sidecar = reference_points.filenames(dataset)
+            self.assertEqual([peak, station], json.loads(gzip.decompress((directory / archive).read_bytes()))["points"])
+            self.assertEqual(ref, reference_points.validate(directory, main, [peak]))
+            self.assertEqual(target.data_assets(main, {archive, sidecar}), [main["fileName"], archive, sidecar])
+            with self.assertRaisesRegex(ValueError, "そろって"):
+                target.data_assets(main, {archive})
+            with self.assertRaisesRegex(ValueError, "山頂版"):
+                reference_points.validate(directory, main, [dict(peak, name="別名")])
+            release = {"body": reference_points.note(ref)}
+            reference_points.verify_note(release, directory, dataset)
+            (directory / archive).write_bytes(b"broken")
+            with self.assertRaisesRegex(ValueError, "一致"):
+                reference_points.validate(directory, main, [peak])
+            (directory / sidecar).unlink()
+            with self.assertRaisesRegex(ValueError, "生成時"):
+                reference_points.verify_note(release, directory, dataset)
+
     def test_both_datasets_and_future_dataset_share_validation(self):
         for dataset in ("osm-peaks", "gsi-peaks", "landmarks"):
             directory, tag, manifest = self.fixture(dataset)

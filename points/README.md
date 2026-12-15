@@ -8,7 +8,7 @@
 |---|---|---|
 | OpenStreetMap の山頂 | 全国 JSON を下書きに保存し、確認後に正式版を Release で配布 | [osm-peaks](osm-peaks/README.md) |
 | 国土地理院の山頂 | コミット済み JSON から下書きを作り、確認後に正式版を Release で配布 | [gsi-peaks](gsi-peaks/README.md) |
-| ランドマークなど | 将来追加予定・未実装 | 追加時に専用フォルダを作る |
+| ランドマークなど | 将来追加予定・未実装 | — |
 
 ## データを取得して利用する
 
@@ -39,11 +39,11 @@ points/
   gsi-peaks/        国土地理院の山頂データ
 ```
 
-取得元・対象ごとに専用フォルダを作る。フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md) と [GSI 山頂](gsi-peaks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
+フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md) と [GSI 山頂](gsi-peaks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
 
 ## 地点データの manifest
 
-manifest の項目と検証ルールは [manifest フォーマット](../formats/manifest.md#項目) を参照する。版 6 の地点データでは、地点 JSON の `metadata` を manifest にコピーする。
+manifest の項目と検証ルールは [manifest フォーマット](../formats/manifest.md#項目) を参照する。版 6 の地点データでは、地点 JSON の `metadata` を manifest にコピーする。公開 URL、ファイル名、元データの取得方法、公開時の件数基準はデータセットごとに定める。
 
 ## 公開データのカタログ
 
@@ -79,61 +79,9 @@ python -m unittest discover -s points/tests -v
 
 CI の「共通：データ処理のテスト」（`.github/workflows/test.yml`）では、「地点 / 共通ビューア」ジョブで Python と Node.js を準備し、push・PR 時に実行する。山頂データの生成テストとは分けて確認する。
 
-## 山以外も含む全部入り JSON を作る
-
-保存済みの全国元データから、共通ビューアーで確認できる地点 JSON を生成できる。元データ・抽出 DB・DEM キャッシュ・全部入り JSON はローカルに保存し、Git には追加しない。以下のコマンドはリポジトリのルートで実行する。パスは保存先に合わせて変更する。
-
-### OSM の名前付きノード
-
-```bash
-python -m pip install -r points/osm-peaks/requirements-all.txt
-python points/osm-peaks/scripts/build_all.py \
-  --pbf build/japan-latest.osm.pbf \
-  --peaks build/osm-national-provenance/osm-peaks.json \
-  --output build/osm-national-all-points
-```
-
-`--pbf` と同じ場所に、ダウンロード時の取得記録 `japan-latest.osm.pbf.source.json` が必要。サイズと MD5 を照合し、元データの日時を PBF から取得する。`--peaks` は任意で、同じ PBF から生成した山頂版の補足済み地点を引き継ぐ。指定しない場合も `natural=peak`・`natural=volcano` の地点は山頂とする。
-
-`name:ja` または `name` があるノードを収録する。線・面・relation から代表点は作らない。分類タグは `provenance.classification` に記録し、標高は `ele` が解釈できる場合だけ採用する。標高を取得するための通信は行わない。
-
-出力は `osm-all-points.json`、`osm-all-points.json.gz`、`report.json`。出典は OpenStreetMap contributors、ライセンスは ODbL。生成概要に入力のハッシュ・地点数・分類別件数を記録する。
-
-### 国土地理院の名前付き注記
-
-```bash
-python -m pip install -r points/gsi-peaks/requirements-vector.txt
-python points/gsi-peaks/scripts/extract_annotations.py \
-  --archive build/gsi-vector-cache/optimal_bvmap-v1.pmtiles \
-  --database build/gsi-national-annotations/annotations.sqlite3
-python points/gsi-peaks/scripts/build_all.py \
-  --database build/gsi-national-annotations/annotations.sqlite3 \
-  --peaks points/gsi-peaks/gsi-peaks.json \
-  --comparison build/gsi-national-dem1a/vector-comparison.json \
-  --output build/gsi-all-base
-```
-
-ズーム 16 の `Anno` レイヤーから名前付きの単一点注記を抽出する。数字だけの注記・空名称・タイル外の複製は除く。抽出 DB に元の属性とタイル座標を残し、中断後はコミット済みのタイルの次から再開する。保存済みの同形式の `annotations.sqlite3` も再利用できる。山頂版と同時に生成した `vector-comparison.json` を使い、山頂版に対応する注記を除いて統合する。名前付き注記の集合であり、国土地理院の全地物を網羅するものではない。
-
-標高取得済みの全部入り JSON がある場合は、統合時に `--previous 保存済み/gsi-all-points.json` を指定すると、名前と座標が一致する注記の標高を引き継ぐ。
-
-### 山に関係する注記の標高を補う
-
-```bash
-python points/gsi-peaks/scripts/fill_annotation_heights.py \
-  --input build/gsi-all-base/gsi-all-points.json \
-  --output build/gsi-national-all-points \
-  --cache build/gsi-cache \
-  --offline
-```
-
-分類コード `311`・`312`・`313`・`314`・`315`・`316`・`323`・`331`・`332`・`333`・`810`・`830`・`831`・`832` のうち、標高のない山頂以外の注記を対象にする。`--codes` でこの中から対象を限定できる。DEM1A、DEM5A/B/C、DEM10B の順に、注記座標の地表標高を補う。混合分類には山以外の地形もあり、標高を補っても地点を山頂には変更しない。
-
-`--offline` では保存済みの応答だけを使い、必要なキャッシュがなければエラーにする。新たに取得するときは `--offline` を外す。取得した PNG と 404 の応答記録をキャッシュに保持し、429 や一時的なサーバーエラーでは間隔を空けて再試行する。並列数は `--workers` で 1～4 を指定でき、既定は 2。入力を残すため、出力には別フォルダーを指定する。中断後も同じ入力とキャッシュで再実行できる。
-
-GSI の出力は `gsi-all-points.json`、`gsi-all-points.json.gz`、`report.json`。標高補完では DEM の取得記録・地点ごとの割り当て・対象注記の JSON も出力する。標高がない地点は `elevationM: null` とし、`elevationSource` を省略する。元データの出典・ライセンスは [GSI 山頂データ](gsi-peaks/README.md#出典とライセンス) を参照する。
-
 ## 地点データをブラウザで確認する
+
+山頂以外の地名や施設も調べる場合は、[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=peaks) から「参考用」と表示された `osm-all-points.json.gz` または `gsi-all-points.json.gz` を取得する。どちらも同じ Release の山頂版に含まれる地点をすべて収録する。参考用ファイルはアプリ用のカタログには掲載しない。
 
 [viewer.html](viewer.html) を保存して、Edge や Chrome などのブラウザで直接開く。ローカルサーバーは不要。地点 JSON と補足 JSON は、それぞれのファイルを選んで開く。地点データは内蔵しておらず、起動時は空の状態になる。右上の「使い方」から説明を開ける。地点一覧では Ctrl / Command + クリックで選択を追加・解除し、Shift + クリックまたは Shift + ↑・↓で表示順に範囲選択できる。通常のクリックは1地点の選択に戻る。詳細と地図の中心は最後に選んだ地点に合わせる。複数選択中は選択件数を表示し、地図上でも選択した地点すべてを桃色の枠で強調する。通常の地点は塗りも薄い桃色にし、配布対象外の地点は赤い塗りを保つ。選択地点は表示上限の範囲で優先して地図に残し、最後に選んだ地点を最前面にする。地点一覧にフォーカスがあるときは Ctrl / Command + A でもすべて選択できる。右クリックメニューの「すべて選択」は、現在の絞り込みで一覧に表示される全地点を選ぶ。仮想化で画面外にある行も含む。山を選んだ後はブラウザの「戻る」「進む」で選択履歴を移動できる。移動先が絞り込みで隠れている場合は絞り込みを解除して表示する。地点 JSON を読み替えると、それ以前の選択履歴は適用しない。
 
@@ -200,6 +148,10 @@ GSI の出力は `gsi-all-points.json`、`gsi-all-points.json.gz`、`report.json
 
 地点を選び「補足を編集」を押す。地点一覧の行をダブルクリックしても、その地点の補足編集画面を開ける。OSM リンクやタグ削除ボタンのダブルクリックは対象にしない。表示名、よみがなの置き換え・削除、別名の追加・削除、除外、補正理由、管理用メモを編集できる。補正前の想定値は JSON で入力する。出典は保存画面で補足 JSON 全体の出典一覧として管理する。
 
+「標高（m）」では、元の標高を残すか、補足の標高に置き換えるか、標高を削除するかを選べる。数値を入力すると「補足の標高を使う」に切り替わる。0 m、負の値、小数も入力できる。「補足の標高を使う」を選んだ場合は、空欄や数値以外の入力では保存できない。
+
+補正後の標高は一覧の表示、並び替え、チェック、補足をマージした地点 JSON に反映される。標高の出典は「補足による補正」になる。元の地点 JSON は変更しない。
+
 「現在の名前・よみがなを別名に移して改名」を押すと、編集欄の現在値を別名へ追加し、新しい名前・よみがなの入力欄を空にする。同じ別名は重複させず、別名の削除指定にも入っている場合は削除指定を解除する。新しい名前・よみがなを入力して保存する。読みが不明なら、よみがなの「削除する」を選ぶ。
 
 編集画面の「保存」で画面へ適用する。上部の「元に戻す」「やり直す」で、補足の編集・タグの変更・除外・山名の引き継ぎ・一括追加・クリアを最大 50 操作まで戻せる。Undo/Redo は補足の差分から変更地点を特定し、その地点の行・タグ・地図表示だけを更新する。Ctrl / Command + Z で元に戻し、Ctrl / Command + Shift + Z または Ctrl + Y でやり直す。入力欄と「近くの山」以外のダイアログ内ではこのショートカットを使わない。「近くの山」には「元に戻す」「やり直す」ボタンもあり、開いたまま操作するとリストを更新する。別の地点 JSON・補足 JSON を読み込むと履歴を消す。ファイルへ保存済みの内容は書き換えず、取り消した状態を保存するには再度保存する。保存時の入力エラーは、スクロールしても見える画面上部に表示し、次に保存を試すか編集画面を開き直すまで残す。ファイルへ書き出すには、上部の「補足 JSON を保存」を使う。元データは変更せず、詳細には、地点名・よみがなの変更前後、追加・削除したタグと別名、除外指定を表示する。補正理由も併記する。地点一覧では、元データから値が変わった地点名・よみがな・別名・タグを太字で表示する。削除して空になった項目は太字の「なし」とし、カーソルを重ねると元の値を確認できる。別名の名前が同じでも、読みの追加・変更・削除があれば別名欄を太字にする。近くの山の一覧も同じ表示にする。「変更後の補足 JSON」には、その地点の補足を未保存の変更も含めて、改行とインデント付きの JSON で表示する。補足がない地点は「補足なし」と表示する。「読み込んだ元データ」には元の JSON 全文を表示する。詳細パネルの一番下には、補足と未保存のタグ編集を反映した地点 JSON を、改行とインデント付きで表示する。補足編集画面の「配布対象から除外する」を ON にして保存した地点は、配布データに含まれず、補足マージ後の地点 JSON も空欄になる。その下に「配布対象から除外されます」と表示する。除外地点は初期状態では一覧と地図に表示し、行の背景を暗くする。「除外地点を表示しない」を ON にすると一覧で隠す。地図では赤色で表示を続ける。補足編集画面の「配布対象から除外する」は、元の地点名の上に配置する。「除外地点を表示しない」を OFF にすると、一覧で除外地点を確認し、除外指定を編集できる。
@@ -250,14 +202,6 @@ GSI の出力は `gsi-all-points.json`、`gsi-all-points.json.gz`、`report.json
 ## OSM との関連付け
 
 `relatedIds` による関連付けの例と制約は [地点データフォーマットの「地点間の関連付け」](formats/data.md#地点間の関連付け) を参照する。
-
-## データを追加するとき
-
-`points/<取得元と対象>/` に `README.md`・`scripts/`・`tests/` をまとめる。例えば OSM のランドマークを追加する場合は `points/osm_landmarks/` とし、実装時にこの一覧とルートの一覧を更新する。生成物は各フォルダの `build/`・`dist/` に置き、git に含めない。例外として、国土地理院版の配布用地点 JSON と出典要約 JSON はコミットする。
-
-manifest は [リポジトリ共通仕様](../formats/manifest.md) に従い、公開 URL・ファイル名・元データの取得方法・公開時の件数基準はデータセットごとに定める。生成・公開処理の共通化は追加データの要件に応じて行う。
-
-補足編集の「標高（m）」では元の値の維持・補足値への置き換え・削除を選べる。数値を入力すると自動的に「補足の標高を使う」へ切り替わる。0m・負の値・小数も指定でき、空欄や数値でない値は保存できない。補正後の標高は一覧・並び替え・チェック・マージ後JSONに反映し、標高の出典を「補足による補正」にする。元の地点JSONは変更しない。
 
 ## 地点のタグ
 

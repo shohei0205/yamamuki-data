@@ -74,6 +74,7 @@ function releaseRow(item) {
       const entry = element("li")
       const link = element("a", asset.name)
       link.href = `${releaseBase}/download/${tag}/${encodeURIComponent(asset.name)}`
+      if (/^(osm|gsi)-all-points(\.json\.gz|-manifest\.json)$/.test(asset.name)) entry.append("参考用　")
       entry.append(link, ` (${assetSize(asset.size)})`)
       list.append(entry)
     }
