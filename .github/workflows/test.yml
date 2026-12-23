@@ -3,6 +3,7 @@ name: 共通：データ処理のテスト
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,7 +44,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        # macOS のランナー待ちで PR の必須チェックが止まらないようにする。
+        os: >-
+          ${{ fromJSON((github.event_name == 'workflow_dispatch' ||
+                       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+                      && '["windows-latest", "macos-15"]' || '["windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Rust stable を準備
