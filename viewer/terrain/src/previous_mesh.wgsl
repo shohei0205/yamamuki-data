@@ -1,6 +1,6 @@
 // 旧画面で実際に描いた格子の頂点をGPUで一度だけ再現する。
 // 描画側の各頂点・各画素で隣接4頂点の接合計算を繰り返さない。
-@group(2) @binding(0) var<storage,read_write> previousOutput:array<vec4<f32>>;
+@group(2) @binding(0) var<storage,read_write> previousVertices:array<vec4<f32>>;
 @group(2) @binding(1) var<storage,read> previousJobs:array<vec4<u32>>;
 @group(2) @binding(2) var<storage,read_write> cameraGround:vec4<f32>;
 @compute @workgroup_size(64) fn prepare_previous_mesh(@builtin(global_invocation_id) id:vec3<u32>) {
@@ -8,7 +8,7 @@
  let job=previousJobs[id.y];
  if id.x>=job.w{return;}
  let value=previousVertex(id.x,previousPatch(job.y),job.x);
- previousOutput[job.z+id.x]=vec4(value,0.);
+ previousVertices[job.z+id.x]=vec4(value,0.);
 }
 
 // 画面に出る三角形に頼らず、その座標を覆う最も細かい地形を選ぶ。
@@ -29,7 +29,7 @@ fn groundOwner(q:vec2<f32>)->u32{
 @compute @workgroup_size(1) fn prepare_camera_ground(){
  let q=view.surfaceEye.xy;
  cameraGround=vec4(0.);
- if (view.extra.w&256u)==0u{
+ if isOverview(){
   let owner=groundOwner(q);
   if owner!=0xffffffffu{
    cameraGround.x=select(0.,1.,view.surfaceEye.z<blend(q,owner,false).x);

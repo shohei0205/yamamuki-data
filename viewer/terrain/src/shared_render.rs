@@ -932,20 +932,24 @@ fn target(device: &wgpu::Device, size: [u32; 2], depth: bool) -> wgpu::Texture {
         view_formats: &[],
     })
 }
+// 足元の高さも描画と同じ旧格子を参照し、頂点の接合計算をシェーダーに重複展開しない。
 fn previous_mesh_shader_source() -> String {
     format!(
         "{}\n{}\n{}\n{}",
-        include_str!("shared_render.wgsl"),
+        cached_mesh_source(),
         include_str!("globe.wgsl"),
         include_str!("atmosphere.wgsl"),
         include_str!("previous_mesh.wgsl")
     )
 }
-fn render_shader_source() -> String {
-    let source = include_str!("shared_render.wgsl").replace(
+fn cached_mesh_source() -> String {
+    include_str!("shared_render.wgsl").replace(
         "vertices[k]=previousVertex(ids[k],part,owner);",
         "vertices[k]=previousVertices[links[r.transition.y-1u+j]+ids[k]].xyz;",
-    );
+    )
+}
+fn render_shader_source() -> String {
+    let source = cached_mesh_source();
     format!(
         "{}\n{}\n{}\n{}",
         source,
@@ -3239,7 +3243,6 @@ impl CallbackTrait for Frame {
                         | u32::from(cache.clipped_background) * 16
                         | 32
                         | 64
-                        | u32::from(self.settings[2] >= 0.5) * 128
                         | u32::from(camera.observer) * 256,
                 ],
             };
@@ -3697,6 +3700,16 @@ mod tests {
         }
         assert!(budget.available(512));
     }
+    #[test]
+    fn camera_and_rendering_reuse_previous_mesh_vertices() {
+        for source in [super::previous_mesh_shader_source(), super::render_shader_source()] {
+            let height = source.split_once("fn previousHeight(").unwrap().1;
+            let height = height.split_once("fn previousOwner(").unwrap().0;
+            assert!(height.contains("previousVertices["));
+            assert!(!height.contains("previousVertex("));
+        }
+    }
+
     #[test]
     fn shared_gpu_shaders_validate() {
         for source in [
@@ -4927,12 +4940,13 @@ mod upload_roundtrip_tests {
         narrow_peak: bool,
         cases: impl IntoIterator<Item = (bool, Option<f64>, bool, f64, u32, u32)>,
     ) -> anyhow::Result<()> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
         else {
             eprintln!("GPUがないためGPU試験を省略します");
             return Ok(());
         };
+        eprintln!("地形の描画検査: {:?}", adapter.get_info().backend);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default(), None))?;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -4949,6 +4963,8 @@ mod upload_roundtrip_tests {
         let mut renderer = Renderer::new(state.clone(), &ctx);
         for (lower_background, camera_height, observer, pitch, lowering_radius, lowering_depth) in cases
         {
+            // 同じタイル番号でもケースごとに標高が変わる。別の地形を開いたときと同様に扱う。
+            renderer.reset_sources();
             let fine = renderer.upload(
                 &Packet::constant_plane(
                     if narrow_peak {
@@ -5108,8 +5124,8 @@ mod upload_roundtrip_tests {
                 if let Some(height) = camera_height {
                     if height < 1500. && (!observer || pitch < 0.) {
                         assert_eq!(
-                            pixel[67], 0.,
-                            "地形の裏側に地図を貼っている (TIN={tin}, 景色モード={observer})"
+                            &pixel[64..68], &[0.; 4],
+                            "地形の裏側に地図を貼っている (TIN={tin}, 景色モード={observer}, 傾き={pitch})"
                         );
                     } else if pitch > 1. && lowering_radius == 0 {
                         assert!(
