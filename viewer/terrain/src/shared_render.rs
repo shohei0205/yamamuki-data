@@ -25,6 +25,7 @@ struct View {
     eye: [f32; 4],
     frame: [f32; 4],
     surface_eye: [f32; 4],
+    crop: [f32; 4],
 }
 struct SourceBuffers {
     sections: Vec<wgpu::Buffer>,
@@ -619,7 +620,7 @@ pub(crate) struct PrepareStats {
 }
 struct PreparedPlan {
     plans: Result<Vec<crate::shared_patches::Plan>, String>,
-    pose: [f64; 10],
+    pose: [f64; 11],
     gpu: bool,
     elapsed_ms: f64,
 }
@@ -735,14 +736,16 @@ struct CachedScene {
     plans_from_gpu: bool,
     planning_error: Option<String>,
     last_plan: std::time::Instant,
-    camera: [f64; 10],
+    camera: [f64; 11],
     triangles: u64,
     visible_patches: usize,
 }
 fn install_snapshot_layout(cache: &mut CachedScene, layout: &LayoutSnapshot, _: &wgpu::Queue) {
     if cache.plans.is_empty() && layout.plans.len() == cache.patches.len() {
         cache.plans = layout.plans.clone();
-        cache.camera = layout.camera;
+        // 保存済みのレイアウトは従来の 10 要素のまま読み書きする。
+        cache.camera[..10].copy_from_slice(&layout.camera);
+        cache.camera[10] = layout.render_camera.roll;
         cache.plans_uploaded = false;
     }
 }
@@ -1413,6 +1416,7 @@ impl Renderer {
             c.mesh_pixels,
             c.fov_y,
             c.height,
+            c.roll,
         ];
         if cache.plan_job.is_some() || cache.camera != pose {
             return None;
@@ -1630,7 +1634,7 @@ impl Renderer {
                         previous: c.previous_plans.clone(),
                         previous_seams: c.previous_seams.clone(),
                         plans: c.plans.clone(),
-                        camera: c.camera,
+                        camera: std::array::from_fn(|i| c.camera[i]),
                         render_camera: c.render_camera.clone(),
                         morph: c.morph,
                         pixels_per_point: c.pixels_per_point,
@@ -1929,6 +1933,7 @@ impl Renderer {
         mut previous: Vec<Arc<Tile>>,
         mut morph: f32,
         tin: bool,
+        photo_crop: Option<[f32; 4]>,
         rect: egui::Rect,
         ppp: f32,
         landcover_enabled: bool,
@@ -2085,6 +2090,7 @@ impl Renderer {
         Callback::new_paint_callback(
             rect,
             Frame {
+                photo_crop,
                 previous_mesh: self.previous_mesh.clone(),
                 gpu_culler: self.gpu_culler.clone(),
                 gpu_planner: self.gpu_planner.clone(),
@@ -2145,7 +2151,16 @@ impl Renderer {
         )
     }
 }
+// 写真の表示範囲をクリップ空間全体に写す。奥行きとカメラの姿勢は変えない。
+fn crop_projection(projection: Mat4, [x, y, w, h]: [f32; 4]) -> Mat4 {
+    let mut transform = Mat4::from_scale(Vec3::new(w.recip(), h.recip(), 1.));
+    transform.w_axis.x = (1. - 2. * x - w) / w;
+    transform.w_axis.y = (2. * y + h - 1.) / h;
+    transform * projection
+}
+
 struct Frame {
+    photo_crop: Option<[f32; 4]>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
     wake: egui::Context,
@@ -2240,7 +2255,7 @@ impl CallbackTrait for Frame {
         let view = Mat4::look_at_rh(
             eye.as_vec3(),
             Vec3::new(0., camera.height as f32, 0.),
-            Vec3::Y,
+            if camera.roll == 0. { Vec3::Y } else { camera.back().cross(camera.right()).as_vec3() },
         );
         let far = camera.far_depth() as f32;
         let projection = Mat4::perspective_rh(
@@ -2249,6 +2264,7 @@ impl CallbackTrait for Frame {
             far,
             (camera.distance / 10000.).max(0.2) as f32,
         );
+        let projection = self.photo_crop.map_or(projection, |crop| crop_projection(projection, crop));
         let latitude = (std::f64::consts::PI * (1. - 2. * camera.center[1] / WORLD))
             .sinh()
             .atan();
@@ -2885,7 +2901,7 @@ impl CallbackTrait for Frame {
                 plans_from_gpu: false,
                 planning_error: None,
                 last_plan: std::time::Instant::now() - std::time::Duration::from_secs(1),
-                camera: [f64::NAN; 10],
+                camera: [f64::NAN; 11],
                 triangles: 0,
                 visible_patches: 0,
             });
@@ -2902,6 +2918,7 @@ impl CallbackTrait for Frame {
             camera.mesh_pixels,
             camera.fov_y,
             camera.height,
+            camera.roll,
         ];
         // 完成した計画だけを取り込み、それまでは旧計画で描画を継続する。
         let prepared = cache
@@ -3171,6 +3188,7 @@ impl CallbackTrait for Frame {
                 continue;
             }
             let u = View {
+                crop: self.photo_crop.unwrap_or([0., 0., 1., 1.]),
                 surface_eye,
                 earth: [
                     latitude.sin() as f32,
@@ -3484,6 +3502,23 @@ impl CallbackTrait for Frame {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn photo_crop_preserves_peak_coordinates_and_depth() {
+        use super::*;
+        let projection = Mat4::perspective_rh(1., 1.5, 300000., 0.2);
+        for crop in [[0., 0., 1., 1.], [0.2, 0.05, 0.5, 0.75], [0.8, 0.7, 0.0625, 0.0625]] {
+            let [x, y, w, h] = crop;
+            let uv = glam::vec2(x + w * 0.3, y + h * 0.8);
+            let clip = glam::vec4(2. * uv.x - 1., 1. - 2. * uv.y, 0.1, 1.);
+            let pos = projection.inverse() * clip;
+            let p = crop_projection(projection, crop) * pos;
+            let local = glam::vec2(p.x / p.w * 0.5 + 0.5, 0.5 - p.y / p.w * 0.5);
+            assert!(local.distance(glam::vec2(0.3, 0.8)) < 1e-5);
+            assert!((glam::vec2(x, y) + local * glam::vec2(w, h)).distance(uv) < 1e-6);
+            assert!((p.z / p.w - clip.z).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn previous_mesh_jobs_keep_current_records_and_patch_offsets() {
         use super::*;
         let mut records = vec![<Record as bytemuck::Zeroable>::zeroed(); 4];
@@ -3790,6 +3825,7 @@ mod gpu_tests {
         });
         for amount in [0., 0.25, 0.5, 0.75, 1.] {
             let view = View {
+                crop: [0., 0., 1., 1.],
                 surface_eye: [0.; 4],
                 earth: [0.; 4],
                 eye: [0.; 4],
@@ -4590,6 +4626,7 @@ mod upload_roundtrip_tests {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default(), None))?;
         let view = View {
+            crop: [0., 0., 1., 1.],
             surface_eye: [0.; 4],
             earth: [0.; 4],
             eye: [0.; 4],
@@ -4985,6 +5022,7 @@ mod upload_roundtrip_tests {
                     Vec::new(),
                     1.,
                     tin,
+                    None,
                     rect,
                     1.,
                     false,

@@ -2,7 +2,7 @@
 struct Sample {original:vec4<f32>,adjusted:vec4<f32>}
 struct Record {bounds:vec4<f32>,data:vec4<u32>,neighbors:vec4<u32>,tile:vec4<f32>,tile_end:vec4<f32>,draw:vec4<u32>,transition:vec4<u32>,blend_data:vec4<u32>}
 struct Patch {bounds:vec4<f32>,edges:vec4<f32>,origins:vec4<f32>,lines:vec4<f32>}
-struct View {matrix:mat4x4<f32>,offset:vec4<f32>,settings:vec4<f32>,flags:vec4<u32>,extra:vec4<u32>,earth:vec4<f32>,eye:vec4<f32>,frame:vec4<f32>}
+struct View {matrix:mat4x4<f32>,offset:vec4<f32>,settings:vec4<f32>,flags:vec4<u32>,extra:vec4<u32>,earth:vec4<f32>,eye:vec4<f32>,frame:vec4<f32>,surfaceEye:vec4<f32>,crop:vec4<f32>}
 @group(0) @binding(0) var positions:texture_2d<f32>;
 @group(0) @binding(1) var<storage,read> atlas:array<Sample>;
 @group(0) @binding(2) var<storage,read> records:array<Record>;
@@ -66,6 +66,6 @@ fn meshHeight(q:vec2<f32>,owner:u32)->vec2<f32>{
   let terrainClip=view.matrix*vec4(earthLocal(terrain.xy,abs(terrain.w)-10000.),1.);
   if clip.w<=terrainClip.w+max(.75,clip.w*.00001){visible=true;}
  }}
- result[id]=vec4(uv,height,select(0.,1.,visible));
+ result[id]=vec4(view.crop.xy+uv*view.crop.zw,height,select(0.,1.,visible));
 }
 fn earthLocal(q:vec2<f32>,h:f32)->vec3<f32>{return earthPosition(q,h,view.earth,view.offset.z);}

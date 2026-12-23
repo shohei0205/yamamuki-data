@@ -17,12 +17,13 @@ pub fn recognizes(path: &Path) -> bool {
         })
 }
 
-#[derive(Default, Debug, PartialEq)]
-struct Location {
+#[derive(Clone, Copy, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Location {
     coordinates: Option<[f64; 2]>,
     altitude: Option<f64>,
     direction: Option<f64>,
     direction_magnetic: bool,
+    focal_35mm: Option<u16>,
 }
 
 impl Location {
@@ -122,7 +123,13 @@ fn gps(bytes: &[u8]) -> Option<Location> {
         return None;
     }
     let ifd = u32_at(4)? as usize;
-    let directory = u32_at(entry(ifd, 0x8825, 4, 1)?)? as usize;
+    let focal_35mm = entry(ifd, 0x8769, 4, 1).and_then(u32_at)
+        .and_then(|exif| entry(exif as usize, 0xa405, 3, 1))
+        .and_then(u16_at).filter(|&mm| mm > 0);
+    let Some(directory) = entry(ifd, 0x8825, 4, 1).and_then(u32_at) else {
+        return focal_35mm.map(|_|Location{focal_35mm,..Default::default()});
+    };
+    let directory = directory as usize;
     let value_offset = |tag, count| Some(u32_at(entry(directory, tag, 5, count)?)? as usize);
     let rational = |offset: usize| {
         let numerator = u32_at(offset)?;
@@ -164,8 +171,39 @@ fn gps(bytes: &[u8]) -> Option<Location> {
         coordinates,
         altitude,
         direction,
+        focal_35mm,
         direction_magnetic: direction.is_some() && reference == Some(&b'M'),
     })
+}
+
+impl Location {
+    fn input(&self, path: &Path, coordinates: [f64; 2]) -> crate::photo_align::BatchPhoto {
+        crate::photo_align::BatchPhoto {
+            path: path.to_owned(),
+            coordinates,
+            exif: self.coordinates,
+            altitude: self.altitude,
+            heading: self.true_direction().map(f64::to_radians),
+            focal: self.focal_35mm,
+        }
+    }
+}
+
+// 再評価では保存された向きや標高を初期値に使わず、写真から読み直す。
+pub fn evaluation_input(
+    path: &Path,
+    manual: crate::photo_view::Calibration,
+    expected: Option<Location>,
+) -> anyhow::Result<(crate::photo_align::BatchPhoto, Location, [u32; 2])> {
+    let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let location = decoder.exif_metadata()?.and_then(|bytes| gps(&bytes)).unwrap_or_default();
+    anyhow::ensure!(
+        location.coordinates == manual.exif && expected.is_none_or(|old| old == location),
+        "保存時と Exif が異なります"
+    );
+    let (w, h) = decoder.dimensions();
+    let size = if decoder.orientation()?.to_exif() >= 5 { [h, w] } else { [w, h] };
+    Ok((location.input(path, manual.coordinates), location, size))
 }
 
 struct LoadedPhoto {
@@ -204,7 +242,11 @@ impl LoadedPhoto {
                 if let Some(orientation) = orientation {
                     image.apply_orientation(orientation);
                 }
-                let thumbnail = image.thumbnail(width, height).into_rgba8();
+                let thumbnail = if image.width() <= width && image.height() <= height {
+                    image.into_rgba8()
+                } else {
+                    image.thumbnail(width, height).into_rgba8()
+                };
                 photo.image = Some(egui::ColorImage::from_rgba_unmultiplied(
                     [thumbnail.width() as usize, thumbnail.height() as usize],
                     thumbnail.as_raw(),
@@ -221,18 +263,206 @@ struct Photo {
     location: Location,
 }
 
+mod batch;
+
 #[derive(Default)]
 pub struct List {
+    batch: batch::Batch,
     photos: Vec<Photo>,
     selected: Option<usize>,
     pending: usize,
     worker: Option<(mpsc::Sender<PathBuf>, mpsc::Receiver<LoadedPhoto>)>,
     list_height: Option<f32>,
+    position_input: Option<(usize, String)>,
     preview_job: Option<(usize, mpsc::Receiver<Option<egui::ColorImage>>)>,
     preview: Option<(usize, Option<egui::TextureHandle>)>,
 }
 
+fn parse_position(text: &str) -> Option<[f64; 2]> {
+    let text = text.trim();
+    let (lat, lon) = text.split_once([',', '，']).or_else(|| text.split_once(char::is_whitespace))?;
+    let lat = lat.trim().parse().ok()?;
+    let lon = lon.trim().parse().ok()?;
+    ((-85.05112878..=85.05112878).contains(&lat) && (-180.0..=180.0).contains(&lon))
+        .then_some([lat, lon])
+}
+
+pub fn adjusted_world(origin: [f64; 2], [east, north]: [f64; 2]) -> [f64; 2] {
+    if east == 0. && north == 0. {
+        return origin;
+    }
+    let [lat, lon] = crate::points::unproject(origin);
+    let meters_per_degree = 6_378_137.0_f64.to_radians();
+    let lon = lon + east / (meters_per_degree * lat.to_radians().cos());
+    crate::points::project(lat + north / meters_per_degree, (lon + 180.).rem_euclid(360.) - 180.)
+}
+
+pub fn alignment_image(path: PathBuf) -> Option<egui::ColorImage> {
+    LoadedPhoto::load_scaled(path, [1000, 1000]).image
+}
+
+pub struct Overlay {
+    pub view: crate::photo_view::View,
+    pub coordinates: [f64; 2],
+    pub exif_coordinates: Option<[f64; 2]>,
+    pub location: Location,
+    pub alignment: crate::photo_align::Alignment,
+    pub preview: crate::photo_align::Preview,
+    pub recorded_heading: Option<f64>,
+    pub recorded_fov: Option<f64>,
+    pub source: PathBuf,
+    pub world: [f64; 2],
+    pub offset: [f64; 2],
+    initial_height: Option<f64>,
+    pub(crate) texture: egui::TextureHandle,
+    pub roll: f32,
+    pub names: bool,
+}
+
+impl Overlay {
+    pub fn camera_world(&self) -> [f64; 2] {
+        adjusted_world(self.world, self.offset)
+    }
+
+    pub fn set_eye(&mut self, observer: &mut crate::Observer, offset: [f64;2], height:f64) {
+        self.offset = offset;
+        // 横移動で地面の標高が変わっても撮影高度は動かさない。
+        observer.world = self.camera_world();
+        observer.camera_ground_elevation = Some(0.);
+        observer.eye_offset = height;
+        observer.height_revision = None;
+    }
+
+    pub fn controls(&mut self, ui: &mut egui::Ui, observer: &mut crate::Observer, altitude: Option<f64>, history: &mut crate::photo_view::History, terrain_ready: bool) {
+        // Exif の高度が地面より低ければ、景色モードの既定の高さから始める。
+        if self.initial_height.is_none()
+            && let Some(height) = altitude.filter(|&h| h > observer.terrain_elevation.unwrap_or(0.))
+        {
+            self.set_eye(observer, self.offset, height);
+        }
+        let initial = *self.initial_height.get_or_insert(observer.height());
+        self.restore(observer, history);
+        self.comparison_controls(ui, observer, history, terrain_ready);
+        if !self.view.editing {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("撮影地点の補正");
+            for (label, offset) in ["東へ", "北へ"].into_iter().zip(&mut self.offset) {
+                ui.label(label);
+                ui.add(egui::DragValue::new(offset).speed(0.5).range(-10000.0..=10000.0).suffix(" m"));
+            }
+            ui.label("視点標高");
+            let mut height = observer.height();
+            let edit = ui.add(egui::DragValue::new(&mut height).speed(0.25).suffix(" m"));
+            let reset = ui.button("撮影地点と標高を戻す").clicked();
+            if reset {
+                self.offset = [0.; 2];
+                height = initial;
+            }
+            let world = self.camera_world();
+            if world != observer.world || edit.changed() || reset {
+                self.set_eye(observer,self.offset,height);
+            }
+            ui.label("西・南はマイナス");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("写真の位置合わせ");
+            ui.label("地形の回転");
+            ui.add(
+                egui::DragValue::new(&mut self.roll)
+                    .speed(0.1)
+                    .range(-180.0..=180.0)
+                    .suffix("°"),
+            );
+            let limit = 1.5_f64.to_degrees();
+            for (label, angle, range, bearing) in [
+                ("方角", &mut observer.yaw, 0.0..=360.0, true),
+                ("上下", &mut observer.pitch, -limit..=limit, false),
+                ("縦画角", &mut observer.fov, crate::OBSERVER_MIN_FOV_DEGREES..=100.0, false),
+            ] {
+                let mut degrees = angle.to_degrees();
+                if bearing {
+                    degrees = (-degrees).rem_euclid(360.);
+                }
+                ui.label(label);
+                let field = egui::DragValue::new(&mut degrees).speed(0.01).max_decimals(4).range(range).suffix("°");
+                if ui.add(field).changed() {
+                    *angle = if bearing { -degrees } else { degrees }.to_radians();
+                }
+            }
+        });
+    }
+
+    pub fn frame(&self, bounds: egui::Rect) -> egui::Rect {
+        crate::snapshot::fit_snapshot_canvas(bounds, self.texture.size_vec2().into())
+    }
+
+    pub fn contains(&self, rect: egui::Rect, point: egui::Pos2) -> bool {
+        rect.contains(point)
+    }
+
+    pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
+        self.view.paint(&painter.with_clip_rect(rect), self.texture.id(), rect);
+    }
+}
+
 impl List {
+    fn overlay_button(&mut self, ui: &mut egui::Ui, history: &crate::photo_view::History) -> Option<Overlay> {
+        let index = self.selected?;
+        let exif = self.selected_coordinates();
+        let initial = history.get(&self.photos[index].path)
+            .and_then(|saved| saved.position(exif))
+            .or(exif);
+        if self.position_input.as_ref().map(|p| p.0) != Some(index) {
+            let text = initial.map_or_else(String::new, |[lat, lon]| format!("{lat}, {lon}"));
+            self.position_input = Some((index, text));
+        }
+        let (_, input) = self.position_input.as_mut()?;
+        let texture = self.preview.as_ref().filter(|p| p.0 == index)?.1.as_ref()?;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("撮影地点");
+            ui.add(
+                egui::TextEdit::singleline(input)
+                    .desired_width(185.)
+                    .hint_text("緯度, 経度"),
+            );
+            let position = parse_position(input);
+            let start = ui.add_enabled(
+                position.is_some() && !self.batch.running(),
+                egui::Button::new("写真に山名を表示"),
+            );
+            if position.is_none() {
+                ui.label("緯度, 経度を入力してください（例 35.5, 138.25）");
+            }
+            if start.clicked() {
+                let [lat, lon] = position?;
+                return Some(Overlay {
+                    view: Default::default(),
+                    coordinates: [lat, lon],
+                    exif_coordinates: exif,
+                    location: self.photos[index].location,
+                    alignment: Default::default(),
+                    preview: Default::default(),
+                    recorded_heading: self.photos[index].location.true_direction().map(f64::to_radians),
+                    recorded_fov: self.photos[index].location.focal_35mm.map(|mm| {
+                        let [w,h] = texture.size().map(|v|v as f64);
+                        crate::photo_align::vertical_fov(mm, w / h)
+                    }),
+                    source: self.photos[index].path.clone(),
+                    offset: [0.; 2],
+                    initial_height: None,
+                    world: crate::points::project(lat, lon),
+                    texture: texture.clone(),
+                    roll: 0.,
+                    names: true,
+                });
+            }
+            None
+        })
+        .inner
+    }
+
     pub fn add(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -280,6 +510,11 @@ impl List {
     pub fn selected_coordinates(&self) -> Option<[f64; 2]> {
         self.selected
             .and_then(|index| self.photos[index].location.coordinates)
+    }
+
+    pub fn selected_altitude(&self) -> Option<f64> {
+        self.selected.and_then(|index| self.photos[index].location.altitude)
+            .filter(|height| height.is_finite())
     }
 
     pub fn selected_true_direction(&self) -> Option<f64> {
@@ -390,13 +625,17 @@ impl List {
             );
         }
         if let Some(index) = picked {
-            self.selected = Some(index);
+            self.selected = self.batch.select(index, egui::Modifiers::NONE);
             painter.ctx().request_repaint();
         }
         picked.is_some()
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<[f64; 2]> {
+    pub fn poll_batch(&mut self, history: &mut crate::photo_view::History) {
+        self.batch.poll(history, &self.photos);
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, history: &crate::photo_view::History, terrain: Option<&yamamuki_terrain_view::TerrainView>) -> (Option<[f64; 2]>, Option<Overlay>) {
         let mut clear = false;
         ui.horizontal(|ui| {
             ui.strong("写真一覧");
@@ -404,12 +643,13 @@ impl List {
                 ui.spinner();
                 ui.label(format!("読み込み中 {} 件", self.pending));
             }
-            clear = ui.button("閉じる").clicked();
+            clear = ui.add_enabled(!self.batch.running(), egui::Button::new("閉じる")).clicked();
         });
         if clear {
             *self = Self::default();
-            return None;
+            return (None, None);
         }
+        self.batch.controls(&mut self.selected, ui, &self.photos, history, terrain);
         let available = (ui.available_height() - 16.).max(0.);
         let minimum = (available / 2.).min(110.);
         let maximum = available - minimum;
@@ -424,7 +664,7 @@ impl List {
                 .max_rect(table_rect),
         );
         table_ui.set_clip_rect(ui.clip_rect().intersect(table_rect));
-        let selected = self.show_table(&mut table_ui, (height - 30.).max(0.));
+        let selected = self.show_table(&mut table_ui, (height - 30.).max(0.), history);
 
         let (_, splitter_rect) = ui.allocate_space(egui::vec2(ui.available_width(), 8.));
         let splitter = ui
@@ -449,8 +689,9 @@ impl List {
             splitter_rect.center().y,
             (2_f32, color),
         );
+        let overlay = self.overlay_button(ui, history);
         self.show_preview(ui);
-        selected
+        (selected, overlay)
     }
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
@@ -464,6 +705,7 @@ impl List {
                 });
         if let Some((index, image)) = reply {
             self.preview_job = None;
+            ui.ctx().request_repaint();
             if Some(index) == self.selected {
                 self.preview = Some((
                     index,
@@ -489,8 +731,9 @@ impl List {
             let (send, receive) = mpsc::channel();
             let ctx = ui.ctx().clone();
             self.preview_job = Some((index, receive));
+            let side = ctx.input(|i| i.max_texture_side.min(4096)) as u32;
             std::thread::spawn(move || {
-                let _ = send.send(LoadedPhoto::load_scaled(path, [1280, 1280]).image);
+                let _ = send.send(LoadedPhoto::load_scaled(path, [side, side]).image);
                 ctx.request_repaint();
             });
         }
@@ -520,12 +763,12 @@ impl List {
         });
     }
 
-    fn show_table(&mut self, ui: &mut egui::Ui, height: f32) -> Option<[f64; 2]> {
+    fn show_table(&mut self, ui: &mut egui::Ui, height: f32, history: &crate::photo_view::History) -> Option<[f64; 2]> {
         let mut next = None;
         egui::ScrollArea::horizontal()
             .id_salt("photo-columns")
             .show(ui, |ui| {
-                ui.set_min_width(490.);
+                ui.set_min_width(584.);
                 egui_extras::TableBuilder::new(ui)
                     .id_salt("photos")
                     .striped(true)
@@ -534,13 +777,14 @@ impl List {
                     .min_scrolled_height(0.)
                     .max_scroll_height(height)
                     .column(egui_extras::Column::exact(72.))
+                    .column(egui_extras::Column::exact(86.))
                     .column(egui_extras::Column::remainder().at_least(60.).clip(true))
                     .column(egui_extras::Column::initial(154.).clip(true))
                     .column(egui_extras::Column::initial(68.).clip(true))
                     .column(egui_extras::Column::initial(104.).clip(true))
                     .resizable(true)
                     .header(24., |mut header| {
-                        for title in ["サムネイル", "ファイル名", "座標", "高度", "方角"] {
+                        for title in ["サムネイル", "位置合わせ", "ファイル名", "座標", "高度", "方角"] {
                             header.col(|ui| {
                                 ui.label(title);
                             });
@@ -550,16 +794,17 @@ impl List {
                         body.rows(44., self.photos.len(), |mut row| {
                             let index = row.index();
                             let photo = &self.photos[index];
-                            row.set_selected(self.selected == Some(index));
+                            row.set_selected(self.batch.contains(index));
                             row.col(|ui| {
                                 ui.centered_and_justified(|ui| {
                                     if let Some(texture) = &photo.thumbnail {
                                         ui.image((texture.id(), texture.size_vec2()));
                                     } else {
-                                        ui.label("—");
+                                        ui.add(egui::Label::new("—").selectable(false));
                                     }
                                 });
                             });
+                            row.col(|ui| self.batch.cell(ui, photo, history));
                             row.col(|ui| {
                                 let name = photo
                                     .path
@@ -585,14 +830,39 @@ impl List {
                                 ui.add(egui::Label::new(&direction).truncate().selectable(false))
                                     .on_hover_text(direction);
                             });
-                            if row.response().clicked() {
-                                self.selected = Some(index);
-                                next = photo.location.coordinates;
+                            let response = row.response();
+                            if response.clicked() {
+                                self.selected = self.batch.select(index, response.ctx.input(|i| i.modifiers));
+                                if self.selected == Some(index) {
+                                    next = photo.location.coordinates;
+                                }
+                                response.ctx.request_repaint();
                             }
                         });
                     });
             });
         next
+    }
+}
+
+#[cfg(test)]
+pub fn test_overlay(ctx: &egui::Context, world: [f64;2]) -> Overlay {
+    Overlay {
+        view: Default::default(),
+        coordinates: crate::points::unproject(world),
+        exif_coordinates: None,
+        location: Location::default(),
+        alignment: Default::default(),
+        preview: Default::default(),
+        recorded_heading: None,
+        recorded_fov: None,
+        source: "photo.jpg".into(),
+        offset: [0.; 2],
+        initial_height: None,
+        world,
+        texture: ctx.load_texture("写真", egui::ColorImage::new([40, 20], egui::Color32::WHITE), Default::default()),
+        roll: 0.,
+        names: true,
     }
 }
 
@@ -652,6 +922,166 @@ mod tests {
     }
 
     #[test]
+    fn photo_button_starts_without_terrain_or_points() -> anyhow::Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = crate::Viewer::new(&ctx, crate::map::client()?, None);
+        viewer.show_online_map = false;
+        viewer.photos.photos.push(Photo {
+            path: "photo.jpg".into(),
+            location: Location {
+                coordinates: Some([35.5, 138.25]),
+                altitude: Some(1234.),
+                ..Default::default()
+            },
+            thumbnail: None,
+        });
+        viewer.photos.selected = Some(0);
+        viewer.photos.preview = Some((0, Some(ctx.load_texture(
+            "写真", egui::ColorImage::new([40, 20], egui::Color32::WHITE), Default::default(),
+        ))));
+        let photo_id = viewer.photos.preview.as_ref().unwrap().1.as_ref().unwrap().id();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 700.))),
+                events,
+                ..Default::default()
+            }, |ctx| viewer.update(ctx, &mut frame))
+        };
+        draw(vec![]);
+        let output = draw(vec![]);
+        let pos = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "写真に山名を表示" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("写真の山名ボタンがない");
+        draw(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        draw(vec![]);
+        let output = draw(vec![]);
+        let button = |output: &egui::FullOutput, label: &str| output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label} がない"));
+        let photo_clip = |out: &egui::FullOutput| out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) if m.texture_id == photo_id => Some(s.clip_rect),
+            _ => None,
+        }).expect("写真が表示されていません");
+        let fitted = photo_clip(&output);
+        button(&output, "写真の濃さ");
+        button(&output, "地形を隠す");
+        let start = button(&output, "位置合わせ");
+        let pointer = egui::pos2(420., 390.);
+        draw(vec![egui::Event::PointerMoved(pointer), egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., 30.), modifiers: Default::default(),
+        }]);
+        let mut click = |pos| {
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            draw(vec![])
+        };
+        let editing = click(start);
+        button(&editing, "地形の回転");
+        button(&editing, "写真の濃さ");
+        let browsing = click(button(&editing, "位置合わせを終了"));
+        button(&browsing, "全体表示");
+        assert!(photo_clip(&browsing).area() > fitted.area());
+        assert!(viewer.photo_overlay.is_some());
+        let view = &viewer.photo_overlay.as_ref().unwrap().view;
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 400.));
+        assert!(view.image(bounds).width() > bounds.width());
+        assert_eq!(viewer.observer.as_ref().unwrap().fov, viewer.observer_fov);
+        let observer = viewer.observer.unwrap();
+        assert_eq!(observer.world, crate::points::project(35.5, 138.25));
+        assert_eq!(observer.height(), 1234.);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_preserves_photo_shape_and_places_names_above_peaks() -> anyhow::Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = crate::Viewer::new(&ctx, crate::map::client()?, None);
+        let points = crate::Points::read(
+            br#"[{"id":"gsi:1","name":"Peak","latitude":36.2,"longitude":138.3}]"#.as_slice(),
+        )?;
+        viewer.list.reset(&points);
+        viewer.points = Some(std::sync::Arc::new(points));
+        let world = crate::points::project(36.2, 138.3);
+        viewer.view.center = world;
+        viewer.enter_observer_at(world, 0., true, None);
+        viewer.show_point_names = false;
+        viewer.show_point_markers = false;
+        let mut overlay = test_overlay(&ctx, world);
+        overlay.view.editing = true;
+        let id = overlay.texture.id();
+        viewer.photo_overlay = Some(overlay);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        for names in [true, false] {
+            viewer.photo_overlay.as_mut().unwrap().names = names;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    let overlay = viewer.photo_overlay.as_ref().unwrap();
+                    let rect = overlay.frame(bounds);
+                    assert_eq!(rect.center(), bounds.center());
+                    assert_eq!(rect.size(), egui::vec2(800., 400.));
+                    overlay.paint(&painter, rect);
+                    viewer.paint_markers(&painter, rect, None, false);
+                },
+            );
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+                if m.texture_id == id && m.vertices[0].color.a() == 128))
+            );
+            assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Peak" && t.visual_bounding_rect().bottom() < bounds.center().y)), names);
+        }
+        let overlay = viewer.photo_overlay.as_mut().unwrap();
+        overlay.roll = 10.;
+        let frame = overlay.frame(bounds);
+        assert!(overlay.contains(frame, frame.center()));
+        assert!(overlay.contains(frame, frame.left_top()));
+        assert!(!overlay.contains(frame, frame.left_top() - egui::vec2(1., 1.)));
+        viewer.leave_observer();
+        assert!(viewer.photo_overlay.is_none());
+        assert!(!viewer.show_point_names && !viewer.show_point_markers);
+        Ok(())
+    }
+
+    #[test]
+    fn photo_adjustments_use_meters_and_reset_exactly() {
+        let world = crate::points::project(35., 138.);
+        let [lat, lon] = crate::points::unproject(adjusted_world(world, [10., -20.]));
+        assert!((lat - 34.99982034).abs() < 1e-7);
+        assert!((lon - 138.00010966).abs() < 1e-7);
+        assert_eq!(adjusted_world(world, [0.; 2]), world);
+    }
+
+    #[test]
+    fn photo_position_accepts_map_coordinates_and_rejects_invalid_input() {
+        assert_eq!(parse_position("35.5, 138.25"), Some([35.5, 138.25]));
+        assert_eq!(parse_position(" 35.5  138.25 "), Some([35.5, 138.25]));
+        assert_eq!(parse_position("-10，-170"), Some([-10., -170.]));
+        for input in ["", "35", "NaN,0", "86,120", "0,181", "1,2,3"] {
+            assert_eq!(parse_position(input), None);
+        }
+    }
+
+    #[test]
     fn reads_exif_in_both_byte_orders_and_handles_truncated_values() {
         for little in [true, false] {
             let bytes = exif(little);
@@ -662,6 +1092,7 @@ mod tests {
                     altitude: Some(-125.),
                     direction: Some(95.),
                     direction_magnetic: false,
+                    focal_35mm: None,
                 })
             );
             assert_eq!(gps(&bytes[..124]), Some(Location::default()));
@@ -670,6 +1101,14 @@ mod tests {
             magnetic[108] = b'M';
             assert_eq!(gps(&magnetic).unwrap().direction_text(), "95.0°（磁北）");
         }
+    }
+
+    #[test]
+    fn reads_equivalent_focal_length_without_gps() {
+        let bytes = [b'I',b'I',42,0,8,0,0,0,
+            1,0,0x69,0x87,4,0,1,0,0,0,26,0,0,0,0,0,0,0,
+            1,0,5,0xa4,3,0,1,0,0,0,24,0,0,0,0,0,0,0];
+        assert_eq!(gps(&bytes).unwrap().focal_35mm,Some(24));
     }
 
     #[test]

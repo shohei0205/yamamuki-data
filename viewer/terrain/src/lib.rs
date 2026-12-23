@@ -18,6 +18,8 @@ mod point_visibility;
 mod selection;
 pub use selection::OBSERVER_MIN_FOV_DEGREES;
 mod shared_data;
+mod skyline;
+pub use skyline::{PhotoTerrain, TerrainSkyline};
 mod shared_field;
 mod shared_patches;
 mod shared_render;
@@ -473,6 +475,7 @@ fn same_remembered_view(a: &selection::Camera, b: &selection::Camera) -> bool {
 struct App {
     frozen_morph: Option<f32>,
     embedded_rect: Option<egui::Rect>,
+    photo_crop: Option<[f32; 4]>,
     renderer: shared_render::Renderer,
     send: mpsc::Sender<Request>,
     receive: mpsc::Receiver<Message>,
@@ -557,6 +560,7 @@ impl App {
         let mut app = Self {
             frozen_morph: None,
             embedded_rect: None,
+            photo_crop: None,
             renderer: shared_render::Renderer::new(state, ctx),
             send,
             receive,
@@ -1509,6 +1513,17 @@ fn refinement_spacing(idle: Duration, pixels_per_point: f32) -> f64 {
     pixels / f64::from(pixels_per_point.max(1.))
 }
 
+fn terrain_canvas(ui: &mut egui::Ui, embedded: Option<egui::Rect>) -> (egui::Rect, egui::Response) {
+    if let Some(rect) = embedded {
+        // 写真の縦横比に合わせた端数を保つ。再配置で丸めると、カメラ設定時と
+        // 描画時で寸法が交互に変わり、毎フレーム地形の選択をやり直してしまう。
+        let response = ui.allocate_rect(rect, egui::Sense::hover());
+        (rect, response)
+    } else {
+        ui.allocate_exact_size(ui.available_size().max(egui::vec2(1., 1.)), egui::Sense::drag())
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.frozen_morph.is_none() {
@@ -1766,16 +1781,10 @@ impl eframe::App for App {
             self.frozen_morph.is_none() && self.embedded_rect.is_none() && time != self.input_stamp;
         self.input_stamp = time;
         let mut draw = |ui: &mut egui::Ui| {
-            let (rect, response) = ui.allocate_exact_size(
-                ui.available_size().max(egui::vec2(1., 1.)),
-                if self.embedded_rect.is_some() {
-                    egui::Sense::hover()
-                } else {
-                    egui::Sense::drag()
-                },
-            );
+            let (rect, response) = terrain_canvas(ui, self.embedded_rect);
             let viewport = [rect.width() as f64, rect.height() as f64];
-            if self.frozen_morph.is_none() && self.camera.viewport != viewport {
+            // 写真の拡大中は画面に収まる部分だけを描く。LOD は写真全体の寸法を保つ。
+            if self.frozen_morph.is_none() && self.photo_crop.is_none() && self.camera.viewport != viewport {
                 self.camera.viewport = viewport;
                 self.queued = true;
             }
@@ -1831,6 +1840,7 @@ impl eframe::App for App {
                     self.frozen_morph.unwrap_or(t * t * (3. - 2. * t))
                 },
                 self.resolution == 0,
+                self.photo_crop,
                 rect,
                 ctx.pixels_per_point(),
                 self.landcover_visible,
@@ -2124,7 +2134,7 @@ impl Projection {
     ) -> Option<(egui::Pos2, f64)> {
         let c = &self.camera;
         let back = c.back();
-        let right = glam::DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
+        let right = c.right();
         let up = back.cross(right);
         let d = if c.globe {
             globe::local(c.center, world.map(|v| v * shared_data::WORLD), height)
@@ -2238,7 +2248,7 @@ impl Projection {
     pub fn material_bounds(&self, rect: egui::Rect) -> [f64; 4] {
         let c = &self.camera;
         let back = c.back();
-        let right = glam::DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
+        let right = c.right();
         let up = back.cross(right);
         let f = 2. * c.tan_half_fov() / rect.height() as f64;
         let mut bounds = [
@@ -2331,7 +2341,7 @@ impl Projection {
         }
         let c = &self.camera;
         let back = c.back();
-        let right = glam::DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
+        let right = c.right();
         let up = back.cross(right);
         let f = 2. * c.tan_half_fov() / rect.height() as f64;
         let ray = right * ((p.x - rect.center().x) as f64 * f)
@@ -2607,10 +2617,33 @@ impl TerrainView {
             ],
         )
     }
+    // show の後で、そのフレームの地形を写真と比較するための描画先を返す。
+    pub fn rendered_texture(&self) -> egui::TextureId {
+        self.app.renderer.texture
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame, rect: egui::Rect) {
+        self.app.photo_crop = None;
         self.app.embedded_rect = Some(rect);
         self.update(ui.ctx(), frame);
     }
+    pub fn show_on_photo(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut eframe::Frame,
+        image: egui::Rect,
+        clip: egui::Rect,
+    ) {
+        if !clip.is_positive() || !image.is_positive() {
+            return;
+        }
+        let origin = (clip.min - image.min) / image.size();
+        let size = clip.size() / image.size();
+        self.app.photo_crop = Some([origin.x, origin.y, size.x, size.y]);
+        self.app.embedded_rect = Some(clip);
+        self.update(ui.ctx(), frame);
+    }
+
     pub fn set_map_camera(
         &mut self,
         center: [f64; 2],
@@ -2742,6 +2775,8 @@ impl TerrainView {
         }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         ctx.pixels_per_point().to_bits().hash(&mut hash);
+        // 移動だけでも山頂の遮蔽を調べる画面領域は変わる。
+        self.app.photo_crop.map(|crop| crop.map(f32::to_bits)).hash(&mut hash);
         for x in [
             c.center[0],
             c.center[1],
@@ -2749,6 +2784,7 @@ impl TerrainView {
             c.distance,
             c.yaw,
             c.pitch,
+            c.roll,
             c.fov_y,
             c.viewport[0],
             c.viewport[1],
@@ -2798,7 +2834,21 @@ impl TerrainView {
         fov: f64,
         rect: egui::Rect,
     ) -> f64 {
+        self.set_rolled_observer_camera(world, height, yaw, pitch, fov, 0., rect)
+    }
+
+    pub fn set_rolled_observer_camera(
+        &mut self,
+        world: [f64; 2],
+        height: f64,
+        yaw: f64,
+        pitch: f64,
+        fov: f64,
+        roll: f64,
+        rect: egui::Rect,
+    ) -> f64 {
         let before = self.app.camera.clone();
+        self.app.camera.roll = roll;
         if self.app.camera.set_observer(
             world.map(|v| v * shared_data::WORLD),
             height,
@@ -2806,7 +2856,7 @@ impl TerrainView {
             pitch,
             fov,
             [rect.width() as f64, rect.height() as f64],
-        ) {
+        ) || before.roll != roll {
             *self.app.live_camera.lock().unwrap() = Some(self.app.camera.clone());
             // 方角だけなら全方位の準備を中断せず、描画方向と未取得分の優先順位を変える。
             if !self.app.path.is_empty() && !before.same_preparation(&self.app.camera) {
@@ -3607,6 +3657,28 @@ mod notification_tests {
 mod projection_tests {
     use super::*;
     #[test]
+    fn photo_frame_keeps_observer_lod_stable() {
+        let ctx = egui::Context::default();
+        for aspect in [4. / 3., 3. / 4., 16. / 9.] {
+            let rect = egui::Rect::from_center_size(
+                egui::pos2(700., 410.), egui::vec2(673. * aspect, 673.),
+            );
+            let mut camera = selection::Camera::default();
+            camera.set_observer(selection::lonlat(139., 36.), 250., 0.1, 0.2, 1.,
+                [f64::from(rect.width()), f64::from(rect.height())]);
+            let before = camera.clone();
+            let _ = ctx.run(Default::default(), |ctx| {
+                let mut ui = egui::Ui::new(ctx.clone(), egui::Id::new("terrain-map-canvas"),
+                    egui::UiBuilder::new().max_rect(rect));
+                let (drawn, _) = terrain_canvas(&mut ui, Some(rect));
+                camera.viewport = [f64::from(drawn.width()), f64::from(drawn.height())];
+            });
+            assert_eq!(camera.viewport, before.viewport);
+            assert!(camera.same_preparation(&before));
+        }
+    }
+
+    #[test]
     fn coverage_boundary_follows_globe_instead_of_endpoint_chord() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 900.));
         let mut camera = selection::Camera {
@@ -3689,6 +3761,26 @@ mod projection_tests {
                 .boundary_segments(rect, [world(170.), world(180.)])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn terrain_roll_moves_peak_clockwise_and_preserves_ground_pick() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.));
+        let mut camera = selection::Camera::default();
+        camera.set_observer(selection::lonlat(139., 36.), 500., 0.2, 0.65, 0.9, [1200., 800.]);
+        let point = rect.center() + egui::vec2(120., -25.);
+        let world = Projection { camera: camera.clone() }.world_at_height(rect, point, 0.).unwrap();
+        for angle in [0.36, -0.17, std::f64::consts::FRAC_PI_2] {
+            camera.roll = angle;
+            let expected = rect.center() + egui::emath::Rot2::from_angle(angle as f32) * (point - rect.center());
+            let projection = Projection { camera: camera.clone() };
+            let p = projection.screen(rect, world, 0.).unwrap();
+            assert!(p.distance(expected) < 0.01);
+            let picked = projection.world_at_height(rect, p, 0.).unwrap();
+            assert!((picked[0]-world[0]).abs().max((picked[1]-world[1]).abs()) < 1e-8);
+        }
+        camera.set_map_view([0.5,0.5], 10., 0., 0., [1200.,800.]);
+        assert_eq!(camera.roll,0.);
     }
 
     #[test]
@@ -4766,6 +4858,34 @@ mod remembered_scene_tests {
         not(feature = "gpu-tests"),
         ignore = "実機GPUでの描画検査。--features gpu-tests -- --test-threads=1で実行する"
     )]
+    fn zoomed_photo_refines_lod_and_renders_only_visible_region() {
+        let Some(app) = app() else { return };
+        let mut terrain = TerrainView { app, label: String::new(), automatic_maximum: None };
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let rect = egui::Rect::from_min_size(egui::pos2(100., 50.), egui::vec2(600., 400.));
+        let image = egui::Rect::from_min_size(egui::pos2(-60., -100.), rect.size() * 2.);
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 500.));
+        terrain.set_observer_camera([0.8856, 0.3918], 250., 0.1, 0.2, 1., rect);
+        let before = terrain.app.camera.clone();
+        terrain.set_observer_camera([0.8856, 0.3918], 250., 0.1, 0.2, 1., image);
+        let zoomed = terrain.app.camera.clone();
+        assert!(!zoomed.same_preparation(&before));
+        let key = (13, 7254, 3209);
+        assert!(before.projected(key).1 > 0.);
+        assert_eq!(zoomed.projected(key).1, 2. * before.projected(key).1);
+        let output = ctx.run(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                terrain.show_on_photo(ui, &mut frame, image, clip);
+            });
+        });
+        assert!(terrain.app.camera.same_preparation(&zoomed));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+            if m.texture_id == terrain.app.renderer.texture && m.calc_bounds() == clip && s.clip_rect == clip)));
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "実機 GPU で地形を準備する")]
     fn restarting_map_motion_does_not_coarsen_completed_mesh_density() {
         let Some(mut app) = app() else {
             return;

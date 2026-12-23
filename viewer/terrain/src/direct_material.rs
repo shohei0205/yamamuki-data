@@ -1314,7 +1314,7 @@ fn visibility_planes(c: &Camera) -> [(glam::DVec3, f64); 6] {
     use glam::DVec3;
     let back = c.back();
     let forward = -back;
-    let right = DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
+    let right = c.right();
     let up = back.cross(right);
     let eye = back * c.distance + DVec3::Y * c.height;
     let vertical = c.tan_half_fov() * 1.15;
@@ -1378,7 +1378,7 @@ fn scissor_at_heights(bounds: [f64; 4], c: &Camera, size: [u32; 2], heights: [f6
         return globe_scissor_at_heights(bounds, c, size, heights);
     }
     let back = c.back();
-    let right = glam::DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
+    let right = c.right();
     let up = back.cross(right);
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];
@@ -1483,7 +1483,7 @@ fn globe_project_bounds(
 ) -> [u32; 4] {
     use glam::DVec3;
     let back = c.back();
-    let right = DVec3::new(c.yaw.cos(), 0., -c.yaw.sin());
+    let right = c.right();
     let up = back.cross(right);
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];

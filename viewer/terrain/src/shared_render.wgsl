@@ -1,5 +1,5 @@
 struct Sample { original: vec4<f32>, adjusted: vec4<f32> }
-struct View { matrix: mat4x4<f32>, offset: vec4<f32>, settings: vec4<f32>, flags: vec4<u32>, extra:vec4<u32>, earth:vec4<f32>, eye:vec4<f32>, frame:vec4<f32>, surfaceEye:vec4<f32> }
+struct View { matrix: mat4x4<f32>, offset: vec4<f32>, settings: vec4<f32>, flags: vec4<u32>, extra:vec4<u32>, earth:vec4<f32>, eye:vec4<f32>, frame:vec4<f32>, surfaceEye:vec4<f32>, crop:vec4<f32> }
 struct Patch { bounds:vec4<f32>, edges:vec4<f32>, origins:vec4<f32>, lines:vec4<f32> }
 struct Record { bounds:vec4<f32>, data:vec4<u32>, neighbors:vec4<u32>, tile:vec4<f32>, tile_end:vec4<f32>, draw:vec4<u32>, transition:vec4<u32>, blend_data:vec4<u32> }
 @group(0) @binding(0) var<storage,read> samples: array<Sample>;
@@ -564,7 +564,9 @@ struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32
 @fragment fn globe_fs(@builtin(position)pixel:vec4<f32>)->GlobeFragment{
  if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
  let back=normalize(view.eye.xyz-vec3(0.,view.eye.w,0.));let right=normalize(vec3(back.z,0.,-back.x));let up=cross(back,right);
- let ray=right*((pixel.x-view.frame.x*.5)*2.*view.frame.z/view.frame.y)-up*((pixel.y-view.frame.y*.5)*2.*view.frame.z/view.frame.y)-back;
+ let fullSize=view.frame.xy/view.crop.zw;
+ let centered=pixel.xy+(view.crop.xy-vec2(.5))*fullSize;
+ let ray=right*(centered.x*2.*view.frame.z/fullSize.y)-up*(centered.y*2.*view.frame.z/fullSize.y)-back;
  let origin=view.eye.xyz;let r=view.earth.z;let a=dot(ray,ray);let b=dot(origin,ray)+r*ray.y;
  let c=origin.x*origin.x+origin.z*origin.z+origin.y*(2.*r+origin.y);let disc=b*b-a*c;
  let closest=sqrt(max(dot(origin+vec3(0.,r,0.),origin+vec3(0.,r,0.))-b*b/a,0.))-r;

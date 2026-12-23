@@ -475,6 +475,7 @@ mod tests {
             a.previous.clone(),
             a.frozen_morph.unwrap_or(0.37),
             a.resolution == 0,
+            None,
             rect,
             1.,
             false,
