@@ -29,7 +29,7 @@ fn groundOwner(q:vec2<f32>)->u32{
 @compute @workgroup_size(1) fn prepare_camera_ground(){
  let q=view.surfaceEye.xy;
  cameraGround=vec4(0.);
- if (view.extra.w&256u)==0u{
+ if isOverview(){
   let owner=groundOwner(q);
   if owner!=0xffffffffu{
    cameraGround.x=select(0.,1.,view.surfaceEye.z<blend(q,owner,false).x);

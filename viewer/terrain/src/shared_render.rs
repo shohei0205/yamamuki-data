@@ -3225,7 +3225,6 @@ impl CallbackTrait for Frame {
                         | u32::from(cache.clipped_background) * 16
                         | 32
                         | 64
-                        | u32::from(self.settings[2] >= 0.5) * 128
                         | u32::from(camera.observer) * 256,
                 ],
             };
@@ -4904,12 +4903,13 @@ mod upload_roundtrip_tests {
         narrow_peak: bool,
         cases: impl IntoIterator<Item = (bool, Option<f64>, bool, f64, u32, u32)>,
     ) -> anyhow::Result<()> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
         else {
             eprintln!("GPUがないためGPU試験を省略します");
             return Ok(());
         };
+        eprintln!("地形の描画検査: {:?}", adapter.get_info().backend);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default(), None))?;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -4926,6 +4926,8 @@ mod upload_roundtrip_tests {
         let mut renderer = Renderer::new(state.clone(), &ctx);
         for (lower_background, camera_height, observer, pitch, lowering_radius, lowering_depth) in cases
         {
+            // 同じタイル番号でもケースごとに標高が変わる。別の地形を開いたときと同様に扱う。
+            renderer.reset_sources();
             let fine = renderer.upload(
                 &Packet::constant_plane(
                     if narrow_peak {
@@ -5084,8 +5086,8 @@ mod upload_roundtrip_tests {
                 if let Some(height) = camera_height {
                     if height < 1500. && (!observer || pitch < 0.) {
                         assert_eq!(
-                            pixel[67], 0.,
-                            "地形の裏側に地図を貼っている (TIN={tin}, 景色モード={observer})"
+                            &pixel[64..68], &[0.; 4],
+                            "地形の裏側に地図を貼っている (TIN={tin}, 景色モード={observer}, 傾き={pitch})"
                         );
                     } else if pitch > 1. && lowering_radius == 0 {
                         assert!(
