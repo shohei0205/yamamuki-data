@@ -469,15 +469,16 @@ fn coveredByFiner(q:vec2<f32>,height:f32)->bool {
  return false;
 }
 struct Fragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32> }
+fn isOverview()->bool{return (view.extra.w&256u)==0u;}
 // 俯瞰で地形の裏側に当たった画素は、深度を保って奥の地形と地図画像を隠す。
 fn hiddenTerrain()->Fragment{
  return Fragment(vec4(.787412,.879100,.955105,1.),vec4(0.));
 }
 @fragment fn fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
- if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
+ if isOverview()&&cameraGround.x>0.{discard;}
  if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if !front{
-  if (view.extra.w&128u)!=0u{return hiddenTerrain();}
+  if isOverview(){return hiddenTerrain();}
   discard;
  }
  var normal=normalize(v.normal);
@@ -523,11 +524,11 @@ fn hiddenTerrain()->Fragment{
  out.uv=(q-records[view.flags.w].tile.xy)/records[view.flags.w].tile.z;out.bary=vec3(select(0.,1.,id%3u==0u),select(0.,1.,id%3u==1u),select(0.,1.,id%3u==2u));return lowerGroundAtEye(out);
 }
 @fragment fn control_fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
- if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
+ if isOverview()&&cameraGround.x>0.{discard;}
  if coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if any(v.uv<vec2(0.))||any(v.uv>vec2(1.)){discard;}
  if !front{
-  if (view.extra.w&128u)!=0u{return hiddenTerrain();}
+  if isOverview(){return hiddenTerrain();}
   discard;
  }
  var normal=normalize(cross(dpdx(v.position),dpdy(v.position)));if normal.y<0.{normal=-normal;}
@@ -562,7 +563,7 @@ fn space(ray:vec3<f32>,glow:f32)->vec3<f32>{
 }
 struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32>, @builtin(frag_depth) depth:f32 }
 @fragment fn globe_fs(@builtin(position)pixel:vec4<f32>)->GlobeFragment{
- if (view.extra.w&256u)==0u&&(view.extra.w&128u)!=0u&&cameraGround.x>0.{discard;}
+ if isOverview()&&cameraGround.x>0.{discard;}
  let back=normalize(view.eye.xyz-vec3(0.,view.eye.w,0.));let right=normalize(vec3(back.z,0.,-back.x));let up=cross(back,right);
  let ray=right*((pixel.x-view.frame.x*.5)*2.*view.frame.z/view.frame.y)-up*((pixel.y-view.frame.y*.5)*2.*view.frame.z/view.frame.y)-back;
  let origin=view.eye.xyz;let r=view.earth.z;let a=dot(ray,ray);let b=dot(origin,ray)+r*ray.y;
