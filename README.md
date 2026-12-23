@@ -183,7 +183,11 @@ python -m pip install -r points/requirements-geometry.txt
 python -m unittest discover -s release_tools/tests -v
 ```
 
-CI の「共通：文字形式の確認」はすべての PR で文字コード・改行を確認する。「共通：データ処理のテスト」（`.github/workflows/test.yml`）は push・PR 時に、共通の公開処理・地点の共通ビューア・データビューワ（Windows・macOS）・OSM 山頂・国土地理院山頂・地表SQLiteの公開手順・地形の形式とRust生成器を別のジョブで確認する。データ種別を追加するときもこのActionにジョブを追加する。必須チェックの `test` ジョブは各テストの結果を集約し、すべて成功した場合だけ成功する。ジョブを追加するときは `test` の依存先と結果確認にも追加する。
+CI の「共通：文字形式の確認」はすべての PR で文字コード・改行を確認する。「共通：データ処理のテスト」（`.github/workflows/test.yml`）は push・PR・手動実行時に、共通の公開処理・地点の共通ビューア・データビューワ（Windows）・OSM 山頂・国土地理院山頂・地表SQLiteの公開手順・地形の形式とRust生成器を別のジョブで確認する。
+
+データビューワの macOS 版も確認するのは、`main` への push と手動実行のときだけ。マージ前に確認するには、Actions で「共通：データ処理のテスト」を開き、対象のブランチを選んで実行する。
+
+データ種別を追加するときもこのActionにジョブを追加する。必須チェックの `test` ジョブは各テストの結果を集約し、すべて成功した場合だけ成功する。ジョブを追加するときは `test` の依存先と結果確認にも追加する。
 
 データ固有のテストは各 README を参照する。
 
