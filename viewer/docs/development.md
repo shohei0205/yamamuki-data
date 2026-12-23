@@ -95,7 +95,7 @@ GPU資源の連続描画検証は `cargo test --release --locked --manifest-path
 
 `YAMAMUKI_GPU_PROFILE` に出力ファイルのパスを指定すると、シェーダーモジュールの変換と各パイプラインの作成時間をJSON Linesで追記する。通常の地形、制御点ワイヤー、地球・空、自然近傍評価、地点投影、画像合成の各処理を個別に計測できる。起動全体の計測は前述の `YAMAMUKI_STARTUP_CHECK_OUTPUT` と併用する。計測用アプリは自動終了するため、普段の利用時はこの起動検査用環境変数を外す。
 
-使用中のwgpu 24の永続 `PipelineCache` APIはVulkanのみ対応している。現在優先しているWindowsのDirect3D 12とmacOSのMetalでは、このAPIで再起動後に再利用できるキャッシュを保存できない。同じGPUデバイス内でのプログラム共用は継続する。永続キャッシュの導入には、Direct3D 12側のコンパイル済みコードを保存・復元できるバックエンド対応、または対応バックエンドの採用が必要になる。今回の高速化はDirect3D 12のまま再起動後も効く。
+Windows では、画面に描画でき、必要なデバイスの上限を満たす GPU のうち、独立 GPU を優先する。同じ種類なら Vulkan、Direct3D 12 の順に選ぶ。起動検査の JSON の `backend` で実際の描画方式を確認できる。両方式を比較するときは、環境変数 `WGPU_BACKEND` に `vulkan` または `dx12` を指定する。macOS では引き続き Metal を使う。
 
 GPU描画の検査は`--features gpu-tests -- --test-threads=1`を指定する。実データの計測には入力ファイルと対象テスト名を指定し、必要な場合だけ`--ignored`を付ける。通常CIの範囲と区別して結果を記録する。
 
@@ -108,6 +108,6 @@ GPUカリング比較は、地形スナップショットJSONを `YAMAMUKI_SNAPS
 
 CPU計画を置き換えるGPU分割計画の比較は、同じ入力変数を指定して `compare_external_gpu_planner` を `--ignored --nocapture --test-threads=1` で実行する。従来方式と分割数・接合座標を照合し、統合した間接描画経路で欠落画素、XY位置・標高5cm超、陰影0.001超の差がないことを検査する。計画は各方式8回の中央値、描画は各32フレームの平均を出す。GPU計画は8回の反復でも区画・密度・接合情報がビット単位で一致することを検査する。初回GPUプログラム準備を含む切り替え待ちは別に報告する。GPU計画経路では通常動作でも必要な範囲の計画結果をCPUへ読み戻し、テストでは読み戻したバイト数も報告する。
 
-外部データ不要のGPU計画検査は `cargo test --release --locked --manifest-path viewer/Cargo.toml -p yamamuki-terrain-view --features gpu-tests gpu_planner::tests -- --test-threads=1` で実行する。平面・球面、俯瞰・景色、視点方向の変更、背景被覆、隣接辺、再計画、三角形予算超過、パッチ数急増時の追加読み戻し、空入力、不正な格子のエラーを検査する。WindowsはDirect3D 12、macOSはMetalを対象とする。通常CIではGPU実行を行わず、WGSLの構文・型を検査する。
+外部データ不要のGPU計画検査は `cargo test --release --locked --manifest-path viewer/Cargo.toml -p yamamuki-terrain-view --features gpu-tests gpu_planner::tests -- --test-threads=1` で実行する。平面・球面、俯瞰・景色、視点方向の変更、背景被覆、隣接辺、再計画、三角形予算超過、パッチ数急増時の追加読み戻し、空入力、不正な格子のエラーを検査する。Windows は Vulkan と Direct3D 12、macOS は Metal を対象とする。通常CIではGPU実行を行わず、WGSLの構文・型を検査する。
 
 `YAMAMUKI_GPU_PLAN_PROFILE=1` はGPU計画を区間ごとに同期実行し、処理区間の時間をログへ出す診断用設定。CPUの投入・同期待ちも含むためGPU演算単独の時間ではない。通常の並列実行を区切るため、速度の比較時には外す。

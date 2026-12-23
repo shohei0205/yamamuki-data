@@ -929,20 +929,24 @@ fn target(device: &wgpu::Device, size: [u32; 2], depth: bool) -> wgpu::Texture {
         view_formats: &[],
     })
 }
+// 足元の高さも描画と同じ旧格子を参照し、頂点の接合計算をシェーダーに重複展開しない。
 fn previous_mesh_shader_source() -> String {
     format!(
         "{}\n{}\n{}\n{}",
-        include_str!("shared_render.wgsl"),
+        cached_mesh_source(),
         include_str!("globe.wgsl"),
         include_str!("atmosphere.wgsl"),
         include_str!("previous_mesh.wgsl")
     )
 }
-fn render_shader_source() -> String {
-    let source = include_str!("shared_render.wgsl").replace(
+fn cached_mesh_source() -> String {
+    include_str!("shared_render.wgsl").replace(
         "vertices[k]=previousVertex(ids[k],part,owner);",
         "vertices[k]=previousVertices[links[r.transition.y-1u+j]+ids[k]].xyz;",
-    );
+    )
+}
+fn render_shader_source() -> String {
+    let source = cached_mesh_source();
     format!(
         "{}\n{}\n{}\n{}",
         source,
@@ -3662,6 +3666,16 @@ mod tests {
         }
         assert!(budget.available(512));
     }
+    #[test]
+    fn camera_and_rendering_reuse_previous_mesh_vertices() {
+        for source in [super::previous_mesh_shader_source(), super::render_shader_source()] {
+            let height = source.split_once("fn previousHeight(").unwrap().1;
+            let height = height.split_once("fn previousOwner(").unwrap().0;
+            assert!(height.contains("previousVertices["));
+            assert!(!height.contains("previousVertex("));
+        }
+    }
+
     #[test]
     fn shared_gpu_shaders_validate() {
         for source in [

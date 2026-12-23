@@ -302,7 +302,7 @@ impl Viewer {
                 self.map_borders = false;
                 self.map_level_colors = false;
                 self.map_lod_animation = true;
-                self.map_edge_filter = Interpolation::Edge;
+                self.map_edge_filter = Interpolation::default();
                 self.lod = map::Lod::default();
             }
             SettingsSection::Surface => {
@@ -310,7 +310,7 @@ impl Viewer {
                 self.surface_borders = false;
                 self.surface_level_colors = false;
                 self.surface_lod_animation = true;
-                self.surface_edge_filter = Interpolation::Edge;
+                self.surface_edge_filter = Interpolation::default();
                 self.surface_lod = map::Lod::default();
                 self.surface_palette = surface_palette::Palette::default();
                 for surface in &mut self.surfaces {
@@ -663,11 +663,11 @@ impl Viewer {
             map_borders: false,
             map_level_colors: false,
             map_lod_animation: true,
-            map_edge_filter: Interpolation::Edge,
+            map_edge_filter: Interpolation::default(),
             surface_borders: false,
             surface_level_colors: false,
             surface_lod_animation: true,
-            surface_edge_filter: Interpolation::Edge,
+            surface_edge_filter: Interpolation::default(),
             surface_palette: surface_palette::Palette::default(),
             lod_renderer: None,
             show_online_map: true,
@@ -2263,6 +2263,7 @@ impl eframe::App for Viewer {
                         .is_none_or(|t| !t.interpolation_pending()))
             {
                 let result = serde_json::json!({"first_frame_ms": FIRST_FRAME_MS.get(),
+                    "backend": frame.wgpu_render_state().map(|s| format!("{:?}", s.adapter.get_info().backend)),
                     "gpu_ready_ms": STARTUP_STARTED.get().map(|s| s.elapsed().as_secs_f64()*1000.),
                     "first_terrain_ms": FILE_STARTED.get().map(|s| s.elapsed().as_secs_f64()*1000.),
                     "interpolation_ready": self.active_terrain().is_none_or(|t| !t.interpolation_pending()),
@@ -3597,36 +3598,49 @@ fn install_japanese_font(ctx: &egui::Context) {
 
 #[cfg(windows)]
 fn windows_graphics(vsync: bool) -> eframe::egui_wgpu::WgpuConfiguration {
-    use eframe::{
-        egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew},
-        wgpu,
-    };
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 
+    let setup = WgpuSetupCreateNew::default();
+    let descriptor = setup.device_descriptor.clone();
     WgpuConfiguration {
         present_mode: graphics_settings::present_mode(vsync),
         wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
-            // Direct3D 12 を優先する。
-            native_adapter_selector: Some(Arc::new(|adapters, surface| {
+            // 描画先とデバイスの要件を満たす候補から選ぶ。
+            native_adapter_selector: Some(Arc::new(move |adapters, surface| {
                 adapters
                     .iter()
                     .filter(|adapter| {
                         surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+                            && descriptor(adapter)
+                                .required_limits
+                                .check_limits(&adapter.limits())
                     })
                     .min_by_key(|adapter| {
                         let info = adapter.get_info();
-                        (
-                            info.device_type == wgpu::DeviceType::Cpu,
-                            info.backend != wgpu::Backend::Dx12,
-                            info.device_type != wgpu::DeviceType::DiscreteGpu,
-                        )
+                        windows_gpu_priority(info.device_type, info.backend)
                     })
                     .cloned()
                     .ok_or_else(|| "利用できる描画デバイスがありません".to_owned())
             })),
-            ..Default::default()
+            ..setup
         }),
         ..Default::default()
     }
+}
+
+// 独立 GPU を優先し、同じ種類なら起動時のコンパイル時間を短くするため Vulkan を選ぶ。
+#[cfg(any(windows, test))]
+fn windows_gpu_priority(
+    device: eframe::wgpu::DeviceType,
+    backend: eframe::wgpu::Backend,
+) -> (bool, bool, bool, bool) {
+    use eframe::wgpu::{Backend, DeviceType};
+    (
+        device == DeviceType::Cpu,
+        !matches!(backend, Backend::Vulkan | Backend::Dx12),
+        device != DeviceType::DiscreteGpu,
+        backend != Backend::Vulkan,
+    )
 }
 
 fn run() -> Result<()> {
@@ -3757,7 +3771,7 @@ fn run() -> Result<()> {
             viewer.map_edge_filter = cc
                 .storage
                 .and_then(|s| eframe::get_value(s, "map_edge_filter"))
-                .unwrap_or(Interpolation::Edge);
+                .unwrap_or_default();
             viewer.restore_lod_animation_settings(cc.storage);
             viewer.surface_borders = cc
                 .storage
@@ -3770,7 +3784,7 @@ fn run() -> Result<()> {
             viewer.surface_edge_filter = cc
                 .storage
                 .and_then(|s| eframe::get_value(s, "surface_edge_filter"))
-                .unwrap_or(Interpolation::Edge);
+                .unwrap_or_default();
             viewer.surface_lod = cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, SURFACE_LOD_KEY))
@@ -3889,6 +3903,17 @@ fn observer_drag_sensitivity(fov: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_prefers_vulkan_without_switching_to_a_weaker_device() {
+        use eframe::wgpu::{Backend::*, DeviceType::*};
+        let rank = windows_gpu_priority;
+        assert!(rank(DiscreteGpu, Vulkan) < rank(DiscreteGpu, Dx12));
+        assert!(rank(IntegratedGpu, Vulkan) < rank(IntegratedGpu, Dx12));
+        assert!(rank(DiscreteGpu, Dx12) < rank(IntegratedGpu, Vulkan));
+        assert!(rank(IntegratedGpu, Dx12) < rank(Cpu, Vulkan));
+        assert!(rank(IntegratedGpu, Dx12) < rank(DiscreteGpu, Gl));
+    }
+
     #[test]
     #[ignore = "実スナップショットで地図の全距離帯のCPU準備を計測する"]
     fn benchmark_external_viewer_material_preparation() -> Result<()> {
@@ -4879,14 +4904,15 @@ mod surface_palette_checks {
         viewer.reset_settings_section();
         assert!(!viewer.map_borders);
         assert!(viewer.map_lod_animation);
-        assert_eq!(viewer.map_edge_filter, Interpolation::Edge);
+        assert_eq!(viewer.map_edge_filter, Interpolation::Bilinear);
+        assert_eq!(viewer.surface_edge_filter, Interpolation::Nearest);
         assert!(viewer.surface_borders && viewer.show_point_names);
         assert!(!viewer.surface_lod_animation);
         viewer.settings_section = SettingsSection::Surface;
         viewer.reset_settings_section();
         assert!(!viewer.surface_borders);
         assert!(viewer.surface_lod_animation);
-        assert_eq!(viewer.surface_edge_filter, Interpolation::Edge);
+        assert_eq!(viewer.surface_edge_filter, Interpolation::Bilinear);
         assert_eq!(viewer.surface_palette, surface_palette::Palette::default());
         assert!(viewer.show_point_names);
         viewer.settings_section = SettingsSection::Points;
@@ -4970,10 +4996,8 @@ mod surface_palette_checks {
             .build()
             .unwrap();
         let mut viewer = Viewer::new(&ctx, client, None);
-        assert_eq!(viewer.map_edge_filter, Interpolation::Edge);
-        assert_eq!(viewer.surface_edge_filter, Interpolation::Edge);
-        viewer.map_edge_filter = Interpolation::Bilinear;
-        viewer.surface_edge_filter = Interpolation::Bilinear;
+        assert_eq!(viewer.map_edge_filter, Interpolation::Bilinear);
+        assert_eq!(viewer.surface_edge_filter, Interpolation::Bilinear);
         let mut app_frame = eframe::Frame::_new_kittest();
         let mut frame = |viewer: &mut Viewer, events| {
             ctx.run(
