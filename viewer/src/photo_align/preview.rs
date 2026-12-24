@@ -12,7 +12,6 @@ const TERRAIN: Color32 = Color32::from_rgb(255, 174, 41);
 
 pub(super) struct Trace {
     pub points: Vec<[f64; 2]>,
-    pub pixel: bool,
     pub inner: Vec<detect::Line>,
     column: f64,
     width: usize,
@@ -38,14 +37,13 @@ impl Photo {
     pub fn extract(&self, path: &Path) -> anyhow::Result<&Trace> {
         self.cache
             .get_or_init(|| {
-                let (image, panorama, pixel) = photos::alignment_image(path.to_owned())
+                let (image, panorama) = photos::alignment_image(path.to_owned())
                     .ok_or_else(|| "写真を読み込めません".to_string())?;
                 let (mut points, inner) = detect::extract(&image).map_err(|e| e.to_string())?;
                 if panorama && let Some(line) = detect::panorama_horizon(&image) {
                     points = line;
                 }
                 Ok(Trace {
-                    pixel,
                     points,
                     inner,
                     column: 2. / image.height() as f64,
@@ -328,7 +326,6 @@ mod tests {
             ..Default::default()
         };
         let _ = preview.photo.cache.set(Ok(Trace {
-            pixel: false,
             points: vec![[0.4, 0.1], [0.3, 0.2], [-0.3, 0.2], [-0.4, 0.1]],
             inner: vec![],
             column: 0.1,

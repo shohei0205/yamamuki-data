@@ -88,10 +88,6 @@ fn arrow_points(origin: [f64; 2], direction: f64, length: f64) -> [[f64; 2]; 3] 
 }
 
 fn gps(bytes: &[u8]) -> Option<Location> {
-    read_exif(bytes).map(|(location, _)| location)
-}
-
-fn read_exif(bytes: &[u8]) -> Option<(Location, bool)> {
     let bytes = bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes);
     let little = match bytes.get(..2)? {
         b"II" => true,
@@ -131,26 +127,11 @@ fn read_exif(bytes: &[u8]) -> Option<(Location, bool)> {
         return None;
     }
     let ifd = u32_at(4)? as usize;
-    // 機種名は IFD0 の Model だけを参照する。画像の説明やファイル名では判定しない。
-    let model = || -> Option<&[u8]> {
-        let start = ifd.checked_add(2)?;
-        let end = start.checked_add(usize::from(u16_at(ifd)?) * 12)?;
-        bytes.get(start..end)?;
-        for at in (start..end).step_by(12) {
-            if u16_at(at)? == 0x0110 && u16_at(at + 2)? == 2 {
-                let len = u32_at(at + 4)? as usize;
-                let offset = u32_at(at + 8)? as usize;
-                return bytes.get(offset..offset.checked_add(len)?);
-            }
-        }
-        None
-    };
-    let pixel = model().is_some_and(|name| name.starts_with(b"Pixel "));
     let focal_35mm = entry(ifd, 0x8769, 4, 1).and_then(u32_at)
         .and_then(|exif| entry(exif as usize, 0xa405, 3, 1))
         .and_then(u16_at).filter(|&mm| mm > 0);
     let Some(directory) = entry(ifd, 0x8825, 4, 1).and_then(u32_at) else {
-        return (pixel || focal_35mm.is_some()).then_some((Location { focal_35mm, ..Default::default() }, pixel));
+        return focal_35mm.map(|_|Location{focal_35mm,..Default::default()});
     };
     let directory = directory as usize;
     let value_offset = |tag, count| Some(u32_at(entry(directory, tag, 5, count)?)? as usize);
@@ -190,15 +171,14 @@ fn read_exif(bytes: &[u8]) -> Option<(Location, bool)> {
     let direction = value_offset(17, 1).and_then(rational).filter(|degrees| {
         (0. ..360.).contains(degrees) && matches!(reference, None | Some(b'T' | b'M'))
     });
-    let location = Location {
+    Some(Location {
         coordinates,
         altitude,
         direction,
         focal_35mm,
         panorama: false,
         direction_magnetic: direction.is_some() && reference == Some(&b'M'),
-    };
-    Some((location, pixel))
+    })
 }
 
 impl Location {
@@ -234,7 +214,6 @@ pub fn evaluation_input(
 }
 
 struct LoadedPhoto {
-    pixel: bool,
     path: PathBuf,
     image: Option<egui::ColorImage>,
     location: Location,
@@ -247,7 +226,6 @@ impl LoadedPhoto {
 
     fn load_scaled(path: PathBuf, [width, height]: [u32; 2]) -> Self {
         let mut photo = Self {
-            pixel: false,
             path,
             image: None,
             location: Location::default(),
@@ -256,11 +234,11 @@ impl LoadedPhoto {
             ImageReader::open(&photo.path).and_then(ImageReader::with_guessed_format)
             && let Ok(mut decoder) = reader.into_decoder()
         {
-            (photo.location, photo.pixel) = decoder
+            photo.location = decoder
                 .exif_metadata()
                 .ok()
                 .flatten()
-                .and_then(|bytes| read_exif(&bytes))
+                .and_then(|bytes| gps(&bytes))
                 .unwrap_or_default();
             photo.location.panorama = panorama::detected(&photo.path);
             let orientation = decoder.orientation().ok();
@@ -294,6 +272,7 @@ struct Photo {
 }
 
 mod batch;
+mod places;
 
 pub(crate) struct Pin {
     pub world: [f64; 2],
@@ -378,6 +357,7 @@ fn collect_photos(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<String>) {
 #[derive(Default)]
 pub struct List {
     batch: batch::Batch,
+    places: places::Places,
     photos: Vec<Photo>,
     selected: Option<usize>,
     pending: usize,
@@ -408,9 +388,9 @@ pub fn adjusted_world(origin: [f64; 2], [east, north]: [f64; 2]) -> [f64; 2] {
     crate::points::project(lat + north / meters_per_degree, (lon + 180.).rem_euclid(360.) - 180.)
 }
 
-pub fn alignment_image(path: PathBuf) -> Option<(egui::ColorImage, bool, bool)> {
+pub fn alignment_image(path: PathBuf) -> Option<(egui::ColorImage, bool)> {
     let photo = LoadedPhoto::load_scaled(path, [1000, 1000]);
-    Some((photo.image?, photo.location.panorama, photo.pixel))
+    Some((photo.image?, photo.location.panorama))
 }
 
 pub struct Overlay {
@@ -767,6 +747,10 @@ impl List {
         picked.is_some()
     }
 
+    pub fn update_places(&mut self, ctx: &egui::Context, cache: &std::sync::Arc<crate::boundaries::BoundaryCache>, client: &reqwest::blocking::Client) {
+        self.places.update(ctx, cache, client);
+    }
+
     pub fn poll_batch(&mut self, history: &mut crate::photo_view::History) {
         self.batch.poll(history, &self.photos);
     }
@@ -943,9 +927,9 @@ impl List {
         egui::ScrollArea::horizontal()
             .id_salt("photo-columns")
             .show(ui, |ui| {
-                ui.set_min_width(584.);
+                ui.set_min_width(704.);
                 egui_extras::TableBuilder::new(ui)
-                    .id_salt("photos")
+                    .id_salt("photos-with-places")
                     .striped(true)
                     .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -953,13 +937,14 @@ impl List {
                     .max_scroll_height(height)
                     .column(egui_extras::Column::exact(72.))
                     .column(egui_extras::Column::exact(86.))
+                    .column(egui_extras::Column::initial(112.).clip(true))
                     .column(egui_extras::Column::remainder().at_least(60.).clip(true))
+                    .column(egui_extras::Column::initial(104.).clip(true))
                     .column(egui_extras::Column::initial(154.).clip(true))
                     .column(egui_extras::Column::initial(68.).clip(true))
-                    .column(egui_extras::Column::initial(104.).clip(true))
                     .resizable(true)
                     .header(24., |mut header| {
-                        for title in ["サムネイル", "位置合わせ", "ファイル名", "座標", "高度", "方角"] {
+                        for title in ["サムネイル", "位置合わせ", "所在地", "ファイル名", "方角", "座標", "高度"] {
                             header.col(|ui| {
                                 ui.label(title);
                             });
@@ -980,6 +965,8 @@ impl List {
                                 });
                             });
                             row.col(|ui| self.batch.cell(ui, photo, history));
+                            let world = photo.pin(history).map(|pin| pin.world);
+                            row.col(|ui| self.places.cell(ui, index, world));
                             row.col(|ui| {
                                 let name = photo
                                     .path
@@ -988,6 +975,11 @@ impl List {
                                     .to_string_lossy();
                                 ui.add(egui::Label::new(name).truncate().selectable(false))
                                     .on_hover_text(photo.path.display().to_string());
+                            });
+                            row.col(|ui| {
+                                let direction = photo.location.direction_text();
+                                ui.add(egui::Label::new(&direction).truncate().selectable(false))
+                                    .on_hover_text(direction);
                             });
                             row.col(|ui| {
                                 let coordinates = photo.location.coordinates_text();
@@ -1000,16 +992,11 @@ impl List {
                                         .selectable(false),
                                 );
                             });
-                            row.col(|ui| {
-                                let direction = photo.location.direction_text();
-                                ui.add(egui::Label::new(&direction).truncate().selectable(false))
-                                    .on_hover_text(direction);
-                            });
                             let response = row.response();
                             if response.clicked() {
                                 self.selected = self.batch.select(index, response.ctx.input(|i| i.modifiers));
                                 if self.selected == Some(index) {
-                                    next = photo.pin(history).map(|pin| pin.world);
+                                    next = world;
                                 }
                                 response.ctx.request_repaint();
                             }
@@ -1340,24 +1327,6 @@ mod tests {
     }
 
     #[test]
-    fn pixel_hint_requires_a_complete_exif_model_tag() {
-        for little in [true, false] {
-            let mut bytes = exif(little);
-            let short = |n: u16| if little { n.to_le_bytes() } else { n.to_be_bytes() };
-            let long = |n: u32| if little { n.to_le_bytes() } else { n.to_be_bytes() };
-            bytes[10..12].copy_from_slice(&short(0x0110));
-            bytes[12..14].copy_from_slice(&short(2));
-            bytes[14..18].copy_from_slice(&long(8));
-            bytes[18..22].copy_from_slice(&long(202));
-            bytes.extend_from_slice(b"Pixel 9\0");
-            assert!(read_exif(&bytes).unwrap().1);
-            assert!(!read_exif(&bytes[..209]).unwrap_or_default().1);
-            bytes[10..12].copy_from_slice(&short(0x010e));
-            assert!(!read_exif(&bytes).unwrap_or_default().1);
-        }
-    }
-
-    #[test]
     fn reads_equivalent_focal_length_without_gps() {
         let bytes = [b'I',b'I',42,0,8,0,0,0,
             1,0,0x69,0x87,4,0,1,0,0,0,26,0,0,0,0,0,0,0,
@@ -1585,7 +1554,7 @@ mod tests {
         );
         assert_eq!(viewer.view.center, start);
         let output = frame(&mut viewer, vec![], vec![]);
-        for label in ["方角", "95.0°（真北）"] {
+        for label in ["所在地", "方角", "95.0°（真北）"] {
             assert!(
                 output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)

@@ -100,7 +100,11 @@ fn evaluate(
     let (input, exif, [w, h]) = crate::photos::evaluation_input(path, m, location)?;
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
     let stop = AtomicBool::new(false);
-    let found = input.align(terrain, &stop)?;
+    let candidates = input.align_candidates(terrain, &stop)?;
+    let found = candidates[0];
+    let headings: Vec<_> = candidates.iter()
+        .map(|c| (-c.yaw).to_degrees().rem_euclid(360.))
+        .collect();
     let [lat, lon] = m.coordinates;
     let world = crate::photos::adjusted_world(crate::points::project(lat, lon), m.offset);
     let (data, _) = terrain.load(
@@ -125,7 +129,7 @@ fn evaluate(
         .as_ref()
         .and_then(|old| Some(error["median_px"].as_f64()? - old["median_px"].as_f64()?));
     Ok(
-        json!({"exif":exif,"size":[w,h],"result":found,"error":error,
+        json!({"exif":exif,"size":[w,h],"result":found,"candidate_headings_deg":headings,"error":error,
         "original_error":original,"delta_px":delta,"ridge_support":ridge}),
     )
 }

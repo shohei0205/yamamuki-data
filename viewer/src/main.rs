@@ -13,6 +13,7 @@ mod elevation_render;
 mod graphics_settings;
 mod lod_fade;
 mod map;
+mod map_zoom;
 mod markers;
 mod operation_recording;
 mod performance;
@@ -2556,7 +2557,7 @@ impl eframe::App for Viewer {
                     {
                         ui.hyperlink_to("地理院タイル（標高タイル）を加工して作成", elevation::SOURCE);
                     }
-                    if self.points.is_some() {
+                    if self.points.is_some() || self.photos.is_visible() {
                         ui.hyperlink_to(
                             "行政区域：国土数値情報（共同通信社加工）",
                             boundaries::SOURCE,
@@ -2608,6 +2609,7 @@ impl eframe::App for Viewer {
                     }
                 })
                 .inner;
+            self.photos.update_places(ctx, &self.boundaries, &self.client);
             let (selected, overlay) = selected;
             if let Some(mut overlay) = overlay {
                 if self.snapshot_frozen {
@@ -2872,7 +2874,7 @@ impl eframe::App for Viewer {
                             if overlay.view.editing {
                                 let terrain = self.terrain.as_ref().filter(|_| terrain_ready);
                                 let mut alignment = std::mem::take(&mut overlay.alignment);
-                                alignment.controls(ui, terrain, observer, overlay, &self.photo_history);
+                                alignment.controls(ui, terrain, observer, overlay, &mut self.photo_history);
                                 overlay.alignment = alignment;
                                 overlay.preview.controls(ui, &overlay.source, observer, terrain);
                             } else {
@@ -3309,6 +3311,18 @@ impl eframe::App for Viewer {
                         }
                     }
                 }
+                let zoom = self.view.zoom;
+                let tile_zoom = self.map_source.selected_tile_zoom(zoom, self.lod, &self.map_levels);
+                let zoom_text = if self.show_online_map && tile_zoom != zoom as u32 {
+                    format!("ズーム {zoom:.1} / タイル {tile_zoom}")
+                } else {
+                    format!("ズーム {zoom:.1}")
+                };
+                let zoom_panel = if self.observer.is_none() && self.photo_overlay.is_none() && !self.snapshot_frozen {
+                    map_zoom::show(ui, rect, &mut self.view, &zoom_text)
+                } else {
+                    None
+                };
                 painter.rect_filled(rect, 0., appearance::CANVAS);
                 let flat_water = (self.active_terrain().is_none() && self.separates_water()).then(|| {
                     egui::Painter::new(
@@ -3430,6 +3444,7 @@ impl eframe::App for Viewer {
                 let click_position = response.interact_pointer_pos().filter(|pos| {
                     visible.contains(*pos) && !self.snapshot_frozen && !moving_divider
                         && response.clicked()
+                        && !zoom_panel.is_some_and(|r| r.contains(*pos))
                         && !compass_rect.contains(*pos)
                         && !download_actions.is_some_and(|rect| rect.contains(*pos))
                         && !view_actions
@@ -3439,6 +3454,7 @@ impl eframe::App for Viewer {
                 let marker_pointer = click_position.or_else(|| {
                     pointer.filter(|pos| {
                         !dragging
+                            && !zoom_panel.is_some_and(|r| r.contains(*pos))
                             && !compass_rect.contains(*pos)
                             && !download_actions.is_some_and(|rect| rect.contains(*pos))
                             && !view_actions
@@ -3550,33 +3566,20 @@ impl eframe::App for Viewer {
                     egui::Stroke::new(1_f32, appearance::LINE),
                     egui::StrokeKind::Inside,
                 );
-                let zoom = painter.layout_no_wrap(
-                    {
-                        let zoom = self.view.zoom;
-                        let tile_zoom =
-                            self.map_source
-                                .selected_tile_zoom(zoom, self.lod, &self.map_levels);
-                        if self.show_online_map && tile_zoom != zoom as u32 {
-                            format!("Z {zoom:.1} / z{tile_zoom}")
-                        } else {
-                            format!("Z {zoom:.1}")
-                        }
-                    },
-                    egui::FontId::monospace(12.),
-                    appearance::INK,
+                let zoom_label = painter.layout_no_wrap(
+                    zoom_text, egui::FontId::proportional(12.), appearance::INK,
                 );
-                let position = rect.right_bottom() - zoom.size() - egui::vec2(17., 14.);
-                let badge = Rect::from_min_size(position, zoom.size()).expand2(egui::vec2(7., 4.));
-                painter.rect_filled(badge, 7, appearance::PAPER);
-                painter.rect_stroke(
-                    badge,
-                    7,
-                    egui::Stroke::new(1_f32, appearance::LINE),
-                    egui::StrokeKind::Inside,
-                );
-                let zoom_height = zoom.size().y;
-                let mut badge_offset = zoom_height + 16.;
-                painter.galley(position, zoom, appearance::INK);
+                let mut badge_offset = if let Some(panel) = zoom_panel {
+                    rect.bottom() - panel.top()
+                } else {
+                    let position = rect.right_bottom() - zoom_label.size() - egui::vec2(17., 14.);
+                    let badge = Rect::from_min_size(position, zoom_label.size()).expand2(egui::vec2(7., 4.));
+                    painter.rect_filled(badge, 7, appearance::PAPER);
+                    painter.rect_stroke(badge, 7, egui::Stroke::new(1_f32, appearance::LINE), egui::StrokeKind::Inside);
+                    painter.galley(position, zoom_label.clone(), appearance::INK);
+                    zoom_label.size().y + 16.
+                };
+                let zoom_height = zoom_label.size().y;
                 if !browsing && let Some(observer) = self.observer.as_mut() {
                     let height = observer.height();
                     let mut edited = height;
@@ -3679,7 +3682,8 @@ impl eframe::App for Viewer {
                                 .corner_radius(5)
                                 .inner_margin(6)
                                 .show(ui, |ui| {
-                                    ui.set_max_width((rect.width() * 0.75 - 22.).max(1.));
+                                    let width = zoom_panel.map_or(rect.width() * 0.75, |p| p.left() - rect.left() - 8.);
+                                    ui.set_max_width((width - 22.).max(1.));
                                     ui.add(egui::Label::new(line).truncate());
                                 });
                         })
@@ -4970,6 +4974,42 @@ mod tests {
         let projected = terrain.projection().screen(rect, world, height).unwrap();
         assert!(projected.distance(dragged) < 1., "{projected:?}, {dragged:?}");
         Ok(())
+    }
+
+    #[test]
+    fn map_preset_keeps_center_and_does_not_place_a_pin() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
+        viewer.show_online_map = false;
+        let mut app_frame = eframe::Frame::_new_kittest();
+        let mut time = 0.;
+        let mut frame = |viewer: &mut Viewer, events| {
+            time += 0.05;
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.))),
+                time: Some(time), events, ..Default::default()
+            }, |ctx| viewer.update(ctx, &mut app_frame))
+        };
+        for _ in 0..3 { frame(&mut viewer, vec![]); }
+        let output = frame(&mut viewer, vec![]);
+        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "10 km" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("ズームプリセット");
+        let original = viewer.view;
+        frame(&mut viewer, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(&mut viewer, vec![egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let latitude = points::unproject(original.center)[0].to_radians();
+        let span = 40_075_016.685_578_49 * latitude.cos() * f64::from(viewer.last_canvas_size[0]) / viewer.view.scale();
+        assert!((span - 10_000.).abs() < 1.);
+        assert_eq!(viewer.view.center, original.center);
+        assert!(viewer.view.orientation == original.orientation);
+        assert!(viewer.map_pin.is_none() && viewer.map_hit_job.is_none());
     }
 
     #[test]

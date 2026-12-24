@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub const KEY: &str = "photo_alignments_v1";
 pub const REVIEW_KEY: &str = "photo_reviews_v1";
-pub const ALGORITHM: &str = "ridge-3";
+pub const ALGORITHM: &str = "ridge-5";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Automatic {
@@ -59,17 +59,30 @@ impl History {
         }
         review
     }
+    pub fn manual_active(&self, path: &PathBuf, location: crate::photos::Location) -> bool {
+        self.reviews.get(path)
+            .filter(|r| r.location == location)
+            .and_then(|r| r.reference.as_ref())
+            .is_some_and(|r| self.get(path) == Some(&r.manual))
+    }
+
     pub fn automatic(
         &mut self,
         path: PathBuf,
         value: Calibration,
         location: crate::photos::Location,
     ) {
-        self.review(&path, location).latest = Some(Automatic {
+        self.save_result(&path, value, location);
+        if !self.manual_active(&path, location) {
+            self.current.insert(path, value);
+        }
+    }
+
+    fn save_result(&mut self, path: &PathBuf, value: Calibration, location: crate::photos::Location) {
+        self.review(path, location).latest = Some(Automatic {
             version: ALGORITHM.into(),
             value,
         });
-        self.current.insert(path, value);
     }
 }
 
@@ -164,6 +177,7 @@ enum Action {
     Cancel,
     Revert,
     RestoreManual,
+    UseAutomatic,
 }
 
 pub struct View {
@@ -265,6 +279,7 @@ impl View {
         terrain_ready: bool,
         can_revert: bool,
         can_restore_manual: bool,
+        can_use_auto: bool,
     ) -> Option<Action> {
         let mut action = None;
         self.terrain_ready = terrain_ready;
@@ -293,10 +308,18 @@ impl View {
                 action = Some(Action::Cancel);
             }
             if self.editing
+                && can_use_auto
+                && ui.button("自動結果を使う")
+                    .on_hover_text("最後に成功した自動結果に切り替えます。手動設定は残ります")
+                    .clicked()
+            {
+                action = Some(Action::UseAutomatic);
+            }
+            if self.editing
                 && can_revert
                 && ui
-                    .button("自動結果に戻す")
-                    .on_hover_text("手直しを取り消し、直前の自動調整の結果に戻します")
+                    .button("手直しを取り消す")
+                    .on_hover_text("手動設定を削除し、手直し前の自動結果に戻します")
                     .clicked()
             {
                 action = Some(Action::Revert);
@@ -548,6 +571,14 @@ impl Overlay {
             .then_some(auto)
     }
 
+    fn latest_auto(&self, history: &History) -> Option<Calibration> {
+        let auto = history.reviews.get(&self.source)?.latest.as_ref()?.value;
+        (history.manual_active(&self.source, self.location)
+            && auto.position(self.exif_coordinates) == Some(self.coordinates)
+            && history.get(&self.source) != Some(&auto))
+            .then_some(auto)
+    }
+
     fn previous_manual(&self, history: &History) -> Option<Calibration> {
         let review = history.reviews.get(&self.source)?;
         let manual = review.reference.as_ref()?.manual;
@@ -584,9 +615,10 @@ impl Overlay {
     ) {
         let previous = self.previous_auto(history);
         let manual = self.previous_manual(history);
+        let latest = self.latest_auto(history);
         match self
             .view
-            .controls(ui, &mut self.names, terrain_ready, previous.is_some(), manual.is_some())
+            .controls(ui, &mut self.names, terrain_ready, previous.is_some(), manual.is_some(), latest.is_some())
         {
             Some(Action::Start) => self.start_edit(eye, history),
             Some(Action::Finish) => {
@@ -594,6 +626,11 @@ impl Overlay {
                 self.view.session = None;
             }
             Some(Action::Cancel) => self.cancel_edit(eye, history),
+            Some(Action::UseAutomatic) => {
+                if let Some(value) = latest {
+                    self.apply_saved(eye, history, value);
+                }
+            }
             Some(Action::RestoreManual) => {
                 if let Some(value) = manual {
                     self.apply_saved(eye, history, value);
@@ -654,7 +691,9 @@ impl Overlay {
                 ..applied
             };
             if automatic {
-                history.automatic(self.source.clone(), saved, self.location);
+                // 候補ボタンで明示的に選んだ場合は手動設定を残して表示を切り替える。
+                history.save_result(&self.source, saved, self.location);
+                history.insert(self.source.clone(), saved);
             } else {
                 if let Some(old) = self.view.before_current {
                     history.insert(self.source.clone(), old);
@@ -671,12 +710,16 @@ impl Overlay {
         }
         let aligned = self.view.editing && self.view.last != Some(value);
         if aligned {
+            // 再照合後も手動のまま編集した場合、未採用の自動結果を手直し元にしない。
+            let continuing = history.manual_active(&self.source, self.location);
             let review = history.review(&self.source, self.location);
+            let original = if continuing {
+                review.reference.as_ref().and_then(|r| r.original.clone())
+            } else {
+                review.latest.clone()
+            };
             review.reference = Some(Reference {
-                original: review
-                    .latest
-                    .clone()
-                    .filter(|a| a.value.coordinates == value.coordinates),
+                original: original.filter(|a| a.value.coordinates == value.coordinates),
                 manual: Calibration {
                     aligned: true,
                     ..value
@@ -718,6 +761,7 @@ mod tests {
         photo.applied_candidate(eye, true);
         photo.remember(eye, &mut history);
         assert!(photo.previous_manual(&history) == Some(manual));
+        photo.apply_saved(eye, &mut history, manual);
         let retry = Calibration {
             yaw: 2., pitch: 0., roll: 0., fov: 0.6, offset: [0.; 2], height: 600., ..manual
         };
@@ -726,6 +770,12 @@ mod tests {
         saved.reviews = ron::from_str(&ron::to_string(&history.reviews)?)?;
         let mut reopened = crate::photos::test_overlay(&ctx, world);
         reopened.restore(eye, &saved);
+        reopened.start_edit(eye, &saved);
+        assert!(saved[&path] == manual);
+        assert!(reopened.latest_auto(&saved) == Some(retry));
+        reopened.apply_saved(eye, &mut saved, retry);
+        reopened.remember(eye, &mut saved);
+        assert!(saved[&path] == retry && reopened.latest_auto(&saved).is_none());
         reopened.start_edit(eye, &saved);
         let previous = reopened.previous_manual(&saved).unwrap();
         reopened.apply_saved(eye, &mut saved, previous);
@@ -942,7 +992,7 @@ mod tests {
                 let output = ctx.run(Default::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let mut names = true;
-                        view.controls(ui, &mut names, true, false, false);
+                        view.controls(ui, &mut names, true, false, false, false);
                     });
                 });
                 assert!(output.shapes.iter().any(
@@ -967,7 +1017,7 @@ mod tests {
         assert_eq!(view.blend.opacity, Some(27));
         let _ = egui::Context::default().run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                view.controls(ui, &mut true, true, false, false);
+                view.controls(ui, &mut true, true, false, false, false);
             });
         });
         assert_eq!(view.opacity(), 27);

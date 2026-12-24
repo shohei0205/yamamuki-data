@@ -132,13 +132,49 @@ impl Alignment {
         };
     }
 
+    fn receive(
+        &mut self,
+        list: Vec<Pose>,
+        observer: &mut Observer,
+        overlay: &mut photos::Overlay,
+        history: &mut crate::photo_view::History,
+    ) {
+        self.candidates = list;
+        if history.manual_active(&overlay.source, overlay.location) {
+            let best = self.candidates[0];
+            let current = history[&overlay.source];
+            let value = crate::photo_view::Calibration {
+                offset: best.offset,
+                height: best.height,
+                yaw: -best.camera.heading,
+                pitch: best.camera.pitch,
+                fov: best.camera.fov,
+                roll: -best.camera.roll.to_degrees() as f32,
+                ..current
+            };
+            history.automatic(overlay.source.clone(), value, overlay.location);
+            self.message = if current == value {
+                "自動結果は手動設定と同じです。"
+            } else {
+                "手動設定を表示中です。「自動結果を使う」か候補を選んでください。"
+            }.into();
+        } else if self
+            .before
+            .is_some_and(|p| p.camera == Camera::read(observer, overlay.roll))
+        {
+            self.apply(Some(0), observer, overlay);
+        } else {
+            self.message = "稜線を見比べて候補を選んでください。".into();
+        }
+    }
+
     pub fn controls(
         &mut self,
         ui: &mut egui::Ui,
         terrain: Option<&TerrainView>,
         observer: &mut Observer,
         overlay: &mut photos::Overlay,
-        history: &crate::photo_view::History,
+        history: &mut crate::photo_view::History,
     ) {
         let eye = (observer.world, observer.height());
         if self.eye.is_some_and(|old| old != eye) || terrain.is_none() {
@@ -150,15 +186,7 @@ impl Alignment {
                     self.job = None;
                     match result {
                         Ok(list) => {
-                            self.candidates = list;
-                            if self
-                                .before
-                                .is_some_and(|p| p.camera == Camera::read(observer, overlay.roll))
-                            {
-                                self.apply(Some(0), observer, overlay);
-                            } else {
-                                self.message = "稜線を見比べて候補を選んでください。".into();
-                            }
+                            self.receive(list, observer, overlay, history);
                         }
                         Err(e) => self.message = e.to_string(),
                     }
@@ -210,6 +238,7 @@ impl Alignment {
                     height: eye.1,
                     error: 0.,
                     peak_loss: 0.,
+                    detail: 0.,
                 };
                 let path = overlay.source.clone();
                 let photo = overlay.preview.photo.clone();
@@ -283,6 +312,14 @@ impl BatchPhoto {
         terrain: &mut yamamuki_terrain_view::PhotoTerrain,
         stop: &AtomicBool,
     ) -> Result<crate::photo_view::Calibration> {
+        Ok(self.align_candidates(terrain, stop)?[0])
+    }
+
+    fn align_candidates(
+        &self,
+        terrain: &mut yamamuki_terrain_view::PhotoTerrain,
+        stop: &AtomicBool,
+    ) -> Result<Vec<crate::photo_view::Calibration>> {
         let photo = preview::Photo::default();
         let trace = photo.extract(&self.path)?;
         ensure!(trace.enough(), "照合できる稜線が足りません");
@@ -307,6 +344,7 @@ impl BatchPhoto {
             offset: [0.; 2],
             error: 0.,
             peak_loss: 0.,
+            detail: 0.,
         };
         let poses = match_photo(
             trace,
@@ -317,10 +355,8 @@ impl BatchPhoto {
             (self.heading, fov),
             &|| stop.load(Ordering::Relaxed),
         )?;
-        let best = poses
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("照合候補がありません"))?;
-        Ok(crate::photo_view::Calibration {
+        ensure!(!poses.is_empty(), "照合候補がありません");
+        Ok(poses.into_iter().map(|best| crate::photo_view::Calibration {
             coordinates: self.coordinates,
             exif: self.exif,
             offset: best.offset,
@@ -330,8 +366,32 @@ impl BatchPhoto {
             fov: best.camera.fov,
             roll: -best.camera.roll.to_degrees() as f32,
             aligned: true,
-        })
+        }).collect())
     }
+}
+
+// 高さがたまたま近いだけの別の山並みを区別する。写真の高さの 0.1% を
+// 目安に、両端の位置とその間の高低差がそろっている区間を数える。
+fn detail_support(points: &[[f64; 2]], line: &[f64], c: Camera) -> f64 {
+    let scale = 2. * (c.fov / 2.).tan();
+    let residuals: Vec<_> = points.iter().map(|&p| {
+        let (a, el) = c.ray(p);
+        (sample(line, a) - el) / scale
+    }).collect();
+    let weight = |r: f64| 1. / (1. + (r / 0.001).powi(2));
+    let mut sum = 0.;
+    let mut count = 0;
+    for step in [points.len() / 64, points.len() / 24] {
+        if step == 0 { continue; }
+        for i in step..points.len() {
+            let (a, b) = (residuals[i - step], residuals[i]);
+            count += 1;
+            if a.is_finite() && b.is_finite() {
+                sum += (weight(a) * weight(b) * weight(a - b)).cbrt();
+            }
+        }
+    }
+    sum / count.max(1) as f64
 }
 
 fn ground_start(height: f64, ground: Option<f64>, range: Range) -> Option<f64> {
@@ -428,7 +488,6 @@ fn match_photo(
     let evidence = Evidence {
         photo: &trace.inner,
         terrain: &layers,
-        pixel_horizontal: trace.pixel.then(|| trace.aspect() > 1.),
         heading: hints.0,
         fov: hints.1,
     };
@@ -467,6 +526,7 @@ fn match_photo(
                     height,
                     error,
                     peak_loss: peak_score(points, &sky, camera),
+                    detail: detail_support(points, &sky, camera),
                     ..before
                 });
                 ensure!(!cancelled(), "照合を中止しました");
@@ -478,6 +538,7 @@ fn match_photo(
                         camera,
                         error,
                         peak_loss,
+                        detail: detail_support(points, &line, camera),
                         ..before
                     });
                 }
@@ -507,6 +568,7 @@ fn match_photo(
             camera,
             error,
             peak_loss: peak_score(points, &line, camera),
+            detail: detail_support(points, &line, camera),
             ..before
         };
         starts.push(start);
@@ -541,7 +603,7 @@ fn match_photo(
     if let Some((_, candidate)) = ridge {
         let index = usize::from(poses.first().is_some_and(|p| {
             p.peak_loss <= 0.60
-                || (evidence.pixel_horizontal.is_some()
+                || (evidence.heading.is_some()
                     && evidence.prior(candidate.camera) > evidence.prior(p.camera) + 0.004)
         }));
         poses.insert(index, candidate);
@@ -552,8 +614,49 @@ fn match_photo(
             && (a.camera.fov - b.camera.fov).abs() < 0.01
             && (a.height - b.height).abs() < 2.
     });
-    poses.truncate(3);
+    keep_directions(&mut poses, evidence.heading, |p| p.camera);
+    // 細部まで連続して重なる区間が多いときだけ、別方向の候補を繰り上げる。
+    if let Some(top) = poses.first() {
+        let score = |p: &Pose| rank(p) - 0.08 * p.detail;
+        if let Some((i, _)) = poses.iter().enumerate()
+            .filter(|(_, p)| p.detail >= 0.35 && p.detail > top.detail + 0.04
+                && (p.camera.heading - top.camera.heading).cos() < 0.9
+                && score(p) < score(top))
+            .min_by(|a, b| score(a.1).total_cmp(&score(b.1)))
+        {
+            poses[..=i].rotate_right(1);
+        }
+    }
     Ok(poses)
+}
+
+fn quadrant(heading: f64, base: f64) -> usize {
+    ((heading - base) / (TAU / 4.) + 0.5).floor().rem_euclid(4.) as usize
+}
+
+// 得点順の先頭を保ち、異なる向きの候補を先に残す。空いた枠は次点で埋める。
+fn keep_directions<T>(items: &mut Vec<T>, base: Option<f64>, camera: impl Fn(&T) -> Camera) {
+    let Some(base) = base else {
+        items.truncate(3);
+        return;
+    };
+    let mut seen = [false; 4];
+    let mut rest = Vec::new();
+    let mut best = Vec::new();
+    for item in items.drain(..) {
+        let index = quadrant(camera(&item).heading, base);
+        if !seen[index] {
+            seen[index] = true;
+            best.push(item);
+            if best.len() == 4 {
+                break;
+            }
+        } else if rest.len() < 3 {
+            rest.push(item);
+        }
+    }
+    best.extend(rest.into_iter().take(4 - best.len()));
+    *items = best;
 }
 
 #[derive(Default)]
@@ -561,38 +664,28 @@ struct Evidence<'a> {
     photo: &'a [detect::Line],
     terrain: &'a [Vec<f64>],
     heading: Option<f64>,
-    pixel_horizontal: Option<bool>,
     fov: Option<f64>,
 }
 
 impl Evidence<'_> {
     // 方角と焦点距離には誤差があるので、探索の範囲は狭めない。
     fn prior(&self, c: Camera) -> f64 {
-        // 横向きの Pixel 写真では端末の上辺と撮影方向の差が約 90° になる場合がある。
-        // 磁気の乱れや持ち方の違いがあっても、全方位の照合候補は残す。
+        // 機種や縦横によらず、撮影方角から 90° ごとに同じ重みで評価する。
         let yaw = self.heading.map_or(0., |a| {
-            if let Some(horizontal) = self.pixel_horizontal {
-                let delta = a - c.heading;
-                let similarity = if horizontal {
-                    (delta + TAU / 4.).cos()
-                } else {
-                    // 縦位置では端末の上下が逆の候補も残す。
-                    delta.cos().abs()
-                };
-                let scale = if c.panorama_aspect > 0. { 0.45 } else { 0.35 };
-                0.014 * ((1. - similarity) / (scale * scale)).min(1.)
-            } else if c.panorama_aspect > 0. {
-                0.
-            } else {
-                ((1. - (a - c.heading).cos()) * 0.003).min(0.0015)
-            }
+            let (sin, cos) = (a - c.heading).sin_cos();
+            let similarity = sin.abs().max(cos.abs());
+            let scale = if c.panorama_aspect > 0. { 0.45 } else { 0.35 };
+            // 小さな磁気の乱れには寛容にし、どの向きからも遠い候補は慎重に選ぶ。
+            0.014 * ((1. - similarity) / (scale * scale)).min(1.).powi(2)
         });
         let zoom = self
             .fov
             .map_or(0., |a| ((a / c.fov).ln().abs() * 0.009).min(0.016));
-        let tilt = if self.pixel_horizontal.is_some() {
+        let tilt = if self.heading.is_some() {
             (c.roll.abs() * 0.05).min(0.007)
-        } else { 0. };
+        } else {
+            0.
+        };
         yaw + zoom + tilt
     }
 
@@ -785,17 +878,14 @@ fn fit(points: &[[f64; 2]], line: &[f64], mut camera: Camera, iterations: usize)
 // 片側の木などに引っ張られて地形が傾く場合に備え、水平のまま上下を合わせる。
 // 各点が示す上下のずれの中央値を使い、仰角の変化に伴う方角のずれも再計算する。
 fn level_seeds(coarse: &[[f64; 2]], line: &[f64], evidence: &Evidence<'_>) -> Vec<Camera> {
-    let (Some(horizontal), Some(a), Some(fov)) =
-        (evidence.pixel_horizontal, evidence.heading, evidence.fov)
-    else {
+    let (Some(a), Some(fov)) = (evidence.heading, evidence.fov) else {
         return Vec::new();
     };
     let mut level = Vec::new();
     let min = crate::OBSERVER_MIN_FOV_DEGREES.to_radians();
     let max = max_fov(0.);
     let mut offsets = Vec::with_capacity(coarse.len());
-    let axes: &[f64] = if horizontal { &[TAU / 4.] } else { &[0., TAU / 2.] };
-    for &axis in axes {
+    for axis in [0., TAU / 4., -TAU / 4., TAU / 2.] {
         for degrees in -30..=30 {
             for scale in [0.9, 1., 1.1] {
                 let mut c = Camera {
@@ -875,7 +965,9 @@ fn search(
         .chain([initial.fov.clamp(min, max), max])
         .chain(evidence.fov.map(|a| a.clamp(min, max)))
     {
+        // 90° ずつずらしたときも同じ刻みで候補を比較できるようにする。
         let count = (TAU / (fov / 36.)).ceil().clamp(360., 2400.) as usize;
+        let count = if evidence.heading.is_some() { count.next_multiple_of(4) } else { count };
         for i in 0..count {
             let heading = initial.heading + TAU * i as f64 / count as f64;
             let (score, camera) = fit(
@@ -901,13 +993,25 @@ fn search(
         "地形の読み込みを待つか、撮影地点の周辺を含む地形を開いてください"
     );
     seeds.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // 方角情報が誤っていても、稜線だけで上位に来た候補を精密照合する。
-    if evidence.pixel_horizontal.is_some() {
-        let split = seeds.len().min(40);
-        seeds[split..].sort_by(|a, b| a.2.total_cmp(&b.2));
+    // 一方向の候補だけで精密照合の枠が埋まらないようにする。
+    // 残りの枠には、方角が誤っていても稜線だけで上位に来る候補を入れる。
+    let mut selected = Vec::new();
+    if let Some(a) = evidence.heading {
+        let mut counts = [0; 4];
+        seeds.retain(|&(_, c, _)| {
+            let count = &mut counts[quadrant(c.heading, a)];
+            if *count >= 10 {
+                return true;
+            }
+            *count += 1;
+            selected.push(c);
+            false
+        });
+        seeds.sort_by(|a, b| a.2.total_cmp(&b.2));
     }
+    selected.extend(seeds.into_iter().take(60 - selected.len()).map(|s| s.1));
     let mut refined = Vec::new();
-    for (_, seed, _) in seeds.into_iter().take(60) {
+    for seed in selected {
         let best = position::refine_camera(
             points,
             line,
@@ -933,7 +1037,7 @@ fn search(
     for (rank, camera) in refined {
         let score = rank - evidence.prior(camera);
         // 起伏が小さくても方角と画角がそろい、稜線のずれが小さければ残す。
-        let supported = !reliable && evidence.pixel_horizontal.is_some()
+        let supported = !reliable
             && evidence.heading.is_some()
             && evidence.fov.is_some()
             && evidence.prior(camera) < 0.004
@@ -948,10 +1052,8 @@ fn search(
             continue;
         }
         result.push(camera);
-        if result.len() == 3 {
-            break;
-        }
     }
+    keep_directions(&mut result, evidence.heading, |c| *c);
     ensure!(
         !result.is_empty(),
         "一致する稜線が見つかりません。撮影地点と標高を確認してください"
@@ -976,6 +1078,7 @@ mod tests {
             height: obs.height(),
             error: 0.,
             peak_loss: 0.,
+            detail: 0.,
         };
         let corrected = Pose {
             camera: Camera {
@@ -987,6 +1090,7 @@ mod tests {
             height: 55.,
             error: 0.003,
             peak_loss: 0.,
+            detail: 0.,
         };
         let mut alignment = Alignment {
             before: Some(before),
@@ -1010,6 +1114,25 @@ mod tests {
         assert_eq!(obs.world, origin);
         assert_eq!(obs.height(), before.height);
         assert_eq!(Camera::read(obs, overlay.roll), before.camera);
+
+        // 手動設定があれば、照合完了だけでは視点も保存した表示値も変えない。
+        obs.yaw = 0.5;
+        overlay.remember(obs, &mut history);
+        let manual = history[&overlay.source];
+        overlay.begin_alignment(&history);
+        alignment.before = Some(Pose { camera: Camera::read(obs, overlay.roll), ..before });
+        alignment.receive(vec![corrected], obs, &mut overlay, &mut history);
+        overlay.remember(obs, &mut history);
+        assert_eq!(obs.yaw, 0.5);
+        assert_eq!(obs.world, origin);
+        assert!(history[&overlay.source] == manual);
+        let latest = history.reviews[&overlay.source].latest.as_ref().unwrap().value;
+        assert_eq!(latest.offset, corrected.offset);
+        assert_eq!(latest.height, corrected.height);
+        alignment.apply(Some(0), obs, &mut overlay);
+        overlay.remember(obs, &mut history);
+        assert!(history[&overlay.source] == latest);
+        assert!(history.reviews[&overlay.source].reference.as_ref().unwrap().manual == manual);
         Ok(())
     }
 
@@ -1041,12 +1164,23 @@ mod tests {
         let reference = reopened.reviews[&path].reference.as_ref().unwrap();
         assert_eq!(reference.manual.yaw, 1.2);
         assert_eq!(reference.original.as_ref().unwrap().value.yaw, 1.);
-        assert_eq!(reopened[&path].yaw, 1.3);
+        assert_eq!(reopened[&path].yaw, 1.2);
         assert_eq!(
             reopened.reviews[&path].latest.as_ref().unwrap().value.yaw,
             1.3
         );
         Ok(())
+    }
+
+    #[test]
+    fn detail_support_rewards_matching_slopes_and_ignores_missing_data() {
+        let camera = Camera { heading: 0., pitch: 0., fov: 1., roll: 0., panorama_aspect: 0. };
+        let points: Vec<_> = (-100..=100).map(|x| [x as f64 / 100., 0.]).collect();
+        let exact = vec![0.; 720];
+        let ripples: Vec<_> = (0..720).map(|i| 0.002 * (i as f64 * 0.5).sin()).collect();
+        assert!(detail_support(&points, &exact, camera) > 0.99);
+        assert!(detail_support(&points, &ripples, camera) < 0.65);
+        assert_eq!(detail_support(&points, &[f64::NAN; 720], camera), 0.);
     }
 
     #[test]
@@ -1177,7 +1311,6 @@ mod tests {
         let evidence = Evidence {
             heading: Some(270f64.to_radians()),
             fov: Some(1.),
-            pixel_horizontal: Some(true),
             ..Default::default()
         };
         let points: Vec<_> = (-20..=20)
@@ -1192,26 +1325,48 @@ mod tests {
     }
 
     #[test]
-    fn pixel_direction_hint_wraps_and_can_be_overridden() {
-        let landscape = Evidence {
-            heading: Some(270f64.to_radians()),
-            pixel_horizontal: Some(true),
+    fn keeps_best_match_for_each_direction_before_similar_alternatives() {
+        let mut cameras: Vec<_> = [359., 1., 2., 3., 92., 179., 269.]
+            .into_iter()
+            .map(|angle: f64| Camera {
+                heading: angle.to_radians(),
+                pitch: 0.,
+                roll: 0.,
+                fov: 1.,
+                panorama_aspect: 0.,
+            })
+            .collect();
+        let original = cameras.clone();
+        keep_directions(&mut cameras, Some(0.), |c| *c);
+        assert_eq!(cameras, [original[0], original[4], original[5], original[6]]);
+        let mut no_heading = original.clone();
+        keep_directions(&mut no_heading, None, |c| *c);
+        assert_eq!(no_heading, original[..3]);
+        let mut same = original[..4].to_vec();
+        keep_directions(&mut same, Some(0.), |c| *c);
+        assert_eq!(same, original[..4]);
+    }
+
+    #[test]
+    fn four_heading_hints_have_equal_weight_across_north() {
+        let evidence = Evidence {
+            heading: Some(358f64.to_radians()),
             ..Default::default()
         };
-        let north = Camera {
-            panorama_aspect: 0.,
-            heading: 0.,
-            pitch: 0.,
-            roll: 0.,
-            fov: 1.,
-        };
-        let east = Camera { heading: TAU / 4., ..north };
-        let west = Camera { heading: -TAU / 4., ..north };
-        assert!(landscape.prior(north) < landscape.prior(west));
-        assert!(landscape.prior(west) < 0.016 + landscape.prior(north));
-        let portrait = Evidence { pixel_horizontal: Some(false), ..landscape };
-        assert!(portrait.prior(east) < portrait.prior(north));
-        assert!(portrait.prior(west) < portrait.prior(north));
+        for aspect in [0., 4.] {
+            let score = |degrees: f64| evidence.prior(Camera {
+                panorama_aspect: aspect,
+                heading: degrees.to_radians(),
+                pitch: 0.,
+                roll: 0.,
+                fov: 1.,
+            });
+            for angle in [-2., 88., 178., 268.] {
+                assert!(score(angle) < 1e-12);
+                assert!((score(angle + 6.) - score(4.)).abs() < 1e-12);
+                assert!(score(angle + 6.) < score(angle + 45.));
+            }
+        }
     }
 
     #[test]
@@ -1313,6 +1468,18 @@ mod tests {
         assert!((best.fov - truth.fov).abs() < 0.015, "{best:?}");
         assert!((best.pitch - truth.pitch).abs() < 0.015, "{best:?}");
         assert!((best.roll - truth.roll).abs() < 0.02, "{best:?}");
+        // Exif の方角がどの向きにずれても、同じ稜線を見つけられることを確かめる。
+        for offset in [0., TAU / 4., -TAU / 4., TAU / 2.] {
+            let heading = truth.heading + offset + 0.03;
+            let evidence = Evidence {
+                heading: Some(heading),
+                fov: Some(truth.fov),
+                ..Default::default()
+            };
+            let best = search(&points, &line, Camera { heading, ..initial }, &evidence)?[0];
+            assert!((best.heading - truth.heading).cos() > 0.99995, "{offset}: {best:?}");
+            assert!((best.pitch - truth.pitch).abs() < 0.015, "{offset}: {best:?}");
+        }
         // 別の標高で見つけた方角を出発点にして、上下・回転・画角も合わせ直す。
         let seed = Camera {
             panorama_aspect: 0.,

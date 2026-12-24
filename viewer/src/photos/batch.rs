@@ -271,7 +271,7 @@ impl Batch {
                 self.start(ui.ctx().clone(), inputs, terrain.photo_reader());
             }
             if aligned > 0 {
-                ui.label(format!("調整済み {aligned} 枚は成功時に上書き"));
+                ui.label(format!("調整済み {aligned} 枚のうち手動設定は保持"));
             }
         });
         if !self.message.is_empty() {
@@ -314,8 +314,13 @@ impl Batch {
         let response = ui.add(egui::Label::new(text).selectable(false));
         if let Some(reason) = error {
             response.on_hover_text(reason);
-        } else if reference.is_some() {
-            response.on_hover_text("手動調整の結果を評価用に保存しています");
+        } else if let Some(reference) = reference {
+            let text = if history.reviews[path].latest.as_ref().is_some_and(|a| a.value != reference.manual) {
+                "位置合わせで手動設定と自動結果を切り替えられます"
+            } else {
+                "手動設定を保存しています"
+            };
+            response.on_hover_text(text);
         }
     }
 }
@@ -486,6 +491,30 @@ mod tests {
         assert!(history[Path::new("a.jpg")] == old);
         assert!(history[Path::new("b.jpg")] == value());
         assert_eq!(batch.targets(&photos, &history).len(), 2);
+    }
+
+    #[test]
+    fn successful_batch_keeps_manual_display_and_saves_latest_result() {
+        let (tx, rx) = mpsc::channel();
+        let path = PathBuf::from("manual.jpg");
+        let mut history = History::default();
+        let manual = Calibration { yaw: 1.5, ..value() };
+        history.insert(path.clone(), manual);
+        history.reviews.entry(path.clone()).or_default().reference =
+            Some(crate::photo_view::Reference { original: None, manual });
+        let mut batch = Batch::default();
+        batch.job = Some(Job {
+            stop: Default::default(),
+            rx,
+            remaining: VecDeque::from([path.clone()]),
+            total: 1,
+            success: 0,
+        });
+        tx.send(Event::Result(Ok(value()))).unwrap();
+        tx.send(Event::Finished).unwrap();
+        batch.poll(&mut history, &[]);
+        assert!(history[&path] == manual);
+        assert!(history.reviews[&path].latest.as_ref().unwrap().value == value());
     }
 
     #[test]

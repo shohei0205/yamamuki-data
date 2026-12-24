@@ -27,6 +27,7 @@ pub(super) struct Pose {
     // 稜線のずれを画像の高さに対する割合で表す。正解確率ではない。
     pub error: f64,
     pub peak_loss: f64,
+    pub detail: f64,
 }
 
 pub(super) struct Terrain<'a> {
@@ -252,6 +253,7 @@ fn height_fit(
         error,
         camera,
         peak_loss: super::peak_score(photo, sky, camera),
+        detail: super::detail_support(photo, sky, camera),
         ..start
     }
 }
@@ -386,6 +388,7 @@ impl Terrain<'_> {
         ];
         if cost(candidate.error, delta) < start.error - (start.error * 0.15).max(0.0007) {
             candidate.peak_loss = super::peak_score(photo, &exact, candidate.camera);
+            candidate.detail = super::detail_support(photo, &exact, candidate.camera);
             candidate
         } else {
             start
@@ -417,6 +420,7 @@ mod tests {
             height: 500.,
             error: 0.007,
             peak_loss: 0.,
+            detail: 0.,
         };
         let make = |z: i32| {
             let layers = (0..720)
@@ -488,6 +492,7 @@ mod tests {
             height: 800.,
             error,
             peak_loss: 0.,
+            detail: 0.,
         };
         let best = explore(
             &photo,
