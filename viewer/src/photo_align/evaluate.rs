@@ -75,6 +75,21 @@ fn group([lat, lon]: [f64; 2]) -> &'static str {
     }
 }
 
+// 手動値との距離とは別に、写真から検出した点のうち地形と重なる割合を測る。
+// 地形が欠けた方向も分母に残す。木や雲などの誤検出が含まれるため正解率ではない。
+fn ridge_support(points: &[[f64; 2]], sky: &[f64], c: Camera, rect: Rect) -> Option<f64> {
+    if points.is_empty() || sky.is_empty() {
+        return None;
+    }
+    let close = points.iter().filter(|&&p| {
+        let (angle, _) = c.ray(p);
+        let pos = rect.center() + vec2(p[0] as f32, -p[1] as f32) * (rect.height() / 2.);
+        preview::project(c, rect, angle, super::sample(sky, angle))
+            .is_some_and(|q| q.distance(pos) <= 0.015 * rect.height())
+    }).count();
+    Some(close as f64 / points.len() as f64)
+}
+
 fn evaluate(
     path: &Path,
     r: &Reference,
@@ -96,6 +111,14 @@ fn evaluate(
     )?;
     let (sky, distance, _) = data.layers_at(world, m.height);
     let score = |c| metrics(m, c, rect, &sky, &distance, if exif.panorama { w as f64 / h as f64 } else { 0. });
+    let photo = preview::Photo::default();
+    let trace = photo.extract(path)?;
+    let aspect = if exif.panorama { trace.aspect() } else { 0. };
+    let support = |c, line: &[f64]| ridge_support(&trace.points, line, camera(c, aspect), rect);
+    let [lat, lon] = found.coordinates;
+    let auto_world = crate::photos::adjusted_world(crate::points::project(lat, lon), found.offset);
+    let (auto_sky, _, _) = data.layers_at(auto_world, found.height);
+    let ridge = json!({"auto":support(found, &auto_sky), "manual":support(m, &sky)});
     let error = score(found);
     let original = r.original.as_ref().map(|o| score(o.value));
     let delta = original
@@ -103,7 +126,7 @@ fn evaluate(
         .and_then(|old| Some(error["median_px"].as_f64()? - old["median_px"].as_f64()?));
     Ok(
         json!({"exif":exif,"size":[w,h],"result":found,"error":error,
-        "original_error":original,"delta_px":delta}),
+        "original_error":original,"delta_px":delta,"ridge_support":ridge}),
     )
 }
 
@@ -200,6 +223,16 @@ pub fn run(args: Vec<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ridge_support_measures_detected_points_without_a_manual_reference() {
+        let c = Camera { heading: 0., pitch: 0., roll: 0., fov: 1., panorama_aspect: 0. };
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600., 400.));
+        let points = [[0., 0.], [0.2, 0.4]];
+        assert_eq!(ridge_support(&points, &[0.; 360], c, rect), Some(0.5));
+        assert_eq!(ridge_support(&points, &[f64::NAN; 360], c, rect), Some(0.));
+        assert_eq!(ridge_support(&[], &[0.; 360], c, rect), None);
+    }
 
     #[test]
     fn automatically_selects_manual_references_but_not_unverified_legacy_values() -> Result<()> {

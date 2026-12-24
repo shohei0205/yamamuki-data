@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub const KEY: &str = "photo_alignments_v1";
 pub const REVIEW_KEY: &str = "photo_reviews_v1";
-pub const ALGORITHM: &str = "ridge-2";
+pub const ALGORITHM: &str = "ridge-3";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Automatic {
@@ -163,6 +163,7 @@ enum Action {
     Finish,
     Cancel,
     Revert,
+    RestoreManual,
 }
 
 pub struct View {
@@ -263,6 +264,7 @@ impl View {
         names: &mut bool,
         terrain_ready: bool,
         can_revert: bool,
+        can_restore_manual: bool,
     ) -> Option<Action> {
         let mut action = None;
         self.terrain_ready = terrain_ready;
@@ -298,6 +300,14 @@ impl View {
                     .clicked()
             {
                 action = Some(Action::Revert);
+            }
+            if self.editing
+                && can_restore_manual
+                && ui.button("前回の手動調整に戻す")
+                    .on_hover_text("この写真で最後に手動調整した撮影地点、標高、向き、画角に戻します")
+                    .clicked()
+            {
+                action = Some(Action::RestoreManual);
             }
             ui.checkbox(names, "山名を表示");
             if terrain_ready {
@@ -538,11 +548,28 @@ impl Overlay {
             .then_some(auto)
     }
 
+    fn previous_manual(&self, history: &History) -> Option<Calibration> {
+        let review = history.reviews.get(&self.source)?;
+        let manual = review.reference.as_ref()?.manual;
+        let latest = review.latest.as_ref()?.value;
+        (review.location == self.location
+            && manual.position(self.exif_coordinates) == Some(self.coordinates)
+            && latest.coordinates == self.coordinates
+            && history.get(&self.source) == Some(&latest)
+            && manual != latest)
+            .then_some(manual)
+    }
+
     fn revert_manual(&mut self, eye: &mut Observer, history: &mut History, auto: Calibration) {
-        self.alignment = Default::default();
         let review = history.reviews.get_mut(&self.source).unwrap();
         review.latest = review.reference.take().and_then(|r| r.original);
-        history.insert(self.source.clone(), auto);
+        self.apply_saved(eye, history, auto);
+    }
+
+    // 保存済みの値を選び直すだけなので、新しい手動調整として記録しない。
+    fn apply_saved(&mut self, eye: &mut Observer, history: &mut History, value: Calibration) {
+        self.alignment = Default::default();
+        history.insert(self.source.clone(), value);
         self.view.applied = None;
         self.view.last = None;
         self.restore(eye, history);
@@ -556,9 +583,10 @@ impl Overlay {
         terrain_ready: bool,
     ) {
         let previous = self.previous_auto(history);
+        let manual = self.previous_manual(history);
         match self
             .view
-            .controls(ui, &mut self.names, terrain_ready, previous.is_some())
+            .controls(ui, &mut self.names, terrain_ready, previous.is_some(), manual.is_some())
         {
             Some(Action::Start) => self.start_edit(eye, history),
             Some(Action::Finish) => {
@@ -566,6 +594,11 @@ impl Overlay {
                 self.view.session = None;
             }
             Some(Action::Cancel) => self.cancel_edit(eye, history),
+            Some(Action::RestoreManual) => {
+                if let Some(value) = manual {
+                    self.apply_saved(eye, history, value);
+                }
+            }
             Some(Action::Revert) => {
                 if let Some(auto) = previous {
                     self.revert_manual(eye, history, auto);
@@ -660,6 +693,54 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restores_last_manual_after_retries_and_restart() -> anyhow::Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = crate::Viewer::new(&ctx, crate::map::client()?, None);
+        let world = crate::points::project(35., 138.);
+        viewer.enter_observer_at(world, 0., true, None);
+        let eye = viewer.observer.as_mut().unwrap();
+        let mut photo = crate::photos::test_overlay(&ctx, world);
+        let path = photo.source.clone();
+        let mut history = History::default();
+        photo.restore(eye, &history);
+        photo.start_edit(eye, &history);
+        assert!(photo.previous_manual(&history).is_none());
+        photo.set_eye(eye, [21., -40.], 521.);
+        photo.roll = 3.;
+        eye.yaw = 0.3;
+        eye.pitch = 0.7;
+        eye.fov = 1.;
+        photo.remember(eye, &mut history);
+        let manual = history[&path];
+        photo.begin_alignment(&history);
+        eye.yaw = 1.;
+        photo.applied_candidate(eye, true);
+        photo.remember(eye, &mut history);
+        assert!(photo.previous_manual(&history) == Some(manual));
+        let retry = Calibration {
+            yaw: 2., pitch: 0., roll: 0., fov: 0.6, offset: [0.; 2], height: 600., ..manual
+        };
+        history.automatic(path.clone(), retry, photo.location);
+        let mut saved: History = ron::from_str(&ron::to_string(&history)?)?;
+        saved.reviews = ron::from_str(&ron::to_string(&history.reviews)?)?;
+        let mut reopened = crate::photos::test_overlay(&ctx, world);
+        reopened.restore(eye, &saved);
+        reopened.start_edit(eye, &saved);
+        let previous = reopened.previous_manual(&saved).unwrap();
+        reopened.apply_saved(eye, &mut saved, previous);
+        reopened.remember(eye, &mut saved);
+        assert!(saved[&path] == manual);
+        assert!(Calibration::read(&reopened, eye) == Calibration { aligned: false, ..manual });
+        assert!(reopened.previous_manual(&saved).is_none());
+        assert!(saved.reviews[&path].reference.as_ref().unwrap().original.is_none());
+        reopened.cancel_edit(eye, &mut saved);
+        assert!(saved[&path] == retry && reopened.previous_manual(&saved) == Some(manual));
+        reopened.coordinates[0] += 1.;
+        assert!(reopened.previous_manual(&saved).is_none());
+        Ok(())
+    }
+
     #[test]
     fn cancellation_restores_camera_and_reviews_and_can_undo_a_revert() -> anyhow::Result<()> {
         let ctx = egui::Context::default();
@@ -861,7 +942,7 @@ mod tests {
                 let output = ctx.run(Default::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let mut names = true;
-                        view.controls(ui, &mut names, true, false);
+                        view.controls(ui, &mut names, true, false, false);
                     });
                 });
                 assert!(output.shapes.iter().any(
@@ -886,7 +967,7 @@ mod tests {
         assert_eq!(view.blend.opacity, Some(27));
         let _ = egui::Context::default().run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                view.controls(ui, &mut true, true, false);
+                view.controls(ui, &mut true, true, false, false);
             });
         });
         assert_eq!(view.opacity(), 27);

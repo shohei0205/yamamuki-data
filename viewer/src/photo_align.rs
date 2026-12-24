@@ -428,6 +428,7 @@ fn match_photo(
     let evidence = Evidence {
         photo: &trace.inner,
         terrain: &layers,
+        pixel_horizontal: trace.pixel.then(|| trace.aspect() > 1.),
         heading: hints.0,
         fov: hints.1,
     };
@@ -538,7 +539,11 @@ fn match_photo(
     poses.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
     // 空との境界にある山頂がよく合うときは、その方角を優先する。
     if let Some((_, candidate)) = ridge {
-        let index = usize::from(poses.first().is_some_and(|p| p.peak_loss <= 0.60));
+        let index = usize::from(poses.first().is_some_and(|p| {
+            p.peak_loss <= 0.60
+                || (evidence.pixel_horizontal.is_some()
+                    && evidence.prior(candidate.camera) > evidence.prior(p.camera) + 0.004)
+        }));
         poses.insert(index, candidate);
     }
     poses.dedup_by(|a, b| {
@@ -556,22 +561,39 @@ struct Evidence<'a> {
     photo: &'a [detect::Line],
     terrain: &'a [Vec<f64>],
     heading: Option<f64>,
+    pixel_horizontal: Option<bool>,
     fov: Option<f64>,
 }
 
 impl Evidence<'_> {
     // 方角と焦点距離には誤差があるので、探索の範囲は狭めない。
     fn prior(&self, c: Camera) -> f64 {
-        // パノラマの撮影開始時の方角は、合成後の中央の方角とは限らない。
-        if c.panorama_aspect > 0. { return 0.; }
-        let yaw = self
-            .heading
-            // 磁気の乱れが大きいときも、地形に合う方角を候補に残す。
-            .map_or(0., |a| ((1. - (a - c.heading).cos()) * 0.003).min(0.0015));
+        // 横向きの Pixel 写真では端末の上辺と撮影方向の差が約 90° になる場合がある。
+        // 磁気の乱れや持ち方の違いがあっても、全方位の照合候補は残す。
+        let yaw = self.heading.map_or(0., |a| {
+            if let Some(horizontal) = self.pixel_horizontal {
+                let delta = a - c.heading;
+                let similarity = if horizontal {
+                    (delta + TAU / 4.).cos()
+                } else {
+                    // 縦位置では端末の上下が逆の候補も残す。
+                    delta.cos().abs()
+                };
+                let scale = if c.panorama_aspect > 0. { 0.45 } else { 0.35 };
+                0.014 * ((1. - similarity) / (scale * scale)).min(1.)
+            } else if c.panorama_aspect > 0. {
+                0.
+            } else {
+                ((1. - (a - c.heading).cos()) * 0.003).min(0.0015)
+            }
+        });
         let zoom = self
             .fov
             .map_or(0., |a| ((a / c.fov).ln().abs() * 0.009).min(0.016));
-        yaw + zoom
+        let tilt = if self.pixel_horizontal.is_some() {
+            (c.roll.abs() * 0.05).min(0.007)
+        } else { 0. };
+        yaw + zoom + tilt
     }
 
     // 手前の稜線は雲や木で途切れる。対応する地形がない点の影響には上限を設ける。
@@ -760,6 +782,56 @@ fn fit(points: &[[f64; 2]], line: &[f64], mut camera: Camera, iterations: usize)
     unreachable!()
 }
 
+// 片側の木などに引っ張られて地形が傾く場合に備え、水平のまま上下を合わせる。
+// 各点が示す上下のずれの中央値を使い、仰角の変化に伴う方角のずれも再計算する。
+fn level_seeds(coarse: &[[f64; 2]], line: &[f64], evidence: &Evidence<'_>) -> Vec<Camera> {
+    let (Some(horizontal), Some(a), Some(fov)) =
+        (evidence.pixel_horizontal, evidence.heading, evidence.fov)
+    else {
+        return Vec::new();
+    };
+    let mut level = Vec::new();
+    let min = crate::OBSERVER_MIN_FOV_DEGREES.to_radians();
+    let max = max_fov(0.);
+    let mut offsets = Vec::with_capacity(coarse.len());
+    let axes: &[f64] = if horizontal { &[TAU / 4.] } else { &[0., TAU / 2.] };
+    for &axis in axes {
+        for degrees in -30..=30 {
+            for scale in [0.9, 1., 1.1] {
+                let mut c = Camera {
+                    heading: a + axis + f64::from(degrees).to_radians(),
+                    fov: (fov * scale).clamp(min, max),
+                    pitch: 0.,
+                    roll: 0.,
+                    panorama_aspect: 0.,
+                };
+                for _ in 0..2 {
+                    offsets.clear();
+                    for &p in coarse {
+                        let (angle, el) = c.ray(p);
+                        let delta = el - sample(line, angle);
+                        if delta.is_finite() {
+                            offsets.push(delta);
+                        }
+                    }
+                    if offsets.is_empty() {
+                        break;
+                    }
+                    let mid = offsets.len() / 2;
+                    c.pitch = (c.pitch + *offsets.select_nth_unstable_by(mid, f64::total_cmp).1)
+                        .clamp(-1.45, 1.45);
+                }
+                let error = fit(coarse, line, c, 0).0;
+                if error.is_finite() {
+                    level.push((error + evidence.prior(c), c));
+                }
+            }
+        }
+    }
+    level.sort_by(|a, b| a.0.total_cmp(&b.0));
+    level.into_iter().take(12).map(|(_, camera)| camera).collect()
+}
+
 fn search(
     points: &[[f64; 2]],
     line: &[f64],
@@ -819,10 +891,8 @@ fn search(
                 2,
             );
             if score.is_finite() {
-                seeds.push((
-                    evidence.combined(score, camera, evidence.terrain, 32) + evidence.prior(camera),
-                    camera,
-                ));
+                let error = evidence.combined(score, camera, evidence.terrain, 32);
+                seeds.push((error + evidence.prior(camera), camera, error));
             }
         }
     }
@@ -831,8 +901,13 @@ fn search(
         "地形の読み込みを待つか、撮影地点の周辺を含む地形を開いてください"
     );
     seeds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // 方角情報が誤っていても、稜線だけで上位に来た候補を精密照合する。
+    if evidence.pixel_horizontal.is_some() {
+        let split = seeds.len().min(40);
+        seeds[split..].sort_by(|a, b| a.2.total_cmp(&b.2));
+    }
     let mut refined = Vec::new();
-    for (_, seed) in seeds.into_iter().take(60) {
+    for (_, seed, _) in seeds.into_iter().take(60) {
         let best = position::refine_camera(
             points,
             line,
@@ -842,11 +917,28 @@ fn search(
         let (error, camera) = evidence.refine(points, line, evidence.terrain, best.1);
         refined.push((error + evidence.prior(camera), camera));
     }
+    // 通常の照合で方角と傾きに無理のない候補があれば、山の形を優先する。
+    let reliable = refined.iter().any(|&(rank, c)| {
+        let prior = evidence.prior(c);
+        prior < 0.012 && c.roll.abs() < 0.10 && rank - prior <= (variation * 0.85).min(0.016)
+    });
+    if aspect == 0. && !reliable {
+        for seed in level_seeds(&coarse, line, evidence) {
+            let (error, camera) = evidence.refine(points, line, evidence.terrain, seed);
+            refined.push((error + evidence.prior(camera), camera));
+        }
+    }
     refined.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut result = Vec::<Camera>::new();
     for (rank, camera) in refined {
         let score = rank - evidence.prior(camera);
-        if !score.is_finite() || score > variation * 0.85 || score > 0.016 {
+        // 起伏が小さくても方角と画角がそろい、稜線のずれが小さければ残す。
+        let supported = !reliable && evidence.pixel_horizontal.is_some()
+            && evidence.heading.is_some()
+            && evidence.fov.is_some()
+            && evidence.prior(camera) < 0.004
+            && score < 0.012;
+        if !score.is_finite() || score > 0.016 || (!supported && score > variation * 0.85) {
             continue;
         }
         if result.iter().any(|c| {
@@ -1078,6 +1170,48 @@ mod tests {
         };
         assert!(evidence.prior(recorded) < evidence.prior(north));
         assert!(0.003 + evidence.prior(north) < 0.005 + evidence.prior(recorded));
+    }
+
+    #[test]
+    fn level_fit_ignores_obstructions_on_one_side() {
+        let evidence = Evidence {
+            heading: Some(270f64.to_radians()),
+            fov: Some(1.),
+            pixel_horizontal: Some(true),
+            ..Default::default()
+        };
+        let points: Vec<_> = (-20..=20)
+            .map(|i| [i as f64 / 20., if i < -10 { 0.7 } else { 0.2 }])
+            .collect();
+        let line = vec![0.; 360];
+        let best = level_seeds(&points, &line, &evidence)[0];
+        assert!((best.pitch - (0.2 * 0.5f64.tan()).atan()).abs() < 0.005);
+        assert_eq!(best.roll, 0.);
+        assert!(level_seeds(&points, &line, &Evidence::default()).is_empty());
+        assert!(level_seeds(&points, &[f64::NAN; 360], &evidence).is_empty());
+    }
+
+    #[test]
+    fn pixel_direction_hint_wraps_and_can_be_overridden() {
+        let landscape = Evidence {
+            heading: Some(270f64.to_radians()),
+            pixel_horizontal: Some(true),
+            ..Default::default()
+        };
+        let north = Camera {
+            panorama_aspect: 0.,
+            heading: 0.,
+            pitch: 0.,
+            roll: 0.,
+            fov: 1.,
+        };
+        let east = Camera { heading: TAU / 4., ..north };
+        let west = Camera { heading: -TAU / 4., ..north };
+        assert!(landscape.prior(north) < landscape.prior(west));
+        assert!(landscape.prior(west) < 0.016 + landscape.prior(north));
+        let portrait = Evidence { pixel_horizontal: Some(false), ..landscape };
+        assert!(portrait.prior(east) < portrait.prior(north));
+        assert!(portrait.prior(west) < portrait.prior(north));
     }
 
     #[test]
