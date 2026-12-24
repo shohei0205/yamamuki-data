@@ -3038,7 +3038,7 @@ impl TerrainView {
             .map(|k| k.0)
             .collect::<std::collections::BTreeSet<_>>();
         egui::ComboBox::from_id_salt("terrain-layer-lod")
-            .width(ui.available_width().min(106.))
+            .width(ui.available_width())
             .truncate()
             .selected_text(label)
             .show_ui(ui, |ui| {

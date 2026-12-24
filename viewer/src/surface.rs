@@ -2,12 +2,13 @@
 
 pub fn layer_name<'a>(id: &'a str, role: &str) -> Option<&'a str> {
     match (id, role) {
+        ("photo", "rgb") => Some("写真"),
         ("forest", "mask") => Some("森林"),
         ("water", "mask") => Some("水域"),
         ("hillshade", "hillshade") => Some("陰影"),
         ("elevation", "elevation") => Some("標高"),
         // 予約IDとroleが食い違う行と、旧版の補助レイヤーは読み飛ばす。
-        ("forest" | "water" | "hillshade" | "elevation", _) | (_, "coverage") => None,
+        ("photo" | "forest" | "water" | "hillshade" | "elevation", _) | (_, "coverage") => None,
         _ => Some(id),
     }
 }
@@ -2142,7 +2143,8 @@ pub struct PointLayer<'a> {
 }
 
 pub(crate) const LAYER_TOGGLE_WIDTH: f32 = 26.;
-pub(crate) const LAYER_CONTROLS_WIDTH: f32 = 116.;
+// 情報ボタンの右に「自動 (z12)」、地形の行には「自動 z10〜z12」が収まる幅を取る。
+pub(crate) const LAYER_CONTROLS_WIDTH: f32 = 152.;
 
 pub(crate) fn layer_name_column(ui: &egui::Ui) -> egui_extras::Column {
     let width = ui.available_width()
@@ -2167,7 +2169,7 @@ pub fn layer_lod_combo(
         format!("自動 ({label})")
     };
     egui::ComboBox::from_id_salt(id)
-        .width(ui.available_width().min(106.))
+        .width(ui.available_width())
         .truncate()
         .selected_text(current)
         .show_ui(ui, |ui| {
@@ -3692,6 +3694,37 @@ mod tests {
         let land = premultiply([100, 100, 100, 255], 1.);
         let water = premultiply([60, 100, 140, 255], 0.5);
         assert_eq!(over(water, land), [80., 100., 120., 1.]);
+    }
+
+    #[test]
+    fn photo_layer_uses_japanese_name_only_for_rgb() {
+        assert_eq!(layer_name("photo", "rgb"), Some("写真"));
+        assert_eq!(layer_name("photo", "mask"), None);
+        assert_eq!(layer_name("Photo", "rgb"), Some("Photo"));
+    }
+
+    #[test]
+    fn automatic_lod_fits_beside_info_button() {
+        let ctx = egui::Context::default();
+        crate::install_japanese_font(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(LAYER_CONTROLS_WIDTH, 24.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.menu_button("i", |_| {});
+                        let combo = layer_lod_combo(ui, "test-lod", &mut None, Some(12), 5..=12);
+                        assert!(combo.rect.width() >= 115.);
+                    },
+                );
+            });
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "自動 (z12)"
+                && !text.galley.elided
+                && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+        )));
     }
 
     #[test]

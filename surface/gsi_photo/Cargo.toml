@@ -1,0 +1,18 @@
+[package]
+name = "surface-gsi-photo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
+surface-tool = { path = "../tools" }
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "macros"] }
+yamamuki-data-sqlite = { path = "../common" }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde_json = "1"

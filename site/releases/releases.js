@@ -14,6 +14,7 @@ const datasets = new Map([
   ["gsi-peaks", { category: "peaks", label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
   ["gsi-terrain", { category: "terrain", label: "国土地理院 DEM", directory: "terrain/gsi_dem" }],
   ["esa-worldcover", { category: "surface", label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
+  ["gsi-photo", { category: "surface", label: "国土地理院の写真", directory: "surface/gsi_photo" }],
   ["gsi-elevation", { category: "surface", label: "国土地理院の標高", directory: "surface/gsi_elevation" }],
 ])
 const categoryButtons = document.querySelector("#categories")

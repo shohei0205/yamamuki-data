@@ -10,6 +10,7 @@ use std::{
 use surface_tool::write_database;
 use yamamuki_data_sqlite as db;
 mod elevation;
+use surface_tool::photo;
 
 fn surface_level_map<'a>(
     connection: &db::rusqlite::Connection,
@@ -142,6 +143,11 @@ fn main() -> Result<()> {
                 version.to_str().context("データ版が不正です")?,
             )
         }
+        ("pack-photo", [output, version, tiles]) => photo::pack(
+            Path::new(output),
+            version.to_str().context("データ版が不正です")?,
+            Path::new(tiles),
+        ),
         ("select-layers", [input, output, ids @ ..]) if !ids.is_empty() => {
             let ids = ids
                 .iter()
@@ -266,6 +272,6 @@ fn main() -> Result<()> {
 
 fn usage() -> Result<()> {
     anyhow::bail!(
-        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | add-elevation <入力> <出力> <データ版> <標高タイル一覧>... | pack-elevation <出力> <データ版> <標高タイル一覧>... | select-layers <入力> <出力> <レイヤーID>... | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> <生成日時UTC> | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
+        "使い方: surface-tool format-json <入力JSON> | merge <出力> <入力>... | add-elevation <入力> <出力> <データ版> <標高タイル一覧>... | pack-elevation <出力> <データ版> <標高タイル一覧>... | pack-photo <出力> <データ版> <写真タイル一覧> | select-layers <入力> <出力> <レイヤーID>... | pack-range <入力SQLite> <新規アーカイブ> <新規manifest> <配布URL> <生成日時UTC> | select-surface <入力> <出力> <レイヤー別ズームJSON> | set-data-version <入力> <出力> <配布識別子> | update-coverage <作業用SQLite> | surface-levels <入力> | validate <入力> | manifest <入力> <ReleaseのdownloadルートURL> <生成日時UTC> [公開ID]"
     );
 }

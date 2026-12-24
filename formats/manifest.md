@@ -83,6 +83,8 @@ manifest 自体の版は `schemaVersion` で確認する。現行版は `6`。�
 
 SQLiteも共通manifest版6を使う。データ本体はSQLiteファイルを直接配布し、`dataSchemaVersion` と `metadata` の対応は [山むきSQLiteコンテナ仕様](sqlite.md#配布manifest) を参照する。地表の収録レイヤーは `surface_layers` で確認できる。この項目名は SQLite のテーブル名に合わせている。ズームは SQLite のテーブルから取得する。
 
+[国土地理院の写真](../surface/gsi_photo/README.md)では、`datasets[].id` は `gsi-photo-japan`、`datasets[].formatVersion` は `1`。`surface_layers` は単一 SQLite 版と範囲配布版のどちらも `[{"id":"photo","role":"rgb"}]` となる。圧縮品質は [地表 SQLite のレイヤー設定](../surface/formats/sqlite.md#全国データの収録例)に記録する。
+
 ### 範囲配布の索引
 
 地表・地形の `*.range.manifest.json` は、上記の共通 manifest 版6を使う。地表は `dataSchemaFormat: "yamamuki-surface-range"`、地形は `dataSchemaFormat: "yamamuki-terrain-range"` とし、`dataSchemaVersion` は地表・地形ともに `1`。

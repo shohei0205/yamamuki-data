@@ -59,6 +59,19 @@ class PrepareSurfaceTests(unittest.TestCase):
             [(split["fileName"], split["levels"]) for split in config["splitPackages"]],
         )
 
+    def test_photo_uses_its_own_release_configuration(self):
+        directory, package, settings, config = target.resolve_config("gsi-photo-20261112T000000Z")
+        self.assertEqual(("gsi_photo", "all"), (directory, package))
+        self.assertEqual("gsi-photo-japan", settings["datasetId"])
+        self.assertEqual("gsi-photo-z12.sqlite3", config["fileName"])
+        self.assertEqual(["photo"], config["layers"])
+        self.assertEqual({"photo": list(range(5, 13))}, config["levels"])
+        self.assertEqual(
+            [(f"gsi-photo-z{zoom}.sqlite3", {"photo": list(range(5, zoom + 1))})
+             for zoom in (9, 10, 11)],
+            [(split["fileName"], split["levels"]) for split in config["splitPackages"]],
+        )
+
     def test_invalid_draft_stops_before_download(self):
         for change in (dict(draft=False), dict(prerelease=True), dict(target_commitish="main"),
                        dict(tag_name="unknown-0.1.0"), dict(tag_name="esa-worldcover-0.1.0")):
