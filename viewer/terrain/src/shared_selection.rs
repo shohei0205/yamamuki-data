@@ -18,6 +18,8 @@ pub struct Camera {
     /// 写真に重ねる地形の時計回りの回転角（ラジアン）。
     #[serde(default)]
     pub roll: f64,
+    #[serde(default)]
+    pub cylindrical: bool,
     pub viewport: [f64; 2],
     pub maximum: u32,
     pub auto: bool,
@@ -79,6 +81,7 @@ impl Default for Camera {
             yaw: 0.0,
             pitch: 0.85,
             roll: 0.,
+            cylindrical: false,
             viewport: [1200.0, 800.0],
             maximum: 13,
             auto: true,
@@ -134,6 +137,7 @@ impl Camera {
             || self.viewport != viewport;
         self.observer = false;
         self.roll = 0.;
+        self.cylindrical = false;
         self.fov_y = std::f64::consts::FRAC_PI_4;
         self.center = next;
         self.viewport = viewport;
@@ -258,6 +262,22 @@ impl Camera {
         self.visible_depth_impl(bounds, false).is_some()
     }
     fn visible_depth_impl(&self, bounds: [f64; 4], need_depth: bool) -> Option<f64> {
+        if self.cylindrical && self.observer {
+            // 透視投影の視錐台では背面の山が消える。方角の範囲をタイルの外接円で判定する。
+            let eye = self.eye();
+            let x = (bounds[0] + bounds[2]) * 0.5 - eye[0];
+            let z = (bounds[1] + bounds[3]) * 0.5 - eye[1];
+            let radius = 0.5 * (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]);
+            let distance = x.hypot(z);
+            let span = self.tan_half_fov() * (self.viewport[0] / self.viewport[1] + self.roll.sin().abs());
+            if distance > radius {
+                let angle = x.atan2(-z) + self.yaw;
+                if angle.cos().clamp(-1., 1.).acos() > span + (radius / distance).asin() + 0.15 {
+                    return None;
+                }
+            }
+            return self.preparation_depth(bounds);
+        }
         if self.globe && bounds[2] - bounds[0] > crate::globe::RADIUS * 0.5 {
             return Some(0.2);
         }

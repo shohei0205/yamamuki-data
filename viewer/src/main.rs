@@ -151,6 +151,8 @@ struct Observer {
     yaw: f64,
     pitch: f64,
     fov: f64,
+    #[serde(skip)]
+    panorama_aspect: f64,
     saved_view: map::View,
     saved_height: f64,
 }
@@ -174,6 +176,7 @@ struct Viewer {
     photos: photos::List,
     photo_overlay: Option<photos::Overlay>,
     photo_history: photo_view::History,
+    photo_blend: photo_view::BlendSettings,
     photo_export: photo_export::Export,
     settings_open: bool,
     vsync: bool,
@@ -616,6 +619,7 @@ impl Viewer {
             photos: photos::List::default(),
             photo_overlay: None,
             photo_history: Default::default(),
+            photo_blend: Default::default(),
             photo_export: Default::default(),
             settings_open: false,
             vsync: graphics.vsync,
@@ -1392,6 +1396,7 @@ impl Viewer {
             yaw: yaw.unwrap_or_else(|| self.view.orientation.angles().0),
             pitch: 0.,
             fov: self.observer_fov,
+            panorama_aspect: 0.,
             saved_view: self.view,
             saved_height: terrain.map_or(0., |t| t.camera_height()),
         });
@@ -1409,8 +1414,14 @@ impl Viewer {
         self.marker_mesh = None;
     }
 
+    fn close_photo_view(&mut self) {
+        if let Some(photo) = self.photo_overlay.take() {
+            self.photo_blend = photo.view.blend;
+        }
+    }
+
     fn leave_observer(&mut self) {
-        self.photo_overlay = None;
+        self.close_photo_view();
         self.observer_height_job = None;
         if let Some(observer) = self.observer.take() {
             self.view = observer.saved_view;
@@ -1487,6 +1498,7 @@ impl Viewer {
             observer.pitch,
             observer.fov,
             roll,
+            observer.panorama_aspect > 0.,
             rect,
         );
         if let Some([yaw, pitch]) =
@@ -2227,6 +2239,8 @@ impl eframe::App for Viewer {
             ELEVATION_PREFERENCES_KEY,
             &self.elevation_preferences,
         );
+        let blend = self.photo_overlay.as_ref().map_or(self.photo_blend, |photo| photo.view.blend);
+        eframe::set_value(storage, photo_view::BLEND_KEY, &blend);
         eframe::set_value(storage, photo_view::KEY, &self.photo_history);
         eframe::set_value(storage, photo_view::REVIEW_KEY, &self.photo_history.reviews);
         eframe::set_value(storage, MAP_SOURCE_KEY, &self.map_source);
@@ -2346,7 +2360,7 @@ impl eframe::App for Viewer {
         }
         let (photo_paths, data_paths): (Vec<_>, Vec<_>) = ctx.input(|i| {
             i.raw.dropped_files.iter().filter_map(|file| file.path.clone())
-                .partition(|path| photos::recognizes(path))
+                .partition(|path| photos::recognizes(path) || path.is_dir())
         });
         self.photos.add(ctx, photo_paths);
         self.photos.receive(ctx);
@@ -2555,7 +2569,7 @@ impl eframe::App for Viewer {
                                 if photo.view.editing {
                                     "右ドラッグで方角・上下　／　Shift＋右ドラッグで地形の回転　／　ホイールで画角　／　Shift＋ホイールで高さ"
                                 } else {
-                                    "写真表示中。山名の位置を調整するには「位置合わせ」を押してください。"
+                                    "写真ビュー　／　山名の位置を調整するには「位置合わせ」を押してください。"
                                 }
                             } else if self.observer.is_some() {"地点視点：左ドラッグで位置を固定して見回す　／　右ドラッグで回転・傾き　／　ホイールで視野角　／　Shift＋ホイールで高さ"} else {"左ドラッグで移動　／　右ドラッグで回転・傾き　／　ホイールで拡大縮小　／　クリックで座標"},
                         )
@@ -2569,43 +2583,29 @@ impl eframe::App for Viewer {
             let observing = self.observer.as_ref().is_some_and(|o| o.from_pin && o.world == overlay.camera_world());
             let waiting = self.pin_observer_pending_yaw.is_some() && self.map_pin == Some(overlay.world);
             if self.snapshot_frozen || !(observing || waiting) {
-                self.photo_overlay = None;
+                self.close_photo_view();
             }
         }
-        if let Some(overlay) = &mut self.photo_overlay {
-            egui::TopBottomPanel::top("photo-overlay").show(ctx, |ui| {
-                if let Some(observer) = &mut self.observer {
-                    let exif_height = self.photos.selected_altitude().filter(|_| terrain_ready);
-                    overlay.controls(ui, observer, exif_height, &mut self.photo_history, terrain_ready);
-                    if overlay.view.editing {
-                        let terrain = self.terrain.as_ref().filter(|_| terrain_ready);
-                        let mut alignment = std::mem::take(&mut overlay.alignment);
-                        alignment.controls(ui, terrain, observer, overlay, &self.photo_history);
-                        overlay.alignment = alignment;
-                        overlay.preview.controls(ui, &overlay.source, observer, terrain);
-                    } else {
-                        overlay.alignment.cancel_pending();
-                    }
-                    self.photo_export.controls(ui, overlay);
-                    if self.points.is_none() {
-                        ui.label("山名を表示するには「地点ファイルを開く」で山頂データを選んでください。");
-                    }
-                    if !terrain_ready {
-                        ui.label("地形なし。標高のある地点を表示し、手前の山に隠れる地点も表示します。");
-                    }
-                } else {
-                    ui.label("撮影地点の標高を取得中…");
-                }
-            });
-        } else if self.photos.is_visible() {
-            let selected = egui::SidePanel::right("photos-panel")
+        if self.photos.is_visible() {
+            let browsing = self.photo_overlay.is_some();
+            let panel = if browsing {
+                egui::SidePanel::right("photo-browser")
+                    .default_width(300.)
+                    .min_width(200.)
+                    .max_width((ctx.available_rect().width() * 0.35).max(200.))
+            } else {
+                egui::SidePanel::right("photos-panel").default_width(516.).min_width(240.)
+            };
+            let selected = panel
                 .resizable(true)
-                .default_width(516.)
-                .min_width(240.)
                 .frame(appearance::panel(appearance::PAPER, 12, 10))
                 .show(ctx, |ui| {
                     ui.expand_to_include_rect(ui.available_rect_before_wrap());
-                    self.photos.show(ui, &self.photo_history, self.terrain.as_ref().filter(|_| terrain_ready))
+                    if let Some(photo) = &self.photo_overlay {
+                        (None, self.photos.show_browser(ui, &self.photo_history, &photo.source))
+                    } else {
+                        self.photos.show(ui, &self.photo_history, self.terrain.as_ref().filter(|_| terrain_ready))
+                    }
                 })
                 .inner;
             let (selected, overlay) = selected;
@@ -2614,20 +2614,22 @@ impl eframe::App for Viewer {
                     self.resume_snapshot();
                 }
                 self.leave_observer();
+                overlay.view.blend = self.photo_blend;
                 self.map_hit_job = None;
                 self.select_map_pin(ctx, Some(overlay.world));
-                self.enter_pin_observer(ctx, self.photos.selected_true_direction());
+                // 写真を開くときは保存値を restore で適用するため、ここでは補正前の位置と方角を使う。
+                self.enter_pin_observer(ctx, overlay.recorded_heading.map(f64::to_degrees));
                 if !terrain_ready {
                     overlay.view.show_photo_only();
-                    if let (Some(observer), Some(height)) = (&mut self.observer, self.photos.selected_altitude()) {
+                    if let (Some(observer), Some(height)) = (&mut self.observer, overlay.altitude()) {
                         observer.eye_offset = height;
                     }
                 }
                 self.photo_overlay = Some(overlay);
                 ctx.request_repaint();
-            } else if let Some([latitude, longitude]) = selected {
+            } else if let Some(world) = selected {
                 self.leave_observer();
-                self.view.center = points::project(latitude, longitude);
+                self.view.center = world;
                 ctx.request_repaint();
             }
         }
@@ -2640,10 +2642,13 @@ impl eframe::App for Viewer {
         let mut close_points = false;
         let mut close_terrain = false;
         let mut close_range = None;
-        egui::SidePanel::left(panel_id)
-            .resizable(true)
-            .default_width(default_width)
-            .min_width(240.)
+        let sidebar = egui::SidePanel::left(panel_id).resizable(true).default_width(default_width).min_width(240.);
+        let sidebar = if self.photo_overlay.is_some() {
+            sidebar.max_width((ctx.available_rect().width() * 0.5).max(240.))
+        } else {
+            sidebar
+        };
+        sidebar
             .frame(appearance::panel(appearance::PAPER, 12, 10))
             .show(ctx, |panel| {
                 // 文字や表がはみ出しても、ドラッグで選んだ幅を地図との境界に使う。
@@ -2852,6 +2857,44 @@ impl eframe::App for Viewer {
                     }
                 }
             });
+        if let Some(overlay) = &mut self.photo_overlay {
+            let available = ctx.available_rect();
+            let terrain_ready = self.show_terrain && self.terrain.is_some();
+            let bar = egui::TopBottomPanel::bottom("photo-overlay").show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(available.height() * 0.45)
+                    .max_height(available.height() * 0.45)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(observer) = &mut self.observer {
+                            let exif_height = overlay.altitude().filter(|_| terrain_ready);
+                            overlay.controls(ui, observer, exif_height, &mut self.photo_history, terrain_ready);
+                            if overlay.view.editing {
+                                let terrain = self.terrain.as_ref().filter(|_| terrain_ready);
+                                let mut alignment = std::mem::take(&mut overlay.alignment);
+                                alignment.controls(ui, terrain, observer, overlay, &self.photo_history);
+                                overlay.alignment = alignment;
+                                overlay.preview.controls(ui, &overlay.source, observer, terrain);
+                            } else {
+                                overlay.alignment.cancel_pending();
+                            }
+                            self.photo_export.controls(ui, overlay);
+                            if self.points.is_none() {
+                                ui.label("山名を表示するには「地点ファイルを開く」で山頂データを選んでください。");
+                            }
+                            if !terrain_ready {
+                                ui.label("地形なし。標高のある地点を表示し、手前の山に隠れる地点も表示します。");
+                            }
+                        } else {
+                            ui.label("撮影地点の標高を取得中…");
+                        }
+                    });
+            });
+            // 下端のパネルは前フレームの高さで配置される。折り返しが変わったら再配置する。
+            if (bar.response.rect.bottom() - available.bottom()).abs() > 1. {
+                ctx.request_repaint();
+            }
+        }
         if let Some(info) = &mut self.terrain_info {
             info.show(ctx);
         }
@@ -3063,12 +3106,11 @@ impl eframe::App for Viewer {
                             points.point(index).elevation_m.is_some_and(f64::is_finite)
                         });
                 let coordinate_available = self.map_pin.is_some() && self.pin_height_job.is_none();
-                let photo_world = self.photos.selected_coordinates()
-                    .map(|[latitude, longitude]| points::project(latitude, longitude));
+                let photo_pin = self.photos.selected_pin(&self.photo_history);
                 let view_actions = (self.observer.is_some()
                     || point_available
                     || coordinate_available
-                    || photo_world.is_some())
+                    || photo_pin.is_some())
                     .then(|| {
                         egui::Area::new(ui.id().with("map-view-actions"))
                             .order(egui::Order::Foreground)
@@ -3091,7 +3133,7 @@ impl eframe::App for Viewer {
                                             let coordinate = self.map_pin.is_some()
                                                 && self.pin_height_job.is_none()
                                                 && ui.button("選択座標から見る").clicked();
-                                            let photo = photo_world.is_some()
+                                            let photo = photo_pin.is_some()
                                                 && ui.add_enabled(
                                                     self.pin_observer_pending_yaw.is_none(),
                                                     egui::Button::new("撮影地点から見る"),
@@ -3225,7 +3267,7 @@ impl eframe::App for Viewer {
                                 observer.eye_offset += f64::from(scroll) / 10.;
                             } else {
                                 observer.fov = (observer.fov * (-f64::from(scroll) * 0.002).exp())
-                                    .clamp(OBSERVER_MIN_FOV_DEGREES.to_radians(), 100f64.to_radians());
+                                    .clamp(OBSERVER_MIN_FOV_DEGREES.to_radians(), photo_align::max_fov(observer.panorama_aspect));
                             }
                         } else if self.active_terrain().is_some() {
                             let center = self.view.center;
@@ -3294,6 +3336,7 @@ impl eframe::App for Viewer {
                                     observer.pitch,
                                     observer.fov,
                                     roll,
+                                    observer.panorama_aspect > 0.,
                                     terrain_frame,
                                 );
                         } else {
@@ -3420,7 +3463,7 @@ impl eframe::App for Viewer {
                     }
                     false
                 } else {
-                    self.photos.paint_pins(&painter, rect, click_position, terrain_visible, |world, height| {
+                    self.photos.paint_pins(&painter, rect, click_position, terrain_visible, &self.photo_history, |world, height| {
                         match &coverage_projection {
                             Some(projection) => projection.screen_with_scale(rect, world, height),
                             None => Some((self.view.screen(rect, world), self.view.scale())),
@@ -3676,9 +3719,9 @@ impl eframe::App for Viewer {
                     self.enter_observer();
                 } else if from_coordinate {
                     self.enter_pin_observer(ctx, None);
-                } else if let (true, Some(world)) = (from_photo, photo_world) {
-                    self.select_map_pin(ctx, Some(world));
-                    self.enter_pin_observer(ctx, self.photos.selected_true_direction());
+                } else if let (true, Some(pin)) = (from_photo, photo_pin) {
+                    self.select_map_pin(ctx, Some(pin.world));
+                    self.enter_pin_observer(ctx, pin.direction);
                 } else if return_to_overview {
                     self.leave_observer();
                 }
@@ -3904,6 +3947,7 @@ fn run() -> Result<()> {
             #[cfg(windows)]
             window_move::install(cc);
             let mut viewer = Viewer::new(&cc.egui_ctx, client, file);
+            viewer.photo_blend = photo_view::BlendSettings::load(cc.storage);
             viewer.photo_history = cc.storage.and_then(|s| eframe::get_value(s, photo_view::KEY)).unwrap_or_default();
             viewer.photo_history.reviews = cc.storage.and_then(|s| eframe::get_value(s, photo_view::REVIEW_KEY)).unwrap_or_default();
             viewer.elevation_preferences = cc
@@ -4189,6 +4233,37 @@ mod tests {
         let label = observer_point_hover("山", moved, [0., 1.], "未判定");
         assert!(label.contains("0 m") && label.contains("所在地 未判定"));
     }
+    #[test]
+    fn photo_toolbar_stays_below_canvas_and_beside_sidebar() -> Result<()> {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        viewer.show_online_map = false;
+        let world = points::project(35., 138.);
+        viewer.enter_observer_at(world, 0., true, None);
+        viewer.photo_overlay = Some(photos::test_overlay(&ctx, world));
+        let mut frame = eframe::Frame::_new_kittest();
+        for (editing, size) in [(false, [1280., 900.]), (true, [900., 600.]), (false, [1280., 900.])] {
+            viewer.photo_overlay.as_mut().unwrap().view.editing = editing;
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                        ..Default::default()
+                    },
+                    |ctx| viewer.update(ctx, &mut frame),
+                );
+            }
+            let panel = |id: &str| egui::containers::panel::PanelState::load(&ctx, egui::Id::new(id)).unwrap().rect;
+            let bar = panel("photo-overlay");
+            let sidebar = panel("layers-list");
+            assert!((bar.left() - sidebar.right()).abs() <= 1.);
+            assert!((bar.bottom() - panel("credits").top()).abs() <= 1.);
+            assert!(bar.height() > 0. && bar.height() < sidebar.height() / 2.);
+        }
+        Ok(())
+    }
+
     #[test]
     fn shift_right_drag_rotates_terrain_only_while_aligning() -> Result<()> {
         use eframe::App as _;
@@ -5030,6 +5105,28 @@ mod surface_palette_checks {
         }
         fn flush(&mut self) {}
     }
+    #[test]
+    fn photo_blend_survives_close_and_restart() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
+        let mut storage = Storage::default();
+        assert_eq!(photo_view::BlendSettings::load(Some(&storage)), viewer.photo_blend);
+        let settings: photo_view::BlendSettings = ron::from_str(
+            "(comparison:Some(Edges),opacity:Some(63),divider:0.32,swapped:true)"
+        ).unwrap();
+        let mut photo = photos::test_overlay(&ctx, points::project(36., 138.));
+        photo.view.blend = settings;
+        viewer.photo_overlay = Some(photo);
+        viewer.save(&mut storage);
+        assert_eq!(photo_view::BlendSettings::load(Some(&storage)), settings);
+        viewer.leave_observer();
+        assert_eq!(viewer.photo_blend, settings);
+        let mut storage = Storage::default();
+        viewer.save(&mut storage);
+        assert_eq!(photo_view::BlendSettings::load(Some(&storage)), settings);
+    }
+
     #[test]
     fn photo_alignment_survives_restart_and_stays_with_its_photo() {
         let ctx = egui::Context::default();

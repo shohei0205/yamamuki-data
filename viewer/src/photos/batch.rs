@@ -14,7 +14,7 @@ use std::{
 use yamamuki_terrain_view::TerrainView;
 
 impl Photo {
-    fn saved(&self, history: &History) -> Option<Calibration> {
+    pub(super) fn saved(&self, history: &History) -> Option<Calibration> {
         history
             .get(&self.path)
             .copied()
@@ -532,6 +532,9 @@ mod tests {
         let inputs: Vec<_> = std::env::split_paths(&paths)
             .map(|path| {
                 let loaded = LoadedPhoto::load(path);
+                if loaded.location.panorama {
+                    eprintln!("パノラマを検出 {}", loaded.path.display());
+                }
                 Photo {
                     path: loaded.path,
                     location: loaded.location,
@@ -555,10 +558,11 @@ mod tests {
         }
         for (path, c) in history.iter() {
             eprintln!(
-                "{} 方角 {:.3}° 上下 {:.3}°",
+                "{} 方角 {:.3}° 上下 {:.3}° 縦画角 {:.3}°",
                 path.display(),
                 (-c.yaw.to_degrees()).rem_euclid(360.),
-                c.pitch.to_degrees()
+                c.pitch.to_degrees(),
+                c.fov.to_degrees()
             );
         }
         assert_eq!(history.len(), total, "{:?}", batch.errors);

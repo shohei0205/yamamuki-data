@@ -121,7 +121,7 @@ pub(super) fn refine_camera(
                     heading: base.heading + dh * step * base.fov,
                     fov: (base.fov * (1. + df * step)).clamp(
                         crate::OBSERVER_MIN_FOV_DEGREES.to_radians(),
-                        100f64.to_radians(),
+                        super::max_fov(base.panorama_aspect),
                     ),
                     ..base
                 };
@@ -399,6 +399,7 @@ mod tests {
     #[test]
     fn height_search_uses_nearer_ridges_even_with_a_flat_horizon() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 0.,
             pitch: 0.,
             roll: 0.,
@@ -459,6 +460,7 @@ mod tests {
             })
             .collect();
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 0.,
             pitch: 0.,
             roll: 0.,

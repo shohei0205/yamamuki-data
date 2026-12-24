@@ -37,9 +37,12 @@ impl Photo {
     pub fn extract(&self, path: &Path) -> anyhow::Result<&Trace> {
         self.cache
             .get_or_init(|| {
-                let image = photos::alignment_image(path.to_owned())
+                let (image, panorama) = photos::alignment_image(path.to_owned())
                     .ok_or_else(|| "写真を読み込めません".to_string())?;
-                let (points, inner) = detect::extract(&image).map_err(|e| e.to_string())?;
+                let (mut points, inner) = detect::extract(&image).map_err(|e| e.to_string())?;
+                if panorama && let Some(line) = detect::panorama_horizon(&image) {
+                    points = line;
+                }
                 Ok(Trace {
                     points,
                     inner,
@@ -193,6 +196,9 @@ impl Preview {
                 if let Some(p) =
                     project(camera, rect, angle, el).filter(|&p| rect.expand(30.).contains(p))
                 {
+                    if camera.panorama_aspect > 0. && path.last().is_some_and(|q: &Pos2| q.distance(p) > rect.width() * 0.5) {
+                        stroke(&painter, std::mem::take(&mut path), TERRAIN);
+                    }
                     path.push(p);
                 } else if !path.is_empty() {
                     stroke(&painter, std::mem::take(&mut path), TERRAIN);
@@ -218,7 +224,9 @@ impl Preview {
                         if (next - el).abs() < 0.004
                             && let Some(q) = project(camera, rect, a + super::TAU / n as f64, next)
                         {
-                            painter.line_segment([p, q], (2.4, TERRAIN));
+                            if camera.panorama_aspect == 0. || p.distance(q) < rect.width() * 0.5 {
+                                painter.line_segment([p, q], (2.4, TERRAIN));
+                            }
                         }
                     }
                 }
@@ -260,7 +268,14 @@ fn stroke(painter: &egui::Painter, path: Vec<Pos2>, color: Color32) {
 }
 
 pub(super) fn project(camera: Camera, rect: Rect, bearing: f64, elevation: f64) -> Option<Pos2> {
+    if !bearing.is_finite() || !elevation.is_finite() { return None; }
     let (right, forward) = (bearing - camera.heading).sin_cos();
+    if camera.panorama_aspect > 0. {
+        let scale = f64::from(rect.height()) / (2. * (camera.fov / 2.).tan());
+        return Some(rect.center() + egui::emath::Rot2::from_angle(-camera.roll as f32)
+            * egui::vec2((right.atan2(forward) * scale) as f32,
+                (-(elevation.tan() + camera.pitch.tan()) * scale) as f32));
+    }
     let (s, c) = camera.pitch.sin_cos();
     let up = elevation.tan();
     let depth = forward * c - up * s;
@@ -350,8 +365,20 @@ mod tests {
     }
 
     #[test]
+    fn panorama_rays_agree_with_preview_across_north() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600., 400.));
+        let camera = Camera { panorama_aspect: 4., heading: 6.2, pitch: 0.08, roll: -0.04, fov: 1.1 };
+        for x in [-3.8, -1., 0., 2., 3.8] {
+            let (a, e) = camera.ray([x, 0.1]);
+            let expected = rect.center() + egui::vec2(200. * x as f32, -20.);
+            assert!(project(camera, rect, a.rem_euclid(std::f64::consts::TAU), e).unwrap().distance(expected) < 0.001);
+        }
+    }
+
+    #[test]
     fn preview_agrees_with_alignment_for_tilted_photo() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 6.2,
             pitch: -0.12,
             fov: 0.82,

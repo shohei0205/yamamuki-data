@@ -26,6 +26,7 @@ struct View {
     frame: [f32; 4],
     surface_eye: [f32; 4],
     crop: [f32; 4],
+    panorama: [f32; 4],
 }
 struct SourceBuffers {
     sections: Vec<wgpu::Buffer>,
@@ -620,7 +621,7 @@ pub(crate) struct PrepareStats {
 }
 struct PreparedPlan {
     plans: Result<Vec<crate::shared_patches::Plan>, String>,
-    pose: [f64; 11],
+    pose: [f64; 12],
     gpu: bool,
     elapsed_ms: f64,
 }
@@ -736,7 +737,7 @@ struct CachedScene {
     plans_from_gpu: bool,
     planning_error: Option<String>,
     last_plan: std::time::Instant,
-    camera: [f64; 11],
+    camera: [f64; 12],
     triangles: u64,
     visible_patches: usize,
 }
@@ -746,6 +747,7 @@ fn install_snapshot_layout(cache: &mut CachedScene, layout: &LayoutSnapshot, _: 
         // 保存済みのレイアウトは従来の 10 要素のまま読み書きする。
         cache.camera[..10].copy_from_slice(&layout.camera);
         cache.camera[10] = layout.render_camera.roll;
+        cache.camera[11] = f64::from(layout.render_camera.cylindrical);
         cache.plans_uploaded = false;
     }
 }
@@ -1421,6 +1423,7 @@ impl Renderer {
             c.fov_y,
             c.height,
             c.roll,
+            f64::from(c.cylindrical),
         ];
         if cache.plan_job.is_some() || cache.camera != pose {
             return None;
@@ -2250,6 +2253,14 @@ impl CallbackTrait for Frame {
                 ],
             }),
         );
+        // 試験用 GPU カリングの視錐台は透視投影専用。
+        let mut panorama_camera;
+        let camera = if camera.cylindrical {
+            panorama_camera = camera.clone();
+            panorama_camera.gpu_culling = false;
+            panorama_camera.gpu_planning = false;
+            &panorama_camera
+        } else { camera };
         let world_eye = camera.eye();
         let eye = glam::DVec3::new(
             (world_eye[0] - camera.center[0]) * camera.scale(),
@@ -2905,7 +2916,7 @@ impl CallbackTrait for Frame {
                 plans_from_gpu: false,
                 planning_error: None,
                 last_plan: std::time::Instant::now() - std::time::Duration::from_secs(1),
-                camera: [f64::NAN; 11],
+                camera: [f64::NAN; 12],
                 triangles: 0,
                 visible_patches: 0,
             });
@@ -2923,6 +2934,7 @@ impl CallbackTrait for Frame {
             camera.fov_y,
             camera.height,
             camera.roll,
+            f64::from(camera.cylindrical),
         ];
         // 完成した計画だけを取り込み、それまでは旧計画で描画を継続する。
         let prepared = cache
@@ -3192,6 +3204,11 @@ impl CallbackTrait for Frame {
                 continue;
             }
             let u = View {
+                // 円筒投影の横幅と焦点距離は、拡大・切り抜き前の写真を基準にする。
+                panorama: if camera.cylindrical {
+                    [camera.yaw as f32, camera.pitch.tan() as f32, camera.roll as f32,
+                     (camera.viewport[0] / camera.viewport[1]) as f32]
+                } else { [0.; 4] },
                 crop: self.photo_crop.unwrap_or([0., 0., 1., 1.]),
                 surface_eye,
                 earth: [
@@ -3839,6 +3856,7 @@ mod gpu_tests {
         for amount in [0., 0.25, 0.5, 0.75, 1.] {
             let view = View {
                 crop: [0., 0., 1., 1.],
+                panorama: [0.; 4],
                 surface_eye: [0.; 4],
                 earth: [0.; 4],
                 eye: [0.; 4],
@@ -4135,7 +4153,7 @@ mod control_compute_tests {
             || {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label:Some("地点の実描画標高の検査"),
-            source:wgpu::ShaderSource::Wgsl(format!("{}\n@compute @workgroup_size(1) fn probe(){{let m=meshHeight(vec2(50.),0u);result[0]=vec4(m,surface(vec2(50.),0u).x,1.);result[1]=vec4(previousHeight(vec2(50.),1u,blend(vec2(50.),1u,true).x),0.,1.);}}",crate::point_visibility::shader()).into()),
+            source:wgpu::ShaderSource::Wgsl(format!("{}\n@compute @workgroup_size(1) fn probe(){{let m=meshHeight(vec2(50.),0u);result[0]=vec4(m,surface(vec2(50.),0u).x,1.);result[1]=vec4(previousHeight(vec2(50.),1u,blend(vec2(50.),1u,true).x),0.,1.);result[2]=photoClip(vec3(3.,1.,4.));}}",crate::point_visibility::shader()).into()),
         })
             },
         );
@@ -4170,6 +4188,9 @@ mod control_compute_tests {
             };
             let mut view = <View as bytemuck::Zeroable>::zeroed();
             view.offset[2] = 1.;
+            view.frame[2] = 0.6;
+            view.panorama = [0., 0.1, 0., 5.];
+            view.crop = [0.25, 0., 0.75, 1.];
             view.settings = [100., 0., 1., 0.5];
             view.extra = [1, 0, 0, 8];
             let mut old_record = record;
@@ -4210,7 +4231,7 @@ mod control_compute_tests {
                 (
                     6,
                     make(
-                        &[0u8; 32],
+                        &[0u8; 48],
                         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     ),
                 ),
@@ -4233,7 +4254,7 @@ mod control_compute_tests {
             });
             let read = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: 32,
+                size: 48,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -4244,7 +4265,7 @@ mod control_compute_tests {
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
-            encoder.copy_buffer_to_buffer(&buffers[4].1, 0, &read, 0, 32);
+            encoder.copy_buffer_to_buffer(&buffers[4].1, 0, &read, 0, 48);
             queue.submit([encoder.finish()]);
             let (send, receive) = std::sync::mpsc::channel();
             read.slice(..)
@@ -4253,6 +4274,10 @@ mod control_compute_tests {
             receive.recv()??;
             let bytes = read.slice(..).get_mapped_range();
             let actual = bytemuck::cast_slice::<u8, f32>(&bytes);
+            // 正面から 90° 以上離れた山頂が、拡大した円筒写真の同じ位置に来る。
+            let x = (3f32.atan2(-4.) / 3. - 0.25) / 0.75;
+            assert!((actual[8] / actual[11] - x).abs() < 0.001, "{actual:?}");
+            assert!((actual[9] / actual[11] - 0.5).abs() < 0.001, "{actual:?}");
             assert!(
                 (actual[0] - 200.).abs() < 0.001 && actual[1] == 1.,
                 "実際の三角形上に地点を置けていない: {actual:?}"
@@ -4640,6 +4665,7 @@ mod upload_roundtrip_tests {
             pollster::block_on(adapter.request_device(&Default::default(), None))?;
         let view = View {
             crop: [0., 0., 1., 1.],
+            panorama: [0.; 4],
             surface_eye: [0.; 4],
             earth: [0.; 4],
             eye: [0.; 4],

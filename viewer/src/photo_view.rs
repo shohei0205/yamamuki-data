@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub const KEY: &str = "photo_alignments_v1";
 pub const REVIEW_KEY: &str = "photo_reviews_v1";
-pub const ALGORITHM: &str = "ridge-1";
+pub const ALGORITHM: &str = "ridge-2";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Automatic {
@@ -112,12 +112,41 @@ impl Calibration {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Comparison {
     Split,
     Edges,
     Difference,
     Blend,
+}
+
+pub const BLEND_KEY: &str = "photo_blend_v1";
+
+// 写真に固有の位置合わせやドラッグの途中経過は保存しない。
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BlendSettings {
+    comparison: Option<Comparison>,
+    opacity: Option<u8>,
+    divider: f32,
+    swapped: bool,
+}
+
+impl Default for BlendSettings {
+    fn default() -> Self {
+        Self { comparison: None, opacity: None, divider: 0.5, swapped: false }
+    }
+}
+
+impl BlendSettings {
+    pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut saved: Self = storage.and_then(|s| eframe::get_value(s, BLEND_KEY)).unwrap_or_default();
+        saved.opacity = saved.opacity.map(|v| v.min(100));
+        if !saved.divider.is_finite() || !(0.01..=0.99).contains(&saved.divider) {
+            saved.divider = 0.5;
+        }
+        saved
+    }
 }
 
 struct Session {
@@ -139,14 +168,12 @@ enum Action {
 pub struct View {
     session: Option<Session>,
     pipeline: Option<crate::photo_compare::Pipeline>,
-    comparison: Option<Comparison>,
+    pub blend: BlendSettings,
+    photo_only: bool,
     terrain_ready: bool,
-    divider: f32,
     dragging_divider: bool,
-    swapped: bool,
     pub editing: bool,
     zoom: f32,
-    opacity: Option<u8>,
     // 全体表示の幅・高さを単位とした中心の移動量。
     shift: Vec2,
     last: Option<Calibration>,
@@ -159,16 +186,14 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
-            comparison: None,
+            blend: Default::default(),
+            photo_only: false,
             terrain_ready: false,
-            divider: 0.5,
             dragging_divider: false,
-            swapped: false,
             session: None,
             pipeline: None,
             editing: false,
             zoom: 1.,
-            opacity: None,
             shift: Vec2::ZERO,
             last: None,
             position_pending: true,
@@ -181,18 +206,24 @@ impl Default for View {
 
 impl View {
     pub fn opacity(&self) -> u8 {
-        self.opacity.unwrap_or(if self.editing { 50 } else { 100 })
+        if self.photo_only { return 100; }
+        self.blend.opacity
+            .unwrap_or(if self.editing || self.comparison() != Comparison::Blend {
+                50
+            } else {
+                100
+            })
     }
 
     pub fn show_photo_only(&mut self) {
-        self.opacity = Some(100);
+        self.photo_only = true;
     }
 
     fn comparison(&self) -> Comparison {
         if !self.terrain_ready {
             return Comparison::Blend;
         }
-        self.comparison.unwrap_or(if self.editing {
+        self.blend.comparison.unwrap_or(if self.editing {
             Comparison::Split
         } else {
             Comparison::Blend
@@ -213,6 +244,7 @@ impl View {
             _ => return None,
         };
         let state = state?;
+        let opacity = self.opacity();
         crate::photo_compare::draw(
             &mut self.pipeline,
             state,
@@ -221,6 +253,7 @@ impl View {
             photo,
             terrain?,
             edges,
+            opacity,
         )
     }
 
@@ -233,6 +266,7 @@ impl View {
     ) -> Option<Action> {
         let mut action = None;
         self.terrain_ready = terrain_ready;
+        if terrain_ready { self.photo_only = false; }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if self.editing {
@@ -277,18 +311,18 @@ impl View {
                         .selectable_label(self.comparison() == mode, name)
                         .clicked()
                     {
-                        self.comparison = Some(mode);
+                        self.blend.comparison = Some(mode);
                     }
                 }
                 match self.comparison() {
                     Comparison::Split => {
                         if ui.button("写真と地形を入れ替え").clicked() {
-                            self.swapped = !self.swapped;
+                            self.blend.swapped = !self.blend.swapped;
                         }
                         ui.label("境界線を左右にドラッグ");
                     }
                     Comparison::Edges => {
-                        ui.label("写真は赤、地形は水色、重なる輪郭は白");
+                        ui.label("写真に地形の輪郭を水色で表示");
                     }
                     Comparison::Difference => {
                         ui.label("明るさの差が大きいほど白く表示");
@@ -296,7 +330,7 @@ impl View {
                     Comparison::Blend => {}
                 }
             }
-            if self.comparison() == Comparison::Blend {
+            if self.comparison() != Comparison::Split {
                 let mut opacity = self.opacity();
                 if ui
                     .add(
@@ -306,10 +340,8 @@ impl View {
                     )
                     .changed()
                 {
-                    self.opacity = Some(opacity);
-                }
-                if ui.button("地形を隠す").clicked() {
-                    self.show_photo_only();
+                    self.photo_only = false;
+                    self.blend.opacity = Some(opacity);
                 }
             }
             if !self.editing {
@@ -330,7 +362,7 @@ impl View {
             self.dragging_divider = false;
             return false;
         }
-        let x = rect.left() + rect.width() * self.divider;
+        let x = rect.left() + rect.width() * self.blend.divider;
         let near = |p: Pos2| rect.contains(p) && (p.x - x).abs() <= 10.;
         let (pressed, down, origin, pos) = response.ctx.input(|i| {
             (
@@ -346,7 +378,7 @@ impl View {
         }
         let captured = self.dragging_divider;
         if captured && let Some(p) = pos {
-            self.divider = ((p.x - rect.left()) / rect.width()).clamp(0.01, 0.99);
+            self.blend.divider = ((p.x - rect.left()) / rect.width()).clamp(0.01, 0.99);
         }
         if !down {
             self.dragging_divider = false;
@@ -377,8 +409,8 @@ impl View {
             ),
             Comparison::Split => {
                 let mut area = visible;
-                let x = visible.left() + visible.width() * self.divider;
-                if self.swapped {
+                let x = visible.left() + visible.width() * self.blend.divider;
+                if self.blend.swapped {
                     area.min.x = x;
                 } else {
                     area.max.x = x;
@@ -397,7 +429,7 @@ impl View {
         painter.add(self.mesh(texture, rect, visible));
         let rect = visible;
         if self.comparison() == Comparison::Split && rect.is_positive() {
-            let x = rect.left() + rect.width() * self.divider;
+            let x = rect.left() + rect.width() * self.blend.divider;
             let white = egui::Color32::WHITE;
             let dark = egui::Color32::from_black_alpha(180);
             painter.vline(x, rect.y_range(), (3., dark));
@@ -464,7 +496,7 @@ impl Overlay {
             current: history.get(&self.source).copied(),
             review: history.reviews.get(&self.source).cloned(),
             names: self.names,
-            opacity: self.view.opacity,
+            opacity: self.view.blend.opacity,
         });
         self.view.editing = true;
     }
@@ -478,7 +510,7 @@ impl Overlay {
         self.view.applied = None;
         self.view.last = Some(old.value);
         self.view.position_pending = false;
-        self.view.opacity = old.opacity;
+        self.view.blend.opacity = old.opacity;
         self.names = old.names;
         self.roll = old.value.roll;
         self.offset = old.value.offset;
@@ -683,13 +715,13 @@ mod tests {
         let mut view = View {
             editing: true,
             terrain_ready: true,
-            divider: 0.3,
+            blend: BlendSettings { divider: 0.3, ..Default::default() },
             ..Default::default()
         };
         let id = egui::TextureId::default();
         let mut area = 0.;
         for swapped in [false, true] {
-            view.swapped = swapped;
+            view.blend.swapped = swapped;
             let mesh = view.mesh(id, rect, rect);
             for v in &mesh.vertices {
                 assert_eq!(v.color, egui::Color32::WHITE);
@@ -712,6 +744,37 @@ mod tests {
     }
 
     #[test]
+    fn switching_photos_keeps_comparison_settings_but_starts_a_fresh_view() {
+        for mode in [Comparison::Edges, Comparison::Difference, Comparison::Blend, Comparison::Split] {
+            let previous = View {
+                blend: BlendSettings {
+                    comparison: Some(mode),
+                    opacity: Some(63),
+                    divider: 0.32,
+                    swapped: true,
+                },
+                editing: true,
+                dragging_divider: true,
+                zoom: 3.,
+                ..Default::default()
+            };
+            let mut next = View::default();
+            next.blend = previous.blend;
+            assert!(!next.editing && !next.dragging_divider);
+            assert_eq!(next.zoom, 1.);
+            assert!(next.comparison() == Comparison::Blend);
+            next.terrain_ready = true;
+            for editing in [false, true, false] {
+                next.editing = editing;
+                assert!(next.comparison() == mode);
+                assert_eq!(next.opacity(), 63);
+                assert_eq!(next.blend.divider, 0.32);
+                assert!(next.blend.swapped);
+            }
+        }
+    }
+
+    #[test]
     fn comparison_selection_survives_edit_mode_and_split_tracks_visible_area() {
         let mut view = View {
             terrain_ready: true,
@@ -724,7 +787,7 @@ mod tests {
             Comparison::Blend,
             Comparison::Split,
         ] {
-            view.comparison = Some(mode);
+            view.blend.comparison = Some(mode);
             for editing in [false, true, false] {
                 view.editing = editing;
                 assert!(view.comparison() == mode);
@@ -777,9 +840,36 @@ mod tests {
             modifiers: Default::default(),
         }]);
         frame(vec![egui::Event::PointerMoved(pos + egui::vec2(100., 50.))]);
-        assert!((view.divider - 0.7).abs() < 0.01);
+        assert!((view.blend.divider - 0.7).abs() < 0.01);
         assert!(view.dragging_divider);
         assert_eq!(view.zoom, 1.);
+    }
+
+    #[test]
+    fn comparison_slider_is_available_in_both_modes() {
+        let ctx = egui::Context::default();
+        for comparison in [Comparison::Edges, Comparison::Difference] {
+            let mut view = View {
+                blend: BlendSettings { comparison: Some(comparison), ..Default::default() },
+                terrain_ready: true,
+                ..Default::default()
+            };
+            assert_eq!(view.opacity(), 50);
+            view.blend.opacity = Some(72);
+            for editing in [false, true] {
+                view.editing = editing;
+                let output = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut names = true;
+                        view.controls(ui, &mut names, true, false);
+                    });
+                });
+                assert!(output.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "写真の濃さ")
+                ));
+                assert_eq!(view.opacity(), 72);
+            }
+        }
     }
 
     #[test]
@@ -788,11 +878,18 @@ mod tests {
         assert_eq!(view.opacity(), 100);
         view.editing = true;
         assert_eq!(view.opacity(), 50);
-        view.opacity = Some(27);
+        view.blend.opacity = Some(27);
         view.editing = false;
         assert_eq!(view.opacity(), 27);
         view.show_photo_only();
         assert_eq!(view.opacity(), 100);
+        assert_eq!(view.blend.opacity, Some(27));
+        let _ = egui::Context::default().run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                view.controls(ui, &mut true, true, false);
+            });
+        });
+        assert_eq!(view.opacity(), 27);
     }
 
     #[test]

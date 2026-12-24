@@ -57,7 +57,7 @@ fn refine(path: &[[f64; 2]], layers: &[Vec<f64>], mut c: Camera) -> (f64, Camera
                     }
                     if v.roll.abs() > 0.35
                         || v.pitch.abs() > 1.45
-                        || !(crate::OBSERVER_MIN_FOV_DEGREES..=100.).contains(&v.fov.to_degrees())
+                        || !(crate::OBSERVER_MIN_FOV_DEGREES..=super::max_fov(v.panorama_aspect).to_degrees()).contains(&v.fov.to_degrees())
                     {
                         continue;
                     }
@@ -78,6 +78,7 @@ fn search(
     path: &[[f64; 2]],
     layers: &[Vec<f64>],
     hint: f64,
+    panorama_aspect: f64,
     cancelled: &impl Fn() -> bool,
 ) -> Option<(f64, Camera, f64)> {
     let pts: Vec<_> = path
@@ -87,17 +88,23 @@ fn search(
         .collect();
     let mut seeds = Vec::new();
     let n = layers.len();
-    for ratio in [0.94, 0.975, 1., 1.04] {
+    let angles: Vec<_> = if panorama_aspect > 0. {
+        (6..=36).map(|i| 2. * ((10. * i as f64).to_radians() / (2. * panorama_aspect)).atan()).collect()
+    } else {
+        [0.94, 0.975, 1., 1.04].map(|r| hint * r).to_vec()
+    };
+    for angle in angles {
         if cancelled() {
             return None;
         }
-        let fov = (hint * ratio).clamp(
+        let fov = angle.clamp(
             crate::OBSERVER_MIN_FOV_DEGREES.to_radians(),
-            100_f64.to_radians(),
+            super::max_fov(panorama_aspect),
         );
         let t = 2. * (fov / 2.).tan();
         let pitch = (pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64 * t / 2.).atan();
         let c = Camera {
+            panorama_aspect,
             heading: 0.,
             pitch,
             fov,
@@ -110,7 +117,7 @@ fn search(
                 (
                     ((a / TAU).rem_euclid(1.) * n as f64).round() as usize,
                     e,
-                    a.cos(),
+                    if panorama_aspect > 0. { 1. } else { a.cos() },
                 )
             })
             .collect();
@@ -178,7 +185,7 @@ pub(super) fn candidate(
         .filter(|path| distinctive(path, aspect))
         .take(3)
         .filter_map(|path| {
-            let (confidence, camera, error) = search(path, layers, hint, cancelled)?;
+            let (confidence, camera, error) = search(path, layers, hint, before.camera.panorama_aspect, cancelled)?;
             Some((
                 confidence,
                 Pose {
@@ -202,6 +209,7 @@ mod tests {
     #[test]
     fn finds_ridge_crossing_north_and_rejects_ambiguous_direction() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 359.5_f64.to_radians(),
             pitch: 0.10,
             roll: 0.,
@@ -215,13 +223,13 @@ mod tests {
             let index = ((a / TAU).rem_euclid(1.) * 7200.).round() as usize % 7200;
             layers[index] = vec![e];
         }
-        let (_, found, _) = search(&path, &layers, camera.fov, &|| false).unwrap();
+        let (_, found, _) = search(&path, &layers, camera.fov, 0., &|| false).unwrap();
         assert!((found.heading - camera.heading).cos() > 0.99999);
         assert!((found.pitch - camera.pitch).abs() < 0.005);
         for i in 1800..5400 {
             layers[i] = layers[(i + 3600) % 7200].clone();
         }
-        assert!(search(&path, &layers, camera.fov, &|| false).is_none());
+        assert!(search(&path, &layers, camera.fov, 0., &|| false).is_none());
     }
 
     #[test]

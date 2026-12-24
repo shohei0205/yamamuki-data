@@ -12,12 +12,13 @@ fn crop(image: egui::Rect, visible: egui::Rect) -> [f32; 4] {
     [origin.x, origin.y, size.x, size.y]
 }
 
-fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, crop: [f32; 4], mode: u32) {
-    let mut bytes = [0u8; 20];
+fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, crop: [f32; 4], mode: u32, opacity: u8) {
+    let mut bytes = [0u8; 24];
     for (slot, value) in bytes.chunks_exact_mut(4).zip(crop) {
         slot.copy_from_slice(&value.to_ne_bytes());
     }
-    bytes[16..].copy_from_slice(&mode.to_ne_bytes());
+    bytes[16..20].copy_from_slice(&mode.to_ne_bytes());
+    bytes[20..].copy_from_slice(&(f32::from(opacity) / 100.).to_ne_bytes());
     queue.write_buffer(buffer, 0, &bytes);
 }
 
@@ -60,9 +61,9 @@ impl Pipeline {
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: 20,
+                        array_stride: 24,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Uint32],
+                        attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Uint32,2=>Float32],
                     }],
                 },
                 primitive: Default::default(),
@@ -79,7 +80,7 @@ impl Pipeline {
             }),
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("photo comparison crop"),
-                size: 20,
+                size: 24,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -95,6 +96,7 @@ pub fn draw(
     photo: egui::TextureId,
     terrain: egui::TextureId,
     edges: bool,
+    opacity: u8,
 ) -> Option<egui::PaintCallback> {
     if !image.is_positive() || !rect.is_positive() {
         return None;
@@ -104,7 +106,7 @@ pub fn draw(
     let terrain = renderer.texture(&terrain)?.bind_group.clone();
     let pipeline = cache.get_or_insert_with(|| Pipeline::new(&state.device, state.target_format));
     let mode = u32::from(edges) | (u32::from(state.target_format.is_srgb()) << 1);
-    upload(&state.queue, &pipeline.1, crop(image, rect), mode);
+    upload(&state.queue, &pipeline.1, crop(image, rect), mode, opacity);
     Some(egui_wgpu::Callback::new_paint_callback(
         rect,
         Draw {
@@ -168,7 +170,9 @@ mod tests {
         let mut input = |at: usize| {
             let data: Vec<_> = (0..32)
                 .flat_map(|x| {
-                    if x >= at && x < 24 {
+                    if at == 6 && x == 3 {
+                        [43, 129, 201, 255]
+                    } else if x >= at && x < 24 {
                         [255u8; 4]
                     } else {
                         [0, 0, 0, 255]
@@ -203,13 +207,26 @@ mod tests {
             terrain: input(14),
             parameters: pipeline.1,
         };
-        for (mode, cropped) in [(0, false), (1, false), (0, true), (1, true)] {
+        for (mode, cropped, opacity) in [
+            (0, false, 50),
+            (1, false, 50),
+            (0, true, 50),
+            (1, true, 50),
+            (0, false, 0),
+            (0, false, 25),
+            (0, false, 75),
+            (0, false, 100),
+            (1, false, 0),
+            (1, false, 25),
+            (1, false, 75),
+            (1, false, 100),
+        ] {
             let window = if cropped {
                 [0.25, 0., 0.5, 1.]
             } else {
                 [0., 0., 1., 1.]
             };
-            upload(&queue, &draw.parameters, window, mode);
+            upload(&queue, &draw.parameters, window, mode, opacity);
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size,
@@ -271,19 +288,35 @@ mod tests {
             let bytes = slice.get_mapped_range();
 
             let pixel = |x: usize| &bytes[x * 4..x * 4 + 3];
-            if cropped && mode == 0 {
+            if mode == 1 {
+                // 地形の線がない場所では写真の色も写真だけにある輪郭も変わらない。
+                if !cropped {
+                    assert_eq!(pixel(3), [43, 129, 201]);
+                    assert_eq!(pixel(5), [0; 3]);
+                }
+                assert_eq!(pixel(6), [255; 3]);
+                assert_eq!(pixel(10), [255; 3]);
+                let red = ((f32::from(opacity) / 100.).powi(2) * 255.).round() as u8;
+                assert!(pixel(14)[0].abs_diff(red) <= 1);
+                assert_eq!(&pixel(14)[1..], [255; 2]);
+                if !cropped {
+                    assert_eq!(pixel(24)[0], 0);
+                    assert!(pixel(24)[1].abs_diff(255 - red) <= 1);
+                }
+            } else if opacity != 50 {
+                // 10 番目の画素は写真が白、地形が黒。18 番目は両方白。
+                let amount = (f32::from(opacity) / 50. - 1.).abs();
+                let expected = 1. - amount + if opacity > 50 { amount } else { 0. };
+                assert!(pixel(10)[0].abs_diff((expected * 255.).round() as u8) <= 1);
+                if opacity == 0 || opacity == 100 {
+                    assert_eq!(pixel(18), [255; 3]);
+                }
+            } else if cropped {
                 assert_eq!(pixel(3), [255; 3]);
                 assert_eq!(pixel(26), [255; 3]);
-            } else if cropped {
-                assert!(pixel(6)[0] < 100);
-                assert!(pixel(14)[0] < 100 && pixel(14)[1] > 240);
-            } else if mode == 0 {
+            } else {
                 assert_eq!(pixel(10), [255; 3]);
                 assert_eq!(pixel(18), [0; 3]);
-            } else {
-                assert!(pixel(6)[0] > 240 && pixel(6)[1] < 100);
-                assert!(pixel(14)[0] < 100 && pixel(14)[1] > 240 && pixel(14)[2] > 240);
-                assert_eq!(pixel(24), [255; 3]);
             }
         }
     }

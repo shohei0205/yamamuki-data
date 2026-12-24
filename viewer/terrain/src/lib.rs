@@ -2053,6 +2053,13 @@ pub struct Projection {
     camera: selection::Camera,
 }
 impl Projection {
+    fn cylinder_ray(&self, x: f64, y: f64) -> glam::DVec3 {
+        let c = &self.camera;
+        let (s, cos) = c.roll.sin_cos();
+        let angle = x * cos + y * s - c.yaw;
+        glam::DVec3::new(angle.sin(), x * s - y * cos - c.pitch.tan(), -angle.cos())
+    }
+
     /// 視点位置を固定し、掴んだ地点がカーソルへ来る方位・傾きだけを求める。
     pub fn observer_grab_angles(
         &self,
@@ -2154,6 +2161,18 @@ impl Projection {
                     return None;
                 }
             }
+        }
+        if c.cylindrical {
+            let v = d - back * c.distance;
+            let depth = v.x.hypot(v.z);
+            if !depth.is_finite() || depth <= 0.2 || depth > c.far_depth() { return None; }
+            let angle = v.x.atan2(-v.z) + c.yaw;
+            let scale = rect.height() as f64 / (2. * c.tan_half_fov());
+            let offset = egui::vec2(
+                (scale * angle.sin().atan2(angle.cos())) as f32,
+                (-scale * (v.y / depth + c.pitch.tan())) as f32,
+            );
+            return Some((rect.center() + egui::emath::Rot2::from_angle(c.roll as f32) * offset, scale / depth));
         }
         let depth = c.distance - d.dot(back);
         if !depth.is_finite() || depth <= (c.distance / 10000.).max(0.2) || depth > c.far_depth() {
@@ -2263,7 +2282,9 @@ impl Projection {
                 for col in 0..=8 {
                     let x = rect.width() as f64 * (col as f64 / 8. - 0.5);
                     let y = rect.height() as f64 * (row as f64 / 8. - 0.5);
-                    let ray = right * (x * f) - up * (y * f) - back;
+                    let ray = if c.cylindrical {
+                        self.cylinder_ray(x * f, y * f)
+                    } else { right * (x * f) - up * (y * f) - back };
                     if c.globe {
                         let origin = back * c.distance + glam::DVec3::Y * c.height;
                         // 視点を内包する高い標高球面の、地球の裏側の交点は視野に含めない。
@@ -2324,6 +2345,11 @@ impl Projection {
             // 水平より下を向く視線でも、地球の縁をかすめて外れることがある。
             return self.world_at_height(rect, p, 0.).is_none();
         }
+        if self.camera.cylindrical {
+            let f = 2. * self.camera.tan_half_fov() / rect.height() as f64;
+            let q = p - rect.center();
+            return self.cylinder_ray(q.x as f64 * f, q.y as f64 * f).y > 0.;
+        }
         let (sin_pitch, cos_pitch) = self.camera.pitch.sin_cos();
         let vertical = f64::from(rect.center().y - p.y) * 2. * self.camera.tan_half_fov()
             / f64::from(rect.height());
@@ -2344,9 +2370,9 @@ impl Projection {
         let right = c.right();
         let up = back.cross(right);
         let f = 2. * c.tan_half_fov() / rect.height() as f64;
-        let ray = right * ((p.x - rect.center().x) as f64 * f)
-            - up * ((p.y - rect.center().y) as f64 * f)
-            - back;
+        let x = (p.x - rect.center().x) as f64 * f;
+        let y = (p.y - rect.center().y) as f64 * f;
+        let ray = if c.cylindrical { self.cylinder_ray(x, y) } else { right * x - up * y - back };
         if c.globe {
             let origin = back * c.distance + glam::DVec3::Y * c.height;
             let p = globe::intersect(origin, ray, height)?;
@@ -2785,6 +2811,7 @@ impl TerrainView {
             c.yaw,
             c.pitch,
             c.roll,
+            f64::from(c.cylindrical),
             c.fov_y,
             c.viewport[0],
             c.viewport[1],
@@ -2834,7 +2861,7 @@ impl TerrainView {
         fov: f64,
         rect: egui::Rect,
     ) -> f64 {
-        self.set_rolled_observer_camera(world, height, yaw, pitch, fov, 0., rect)
+        self.set_rolled_observer_camera(world, height, yaw, pitch, fov, 0., false, rect)
     }
 
     pub fn set_rolled_observer_camera(
@@ -2845,10 +2872,12 @@ impl TerrainView {
         pitch: f64,
         fov: f64,
         roll: f64,
+        cylindrical: bool,
         rect: egui::Rect,
     ) -> f64 {
         let before = self.app.camera.clone();
         self.app.camera.roll = roll;
+        self.app.camera.cylindrical = cylindrical;
         if self.app.camera.set_observer(
             world.map(|v| v * shared_data::WORLD),
             height,
@@ -2856,7 +2885,7 @@ impl TerrainView {
             pitch,
             fov,
             [rect.width() as f64, rect.height() as f64],
-        ) || before.roll != roll {
+        ) || before.roll != roll || before.cylindrical != cylindrical {
             *self.app.live_camera.lock().unwrap() = Some(self.app.camera.clone());
             // 方角だけなら全方位の準備を中断せず、描画方向と未取得分の優先順位を変える。
             if !self.app.path.is_empty() && !before.same_preparation(&self.app.camera) {
@@ -3761,6 +3790,21 @@ mod projection_tests {
                 .boundary_segments(rect, [world(170.), world(180.)])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn panoramic_ground_pick_round_trips_beyond_ninety_degrees() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 400.));
+        let mut camera = selection::Camera::default();
+        camera.set_observer(selection::lonlat(139., 36.), 500., 0.3, 0.25, 1.1, [1600., 400.]);
+        camera.roll = 0.04;
+        camera.cylindrical = true;
+        let projection = Projection { camera };
+        for x in [80., 800., 1520.] {
+            let point = egui::pos2(x, 230.);
+            let world = projection.world_at_height(rect, point, 0.).unwrap();
+            assert!(projection.screen(rect, world, 0.).unwrap().distance(point) < 0.01);
+        }
     }
 
     #[test]

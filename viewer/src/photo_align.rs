@@ -11,6 +11,17 @@ struct Camera {
     pitch: f64,
     roll: f64,
     fov: f64,
+    panorama_aspect: f64,
+}
+
+// 円筒の周長を超えない範囲で、既存の縦画角に換算して保存する。
+pub fn max_fov(aspect: f64) -> f64 {
+    if aspect > 0. {
+        (2. * (std::f64::consts::PI / aspect).atan()).min(100f64.to_radians())
+            .max(crate::OBSERVER_MIN_FOV_DEGREES.to_radians())
+    } else {
+        100f64.to_radians()
+    }
 }
 
 impl Camera {
@@ -21,6 +32,7 @@ impl Camera {
             // 照合時は写真の点を地形の座標へ逆回転する。
             roll: -f64::from(rotation).to_radians(),
             fov: observer.fov,
+            panorama_aspect: observer.panorama_aspect,
         }
     }
     fn apply(self, observer: &mut Observer, rotation: &mut f32) {
@@ -35,6 +47,9 @@ impl Camera {
         let (s, c) = self.roll.sin_cos();
         let right = (x * c + y * s) * t;
         let up = (y * c - x * s) * t;
+        if self.panorama_aspect > 0. {
+            return (self.heading + right, (up - self.pitch.tan()).atan());
+        }
         let (s, c) = self.pitch.sin_cos();
         let forward = c + up * s;
         (
@@ -259,6 +274,7 @@ pub struct BatchPhoto {
     pub altitude: Option<f64>,
     pub heading: Option<f64>,
     pub focal: Option<u16>,
+    pub panorama: bool,
 }
 
 impl BatchPhoto {
@@ -281,6 +297,7 @@ impl BatchPhoto {
         let fov = self.focal.map(|mm| vertical_fov(mm, trace.aspect()));
         let before = Pose {
             camera: Camera {
+                panorama_aspect: if self.panorama { trace.aspect() } else { 0. },
                 heading: self.heading.unwrap_or(0.),
                 pitch: 0.,
                 roll: 0.,
@@ -363,7 +380,7 @@ fn refit_peaks(points: &[[f64; 2]], sky: &[f64], c: Camera) -> (f64, Camera) {
         let base = Camera {
             fov: (c.fov * (1. + f as f64 * 0.025)).clamp(
                 crate::OBSERVER_MIN_FOV_DEGREES.to_radians(),
-                100f64.to_radians(),
+                max_fov(c.panorama_aspect),
             ),
             ..c
         };
@@ -545,6 +562,8 @@ struct Evidence<'a> {
 impl Evidence<'_> {
     // 方角と焦点距離には誤差があるので、探索の範囲は狭めない。
     fn prior(&self, c: Camera) -> f64 {
+        // パノラマの撮影開始時の方角は、合成後の中央の方角とは限らない。
+        if c.panorama_aspect > 0. { return 0.; }
         let yaw = self
             .heading
             // 磁気の乱れが大きいときも、地形に合う方角を候補に残す。
@@ -618,7 +637,7 @@ impl Evidence<'_> {
                             _ => {
                                 c.fov = (c.fov * (1. + shift)).clamp(
                                     crate::OBSERVER_MIN_FOV_DEGREES.to_radians(),
-                                    100f64.to_radians(),
+                                    max_fov(c.panorama_aspect),
                                 )
                             }
                         }
@@ -772,10 +791,16 @@ fn search(
     );
     let mut seeds = Vec::new();
     let min = crate::OBSERVER_MIN_FOV_DEGREES.to_radians();
-    let max = 100f64.to_radians();
-    for fov in (0..=30)
-        .map(|i| (min * 1.125f64.powi(i)).min(max))
-        .chain([initial.fov, max])
+    let aspect = initial.panorama_aspect;
+    let max = max_fov(aspect);
+    // パノラマでは狭い画角の地形の一部分が偶然一致しやすい。
+    let min = if aspect > 0. { min.max(2. * (60f64.to_radians() / (2. * aspect)).atan()).min(max) } else { min };
+    let steps = if aspect > 0. { 120 } else { 30 };
+    for fov in (0..=steps)
+        .map(|i| if aspect > 0. {
+            (2. * ((60. + 2.5 * i as f64).to_radians() / (2. * aspect)).atan()).clamp(min, max)
+        } else { (min * 1.125f64.powi(i)).min(max) })
+        .chain([initial.fov.clamp(min, max), max])
         .chain(evidence.fov.map(|a| a.clamp(min, max)))
     {
         let count = (TAU / (fov / 36.)).ceil().clamp(360., 2400.) as usize;
@@ -785,6 +810,7 @@ fn search(
                 &coarse,
                 line,
                 Camera {
+                    panorama_aspect: aspect,
                     heading,
                     fov,
                     pitch: 0.,
@@ -934,6 +960,7 @@ mod tests {
     #[test]
     fn foreground_breaks_a_tie_between_identical_horizons() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 0.,
             pitch: 0.,
             roll: 0.,
@@ -967,6 +994,7 @@ mod tests {
     #[test]
     fn rejects_a_match_supported_by_only_a_small_section() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 0.,
             pitch: 0.,
             roll: 0.,
@@ -981,6 +1009,7 @@ mod tests {
     #[test]
     fn a_long_false_foreground_line_does_not_outvote_several_ridges() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 0.,
             pitch: 0.,
             roll: 0.,
@@ -1037,6 +1066,7 @@ mod tests {
             ..Default::default()
         };
         let recorded = Camera {
+            panorama_aspect: 0.,
             heading: evidence.heading.unwrap(),
             pitch: 0.,
             roll: 0.,
@@ -1053,6 +1083,7 @@ mod tests {
     #[test]
     fn mismatch_at_a_peak_costs_more_than_on_a_flat_section() {
         let camera = Camera {
+            panorama_aspect: 0.,
             heading: 0.,
             pitch: 0.,
             roll: 0.,
@@ -1079,6 +1110,26 @@ mod tests {
     }
 
     #[test]
+    fn cylindrical_search_recovers_horizontal_field_across_north() -> Result<()> {
+        let line: Vec<_> = (0..7200).map(|i| {
+            let a = TAU * i as f64 / 7200.;
+            0.04 * (a * 5.).sin() + 0.025 * (a * 13.).cos() + 0.009 * (a * 31.).sin()
+        }).collect();
+        let width = 213f64.to_radians();
+        let heading = 350f64.to_radians();
+        let points: Vec<_> = (0..600).map(|i| {
+            let u = (i as f64 + 0.5) / 600. - 0.5;
+            let e = sample(&line, heading + u * width);
+            [u * 8., (e.tan() + 0.06) * 8. / width]
+        }).collect();
+        let initial = Camera { heading: 1., pitch: 0., roll: 0., fov: 0.6, panorama_aspect: 4. };
+        let best = search(&points, &line, initial, &Evidence::default())?[0];
+        assert!((best.heading - heading).cos() > 0.99995, "{best:?}");
+        assert!((8. * (best.fov / 2.).tan() - width).abs() < 0.02, "{best:?}");
+        Ok(())
+    }
+
+    #[test]
     fn synthetic_photo_recovers_heading_pitch_roll_and_zoom() -> Result<()> {
         let line: Vec<_> = (0..7200)
             .map(|i| {
@@ -1091,6 +1142,7 @@ mod tests {
             })
             .collect();
         let truth = Camera {
+            panorama_aspect: 0.,
             heading: 6.19,
             pitch: -0.11,
             roll: 0.045,
@@ -1107,6 +1159,7 @@ mod tests {
         }
         let points = detect::extract(&photo)?.0;
         let initial = Camera {
+            panorama_aspect: 0.,
             heading: 1.,
             pitch: 0.,
             roll: 0.,
@@ -1128,6 +1181,7 @@ mod tests {
         assert!((best.roll - truth.roll).abs() < 0.02, "{best:?}");
         // 別の標高で見つけた方角を出発点にして、上下・回転・画角も合わせ直す。
         let seed = Camera {
+            panorama_aspect: 0.,
             heading: truth.heading + 0.008,
             pitch: 0.12,
             roll: -0.11,

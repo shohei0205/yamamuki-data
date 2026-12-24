@@ -11,8 +11,9 @@ use std::{
 };
 use yamamuki_terrain_view::PhotoTerrain;
 
-fn camera(c: Calibration) -> Camera {
+fn camera(c: Calibration, panorama_aspect: f64) -> Camera {
     Camera {
+        panorama_aspect,
         heading: -c.yaw,
         pitch: c.pitch,
         roll: -f64::from(c.roll).to_radians(),
@@ -32,9 +33,10 @@ fn metrics(
     rect: Rect,
     sky: &[f64],
     distances: &[f64],
+    panorama_aspect: f64,
 ) -> Value {
-    let a = camera(manual);
-    let b = camera(result);
+    let a = camera(manual, panorama_aspect);
+    let b = camera(result, panorama_aspect);
     let dx = result.offset[0] - manual.offset[0];
     let dy = result.offset[1] - manual.offset[1];
     let dz = result.height - manual.height;
@@ -93,7 +95,7 @@ fn evaluate(
         &stop,
     )?;
     let (sky, distance, _) = data.layers_at(world, m.height);
-    let score = |c| metrics(m, c, rect, &sky, &distance);
+    let score = |c| metrics(m, c, rect, &sky, &distance, if exif.panorama { w as f64 / h as f64 } else { 0. });
     let error = score(found);
     let original = r.original.as_ref().map(|o| score(o.value));
     let delta = original
@@ -253,7 +255,7 @@ mod tests {
             aligned: true,
         };
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1600., 1000.));
-        let compare = |result| metrics(c, result, rect, &[0.], &[1000.]);
+        let compare = |result| metrics(c, result, rect, &[0.], &[1000.], 0.);
         assert_eq!(compare(c)["median_px"], 0.);
         assert_eq!(compare(Calibration { height: 110., ..c })["median_px"], 5.);
         assert_eq!(

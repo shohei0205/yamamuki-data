@@ -4,6 +4,47 @@ use eframe::egui;
 
 pub(super) type Line = Vec<[f64; 2]>;
 
+// 横に長い写真では雲や手前の木を横切って一本の線を引かず、
+// 空から遠景の青い斜面へ変わる点を、近くの列でも続いている場所だけ残す。
+pub(super) fn panorama_horizon(image: &egui::ColorImage) -> Option<Line> {
+    let [w, h] = image.size;
+    if w < 48 || h < 24 { return None; }
+    let mut rows = vec![None; w];
+    for x in 1..w-1 {
+        let color = |y: usize| {
+            let mut light = 0.;
+            let mut blue = 0.;
+            for u in x-1..=x+1 {
+                let p = image[(u, y)];
+                light += (p.r() as f32 + p.g() as f32 + p.b() as f32) / 9.;
+                blue += (p.b() as f32 - p.r() as f32) / 3.;
+            }
+            (light, blue)
+        };
+        let mut best = 9.;
+        for y in 2..h-2 {
+            let (above, a) = color(y-1);
+            let (below, b) = color(y+1);
+            let score = (above - below).min(45.) * ((b - 30.) / 30.).clamp(0., 1.)
+                * ((b - a + 5.) / 30.).clamp(0., 1.) * ((above - 105.) / 50.).clamp(0., 1.);
+            if score > best {
+                best = score;
+                rows[x] = Some(y);
+            }
+        }
+    }
+    let mut points = Vec::new();
+    for (x, &row) in rows.iter().enumerate() {
+        let Some(y) = row else { continue };
+        let votes = rows[x.saturating_sub(6)..(x+7).min(w)].iter()
+            .filter(|r| r.is_some_and(|v| v.abs_diff(y) <= 3)).count();
+        if votes >= 6 {
+            points.push([(2. * x as f64 + 1. - w as f64) / h as f64, 1. - 2. * y as f64 / h as f64]);
+        }
+    }
+    (points.len() * 2 >= w).then_some(points)
+}
+
 pub(super) fn extract(image: &egui::ColorImage) -> Result<(Line, Vec<Line>)> {
     let [w, h] = image.size;
     ensure!(w >= 48 && h >= 24, "写真が小さすぎます");
@@ -249,6 +290,29 @@ fn track(scores: &[f32], w: usize, h: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panorama_skips_clouds_and_occluded_columns() {
+        let mut image = egui::ColorImage::new([480, 100], egui::Color32::WHITE);
+        for x in 0usize..480 {
+            let ridge = 44 + x.abs_diff(240) / 30;
+            for y in 12..100 {
+                image[(x, y)] = if (210..260).contains(&x) {
+                    egui::Color32::DARK_GREEN
+                } else if y < ridge {
+                    egui::Color32::from_gray(160)
+                } else {
+                    egui::Color32::from_rgb(70, 115, 150)
+                };
+            }
+        }
+        let points = panorama_horizon(&image).unwrap();
+        assert!(points.len() > 400);
+        for [x, y] in points {
+            assert!(x.abs() > 0.35);
+            assert!(((1. - y) * 50. - (44. + x.abs() * 50. / 30.)).abs() <= 2.);
+        }
+    }
+
     #[test]
     fn follows_sunlit_ridge_across_a_short_gap() -> Result<()> {
         let mut image = egui::ColorImage::new([240, 240], egui::Color32::from_gray(230));

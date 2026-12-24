@@ -2,7 +2,7 @@
 struct Sample {original:vec4<f32>,adjusted:vec4<f32>}
 struct Record {bounds:vec4<f32>,data:vec4<u32>,neighbors:vec4<u32>,tile:vec4<f32>,tile_end:vec4<f32>,draw:vec4<u32>,transition:vec4<u32>,blend_data:vec4<u32>}
 struct Patch {bounds:vec4<f32>,edges:vec4<f32>,origins:vec4<f32>,lines:vec4<f32>}
-struct View {matrix:mat4x4<f32>,offset:vec4<f32>,settings:vec4<f32>,flags:vec4<u32>,extra:vec4<u32>,earth:vec4<f32>,eye:vec4<f32>,frame:vec4<f32>,surfaceEye:vec4<f32>,crop:vec4<f32>}
+struct View {matrix:mat4x4<f32>,offset:vec4<f32>,settings:vec4<f32>,flags:vec4<u32>,extra:vec4<u32>,earth:vec4<f32>,eye:vec4<f32>,frame:vec4<f32>,surfaceEye:vec4<f32>,crop:vec4<f32>,panorama:vec4<f32>}
 @group(0) @binding(0) var positions:texture_2d<f32>;
 @group(0) @binding(1) var<storage,read> atlas:array<Sample>;
 @group(0) @binding(2) var<storage,read> records:array<Record>;
@@ -53,7 +53,7 @@ fn meshHeight(q:vec2<f32>,owner:u32)->vec2<f32>{
   let mesh=meshHeight(q.xy,owner);
   height=select(surface(q.xy,owner).x,mesh.x,mesh.y>0.)+2.;
  }
- let clip=view.matrix*vec4(earthLocal(q.xy,height),1.);
+ let clip=photoClip(earthLocal(q.xy,height));
  if clip.w<=0.||clip.z<0.||clip.z>clip.w{result[id]=vec4(0.);return;}
  let uv=vec2(clip.x/clip.w*.5+.5,.5-clip.y/clip.w*.5);
  if any(uv<vec2(0.))||any(uv>=vec2(1.)){result[id]=vec4(uv,height,0.);return;}
@@ -63,7 +63,7 @@ fn meshHeight(q:vec2<f32>,owner:u32)->vec2<f32>{
  for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
   let pixel=clamp(center+vec2(x,y),vec2(0),size-vec2(1));let terrain=textureLoad(positions,pixel,0);
   if terrain.w==0.{visible=true;continue;}
-  let terrainClip=view.matrix*vec4(earthLocal(terrain.xy,abs(terrain.w)-10000.),1.);
+  let terrainClip=photoClip(earthLocal(terrain.xy,abs(terrain.w)-10000.));
   if clip.w<=terrainClip.w+max(.75,clip.w*.00001){visible=true;}
  }}
  result[id]=vec4(view.crop.xy+uv*view.crop.zw,height,select(0.,1.,visible));
