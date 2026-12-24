@@ -1,3 +1,4 @@
+pub mod photo;
 pub mod range_archive;
 
 use anyhow::{Result, ensure};

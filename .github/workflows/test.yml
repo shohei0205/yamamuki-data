@@ -120,8 +120,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Rust stable を準備
         run: rustup update stable
-      - name: SQLiteと抽出のテスト
-        run: cargo +stable test --locked --release --manifest-path surface/Cargo.toml -p yamamuki-data-sqlite -p surface-tool
+      - name: SQLiteと写真の取得・収録・ズーム別分割を検証
+        run: cargo +stable test --locked --release --manifest-path surface/Cargo.toml -p yamamuki-data-sqlite -p surface-tool -p surface-gsi-photo
       - name: 公開テスト用SQLiteを生成
         run: |
           mkdir -p build/surface/release-test

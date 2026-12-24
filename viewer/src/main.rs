@@ -2644,9 +2644,11 @@ impl eframe::App for Viewer {
         let mut close_points = false;
         let mut close_terrain = false;
         let mut close_range = None;
-        let sidebar = egui::SidePanel::left(panel_id).resizable(true).default_width(default_width).min_width(240.);
+        // 左ペインを縮めたときも、操作列の隣にレイヤー名の幅を残す。
+        let min_width = surface::LAYER_CONTROLS_WIDTH + 124.;
+        let sidebar = egui::SidePanel::left(panel_id).resizable(true).default_width(default_width).min_width(min_width);
         let sidebar = if self.photo_overlay.is_some() {
-            sidebar.max_width((ctx.available_rect().width() * 0.5).max(240.))
+            sidebar.max_width((ctx.available_rect().width() * 0.5).max(min_width))
         } else {
             sidebar
         };

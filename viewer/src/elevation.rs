@@ -525,7 +525,7 @@ impl Layer {
 
     pub fn level_controls(&mut self, ui: &mut egui::Ui, zoom: f64, lod: map::Lod) {
         egui::ComboBox::from_id_salt("elevation-lod")
-            .width(ui.available_width().min(88.))
+            .width(ui.available_width())
             .truncate()
             .selected_text(self.lod_label(zoom, lod))
             .show_ui(ui, |ui| {

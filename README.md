@@ -9,7 +9,7 @@
 | 種類 | 収録内容 |
 |---|---|
 | [地点データ](points/README.md) | 山頂などの地点の名称・座標・標高 |
-| [地表データ](surface/README.md) | 森林・水域・陰影の画像タイルと、標高を記録したタイル |
+| [地表データ](surface/README.md) | 森林・水域・陰影・写真の画像タイルと、標高を記録したタイル |
 | [地形データ](terrain/README.md) | 自由配置の制御点で山の起伏を再現する標高タイル |
 
 収録対象、データ本体の形式、ダウンロード先、生成・公開手順、検査基準は、種類ごとの文書にまとめる。
@@ -66,9 +66,9 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 | Draft | `[draft] <データ名>-<UTC日時>-<Run ID>-<試行番号>` |
 | 試用公開（Pre-release）・正式公開 | `<データ名>-<UTC日時>-<Run ID>-<試行番号>` |
 
-データ名は `osm-peaks`・`gsi-peaks`・`esa-worldcover`・`viewer`。UTC日時は `yyyyMMddTHHmmssZ`、Run IDと試行番号はGitHub Actionsの実行情報を使う。例：`[draft] osm-peaks-20261112T000032Z-43123965055-1`。試用公開時に先頭の `[draft] ` だけを外し、正式公開でも同じ名前を維持する。
+データ名は `osm-peaks`・`gsi-peaks`・`esa-worldcover`・`gsi-photo`・`viewer`。UTC日時は `yyyyMMddTHHmmssZ`、Run IDと試行番号はGitHub Actionsの実行情報を使う。例：`[draft] osm-peaks-20261112T000032Z-43123965055-1`。試用公開時に先頭の `[draft] ` だけを外し、正式公開でも同じ名前を維持する。
 
-地表はローカルからDraftを添付する時点では `[draft] <配布ID>-<UTC日時>` の仮名（配布IDは `esa-worldcover` または `gsi-elevation`）を使い、加工・検査Actionの実行時UTC日時・Run ID・試行番号から配布識別子を確定する。manifestの `version`・`datasets[].dataVersion`、SQLiteの `data_version`、Releaseの予定タグと表示名は同じ識別子を使う。加工の再実行では識別子と名前を維持する。
+地表はローカルからDraftを添付する時点では `[draft] <配布ID>-<UTC日時>` の仮名（配布IDは `esa-worldcover`・`gsi-photo`・`gsi-elevation`）を使い、加工・検査Actionの実行時UTC日時・Run ID・試行番号から配布識別子を確定する。manifestの `version`・`datasets[].dataVersion`、SQLiteの `data_version`、Releaseの予定タグと表示名は同じ識別子を使う。加工の再実行では識別子と名前を維持する。
 
 `[draft] ` はRelease名だけに付ける。タグの予定名・添付ファイル名・manifest内のURLには付けない。Draft時点ではGitタグの実体を作らず、予定のタグ名と対象コミットSHAだけを記録する。Draftを削除すれば同じ版で作り直せる。Gitタグは試用公開時に対象コミットSHAで確定し、正式公開まで同じものを維持する。データ版はSQLiteやmanifestのメタデータで管理する。
 
@@ -209,6 +209,7 @@ CI の「共通：文字形式の確認」はすべての PR で文字コード�
 | GSI の概略提供範囲の位置合わせに用いた情報 | 出典：地球地図日本 第2.1版（国土地理院）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [地球地図日本](https://www.gsi.go.jp/kankyochiri/gm_jpn.html)。6島の陸域重心を位置合わせに使用 |
 | ESA WorldCover 由来の地表データ（森林・水域） | © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | [ESA WorldCover の出典とライセンス](surface/esa_worldcover/README.md#出典とライセンス)。分類・穴埋め・ノイズ除去・縮小を行って作成 |
 | 国土地理院の標高タイル由来の陰影・地表分類の補助情報 | 地理院タイル（標高タイル）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [ESA WorldCover の出典とライセンス](surface/esa_worldcover/README.md#出典とライセンス)。DEM10Bから陰影を生成し、地表分類の補助判定にも使用 |
+| 国土地理院の写真（衛星画像） | 地理院タイル（写真）。世界衛星モザイク画像（NASA LP DAAC・USGS EROS）、Landsat8 画像（GSI・TSIC・GEO Grid/AIST・USGS）、海底地形（GEBCO） | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)と[写真の出所表示](https://maps.gsi.go.jp/development/ichiran.html) | [写真の出典とライセンス](surface/gsi_photo/README.md#出典とライセンス)。日本周辺の JPEG を非可逆 WebP に変換して収録 |
 | 国土地理院の標高タイル由来の地表データ（標高） | 地理院タイル（標高タイル）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [標高データの生成と配布](surface/gsi_elevation/README.md#全国標高-sqlite-の生成と配布)。DEM10B の標高を量子化し、可逆 WebP で収録 |
 | 国土地理院の標高タイル由来の地形 | 地理院タイル（標高タイル）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [国土地理院DEMの出典とライセンス](terrain/gsi_dem/README.md#出典とライセンス)。山頂・稜線を保つ平滑化（最大15m）を行い、標高を自由配置の制御点へ適合し、上下の許容誤差で削減・差分圧縮 |
 | 日本百名山の山名一覧 | Wikipedia「日本百名山」の投稿者 | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) | [GSI 山頂](points/gsi-peaks/README.md#出典とライセンス)・[OSM 山頂](points/osm-peaks/README.md#出典とライセンス) |

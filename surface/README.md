@@ -7,6 +7,7 @@
 | 対象・取得元 | 状態 | 詳細 |
 |---|---|---|
 | ESA WorldCover による日本全国の地表 | 森林・水域・陰影を収録した全国 SQLite をローカルで生成・検査し、Release で配布できる | [esa_worldcover](esa_worldcover/README.md) |
+| 国土地理院の写真 | ESA WorldCover と同じ範囲の衛星画像を非可逆 WebP で収録し、ズーム別に配布できる | [gsi_photo](gsi_photo/README.md) |
 | 国土地理院の全国標高 | 標高のみを可逆 WebP で収録した全国 SQLite（z5〜z12）を別 Release で配布する | [gsi_elevation](gsi_elevation/README.md#全国標高-sqlite-の生成と配布) |
 
 ## データを取得して利用する
@@ -29,6 +30,7 @@ surface/
   tools/            検査・manifest 作成・SQLite 統合を行う surface-tool
   scripts/          共通の配布準備・公開と元データの取得スクリプト
   esa_worldcover/   ESA WorldCover を使う地表データ
+  gsi_photo/        国土地理院の写真の取得・収録・配布設定
   gsi_elevation/   全国標高 SQLite の生成・配布設定と比較用ツール
 ```
 
@@ -44,6 +46,7 @@ surface/
 
 - [共通の確認](../README.md#変更の確かめ方)
 - [ESA WorldCover の確認](esa_worldcover/README.md#検査)
+- [写真の生成と分割のテスト](gsi_photo/README.md#確認)
 - [標高データの生成テスト](gsi_elevation/README.md#確認)と[生成した SQLite の検査](gsi_elevation/README.md#全国標高-sqlite-の生成と配布)
 - [データビューワの確認](../viewer/README.md#確認)
 
