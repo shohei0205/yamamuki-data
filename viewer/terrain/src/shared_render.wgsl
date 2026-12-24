@@ -1,5 +1,5 @@
 struct Sample { original: vec4<f32>, adjusted: vec4<f32> }
-struct View { matrix: mat4x4<f32>, offset: vec4<f32>, settings: vec4<f32>, flags: vec4<u32>, extra:vec4<u32>, earth:vec4<f32>, eye:vec4<f32>, frame:vec4<f32>, surfaceEye:vec4<f32> }
+struct View { matrix: mat4x4<f32>, offset: vec4<f32>, settings: vec4<f32>, flags: vec4<u32>, extra:vec4<u32>, earth:vec4<f32>, eye:vec4<f32>, frame:vec4<f32>, surfaceEye:vec4<f32>, crop:vec4<f32>, panorama:vec4<f32> }
 struct Patch { bounds:vec4<f32>, edges:vec4<f32>, origins:vec4<f32>, lines:vec4<f32> }
 struct Record { bounds:vec4<f32>, data:vec4<u32>, neighbors:vec4<u32>, tile:vec4<f32>, tile_end:vec4<f32>, draw:vec4<u32>, transition:vec4<u32>, blend_data:vec4<u32> }
 @group(0) @binding(0) var<storage,read> samples: array<Sample>;
@@ -73,6 +73,19 @@ struct Varying {
  @location(3) bary:vec3<f32>,
  @location(4) uv: vec2<f32>,
  @location(5) baseHeight: f32,
+}
+// 地形の頂点と山名の遮蔽判定で同じ円筒座標を使う。
+fn photoClip(p:vec3<f32>)->vec4<f32>{
+ if view.panorama.w<=0. {return view.matrix*vec4(p,1.);}
+ let v=p-view.eye.xyz;
+ let d=max(length(v.xz),.0001);
+ let a=atan2(v.x,-v.z)+view.panorama.x;
+ let q=vec2(atan2(sin(a),cos(a)),v.y/d+view.panorama.y);
+ let s=sin(view.panorama.z);let c=cos(view.panorama.z);
+ let xy=vec2(c*q.x+s*q.y,c*q.y-s*q.x);
+ let uv=vec2(.5)+xy/vec2(view.panorama.w,-1.)/(2.*view.frame.z);
+ let ndc=((uv-view.crop.xy)/view.crop.zw-vec2(.5))*vec2(2.,-2.);
+ return vec4(ndc*d,.2,d);
 }
 fn sampleAt(q:vec2<f32>,id:u32)->vec3<f32>{
  let r=records[id];let n=r.data.y;
@@ -416,7 +429,7 @@ fn meshVertex(id:u32,part:Patch,owner:u32)->Varying{
  }
  let field=boundaryField(q,stepX,originX,stepY,originY,owner);
  let p=vec3(q.x*view.offset.z,field.x,q.y*view.offset.z);
- var out:Varying;out.clip=view.matrix*vec4(earthLocal(q,field.x),1.);out.position=p;
+ var out:Varying;out.clip=photoClip(earthLocal(q,field.x));out.position=p;
  out.normal=normalize(vec3(-field.y/view.offset.z,1.,-field.z/view.offset.z));
  // 評価区画の分割線ではなく、読み込んだ元タイルの境界を表示する。
  out.height=field.x;out.baseHeight=field.x;out.uv=(q-records[owner].tile.xy)/records[owner].tile.z;
@@ -448,7 +461,7 @@ fn lowerGroundAtEye(input:Varying)->Varying{
  let weight=1.-t*t*(3.-2.*t);
  v.height-=cut*weight;
  v.position.y=v.height;
- v.clip=view.matrix*vec4(earthLocal(v.position.xz/view.offset.z,v.height),1.);
+ v.clip=photoClip(earthLocal(v.position.xz/view.offset.z,v.height));
  let gradient=(6.*cut*t*(1.-t)/(radius-innerRadius))*delta/max(distance,.0001);
  let followsTerrain=!hasSurroundings&&fallbackHeight>requestedHeight&&fallbackHeight<clearanceHeight;
  let terrainWeight=1.-select(weight,0.,followsTerrain);
@@ -474,7 +487,21 @@ fn isOverview()->bool{return (view.extra.w&256u)==0u;}
 fn hiddenTerrain()->Fragment{
  return Fragment(vec4(.787412,.879100,.955105,1.),vec4(0.));
 }
+fn panoramaRay(pixel:vec2<f32>)->vec2<f32>{
+ let uv=view.crop.xy+pixel/view.frame.xy*view.crop.zw;
+ let q=(uv-vec2(.5))*vec2(view.panorama.w,-1.)*(2.*view.frame.z);
+ let s=sin(view.panorama.z);let c=cos(view.panorama.z);
+ return vec2(c*q.x-s*q.y-view.panorama.x,s*q.x+c*q.y-view.panorama.y);
+}
+// 背面の折り返しをまたいで画面全体に伸びる三角形を除く。
+fn acrossSeam(v:Varying)->bool{
+ if view.panorama.w<=0. {return false;}
+ let a=panoramaRay(v.clip.xy).x;
+ let dir=earthLocal(v.position.xz/view.offset.z,v.height).xz-view.eye.xz;
+ return dot(dir,vec2(sin(a),-cos(a)))<.99*length(dir);
+}
 @fragment fn fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
+ if acrossSeam(v){discard;}
  if isOverview()&&cameraGround.x>0.{discard;}
  if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if !front{
@@ -520,10 +547,11 @@ fn hiddenTerrain()->Fragment{
  let v=controls[triangles[id]];
  let q=records[view.flags.w].tile.xy+v.xy;
  let p=vec3(q.x*view.offset.z,v.z,q.y*view.offset.z);
- var out:Varying;out.clip=view.matrix*vec4(earthLocal(q,v.z),1.);out.position=p;out.height=v.z;out.baseHeight=v.z;out.normal=vec3(0.,1.,0.);
+ var out:Varying;out.clip=photoClip(earthLocal(q,v.z));out.position=p;out.height=v.z;out.baseHeight=v.z;out.normal=vec3(0.,1.,0.);
  out.uv=(q-records[view.flags.w].tile.xy)/records[view.flags.w].tile.z;out.bary=vec3(select(0.,1.,id%3u==0u),select(0.,1.,id%3u==1u),select(0.,1.,id%3u==2u));return lowerGroundAtEye(out);
 }
 @fragment fn control_fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
+ if acrossSeam(v){discard;}
  if isOverview()&&cameraGround.x>0.{discard;}
  if coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if any(v.uv<vec2(0.))||any(v.uv>vec2(1.)){discard;}
@@ -565,7 +593,13 @@ struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32
 @fragment fn globe_fs(@builtin(position)pixel:vec4<f32>)->GlobeFragment{
  if isOverview()&&cameraGround.x>0.{discard;}
  let back=normalize(view.eye.xyz-vec3(0.,view.eye.w,0.));let right=normalize(vec3(back.z,0.,-back.x));let up=cross(back,right);
- let ray=right*((pixel.x-view.frame.x*.5)*2.*view.frame.z/view.frame.y)-up*((pixel.y-view.frame.y*.5)*2.*view.frame.z/view.frame.y)-back;
+ let fullSize=view.frame.xy/view.crop.zw;
+ let centered=pixel.xy+(view.crop.xy-vec2(.5))*fullSize;
+ var ray=right*(centered.x*2.*view.frame.z/fullSize.y)-up*(centered.y*2.*view.frame.z/fullSize.y)-back;
+ if view.panorama.w>0. {
+  let angle=panoramaRay(pixel.xy);
+  ray=vec3(sin(angle.x),angle.y,-cos(angle.x));
+ }
  let origin=view.eye.xyz;let r=view.earth.z;let a=dot(ray,ray);let b=dot(origin,ray)+r*ray.y;
  let c=origin.x*origin.x+origin.z*origin.z+origin.y*(2.*r+origin.y);let disc=b*b-a*c;
  let closest=sqrt(max(dot(origin+vec3(0.,r,0.),origin+vec3(0.,r,0.))-b*b/a,0.))-r;
@@ -582,7 +616,7 @@ struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32
  let q=vec2(dx,-r*merc);
  let rim=pow(1.-clamp(dot(normalize(p+vec3(0.,r,0.)),normalize(-ray)),0.,1.),4.);
  let base=mix(vec3(.36,.43,.30),vec3(.11,.29,.48),rim*.5);
- let clip=view.matrix*vec4(p,1.);
+ let clip=photoClip(p);
  // 陰影の符号で地形の面と背景の球面を区別する。
  return GlobeFragment(vec4(base,1.),vec4(q,-1.,10000.),clamp(clip.z/clip.w,0.,1.));
 }

@@ -15,6 +15,11 @@ pub struct Camera {
     pub distance: f64,
     pub yaw: f64,
     pub pitch: f64,
+    /// 写真に重ねる地形の時計回りの回転角（ラジアン）。
+    #[serde(default)]
+    pub roll: f64,
+    #[serde(default)]
+    pub cylindrical: bool,
     pub viewport: [f64; 2],
     pub maximum: u32,
     pub auto: bool,
@@ -75,6 +80,8 @@ impl Default for Camera {
             distance: 3600000.0,
             yaw: 0.0,
             pitch: 0.85,
+            roll: 0.,
+            cylindrical: false,
             viewport: [1200.0, 800.0],
             maximum: 13,
             auto: true,
@@ -129,6 +136,8 @@ impl Camera {
             || self.pitch != pitch
             || self.viewport != viewport;
         self.observer = false;
+        self.roll = 0.;
+        self.cylindrical = false;
         self.fov_y = std::f64::consts::FRAC_PI_4;
         self.center = next;
         self.viewport = viewport;
@@ -217,6 +226,12 @@ impl Camera {
         self.center[0] -= x * cos - y * sin;
         self.center[1] += x * sin + y * cos;
     }
+    pub fn right(&self) -> DVec3 {
+        let right = DVec3::new(self.yaw.cos(), 0., -self.yaw.sin());
+        if self.roll == 0. { return right; }
+        let (s, c) = self.roll.sin_cos();
+        right * c + self.back().cross(right) * s
+    }
     pub fn back(&self) -> DVec3 {
         DVec3::new(
             self.pitch.cos() * self.yaw.sin(),
@@ -247,10 +262,26 @@ impl Camera {
         self.visible_depth_impl(bounds, false).is_some()
     }
     fn visible_depth_impl(&self, bounds: [f64; 4], need_depth: bool) -> Option<f64> {
+        if self.cylindrical && self.observer {
+            // 透視投影の視錐台では背面の山が消える。方角の範囲をタイルの外接円で判定する。
+            let eye = self.eye();
+            let x = (bounds[0] + bounds[2]) * 0.5 - eye[0];
+            let z = (bounds[1] + bounds[3]) * 0.5 - eye[1];
+            let radius = 0.5 * (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]);
+            let distance = x.hypot(z);
+            let span = self.tan_half_fov() * (self.viewport[0] / self.viewport[1] + self.roll.sin().abs());
+            if distance > radius {
+                let angle = x.atan2(-z) + self.yaw;
+                if angle.cos().clamp(-1., 1.).acos() > span + (radius / distance).asin() + 0.15 {
+                    return None;
+                }
+            }
+            return self.preparation_depth(bounds);
+        }
         if self.globe && bounds[2] - bounds[0] > crate::globe::RADIUS * 0.5 {
             return Some(0.2);
         }
-        let right = DVec3::new(self.yaw.cos(), 0., -self.yaw.sin());
+        let right = self.right();
         let back = self.back();
         let up = back.cross(right);
         let scale = self.scale();
@@ -785,6 +816,33 @@ mod tests {
             select_with_coverage(&catalog, &narrow, &children, |_, _| true),
             children
         );
+    }
+
+    #[test]
+    fn photo_zoom_selects_finer_tiles_and_zoom_out_restores_parent() {
+        let world = lonlat(138.727, 35.36);
+        let side = WORLD / 1024.;
+        let x = (world[0] / side) as i32 + 2;
+        let y = (world[1] / side) as i32;
+        let parent = (10, x, y);
+        let mut catalog = HashMap::from([(parent, 1)]);
+        for dx in 0..2 {
+            for dy in 0..2 {
+                catalog.insert((11, x * 2 + dx, y * 2 + dy), 1);
+            }
+        }
+        let mut camera = Camera::default();
+        camera.set_observer(world, 300., 0., 0., 1., [1200., 800.]);
+        // 全体表示では許容誤差の 75%、2 倍で 150% になる地形。
+        let error = camera.projected(parent).1;
+        camera.level_errors_m[4] *= 0.75 * 3. / camera.lod_quality / error;
+        assert_eq!(select(&catalog, &camera), [parent]);
+        camera.set_observer(world, 300., 0., 0., 1., [2400., 1600.]);
+        let detail = select(&catalog, &camera);
+        assert_eq!(detail.len(), 4);
+        assert!(detail.iter().all(|key| key.0 == 11));
+        camera.set_observer(world, 300., 0., 0., 1., [1200., 800.]);
+        assert_eq!(select(&catalog, &camera), [parent]);
     }
 
     #[test]

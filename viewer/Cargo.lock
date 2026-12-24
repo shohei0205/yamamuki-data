@@ -4836,6 +4836,8 @@ dependencies = [
  "reqwest",
  "resvg",
  "rfd",
+ "ron",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",

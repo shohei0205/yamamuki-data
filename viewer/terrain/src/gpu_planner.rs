@@ -269,7 +269,7 @@ impl Planner {
             (camera.center[i] - f64::from(center[i]) * unit) as f32
         });
         let latitude = crate::globe::latitude(camera.center[1]);
-        let right = glam::DVec3::new(camera.yaw.cos(), 0., -camera.yaw.sin());
+        let right = camera.right();
         let back = camera.back();
         let up = back.cross(right);
         let eye = camera.eye();
