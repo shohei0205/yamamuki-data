@@ -3697,6 +3697,38 @@ mod tests {
     }
 
     #[test]
+    fn photo_auto_lod_uses_nearest_available_ancestor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("photo.sqlite3");
+        let conn = Connection::open(&path)?;
+        db::initialize(&conn)?;
+        conn.execute_batch(r#"
+            INSERT INTO datasets VALUES (1,'gsi-photo-japan','surface','写真','1',1,'{}');
+            INSERT INTO surface_layers VALUES (1,1,'photo','rgb',0,'[]','{"webpQuality":85,"completeTileExtent":true}');
+            INSERT INTO surface_levels VALUES
+                (1,1,5,'z5',2),(1,1,6,'z6',2),(1,1,7,'z7',2),(1,1,8,'z8',2);
+        "#)?;
+        for (z, gray) in [(5, 50), (6, 100), (8, 200)] {
+            let mut png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png, 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.write_header()?.write_image_data(&[gray; 12])?;
+            conn.execute("INSERT INTO surface_tiles VALUES (1,1,?1,0,0,1,?2)", (z, png))?;
+        }
+        let source = Source::open(path)?;
+        let at = |x, auto| {
+            composite(&conn, &source.datasets[0], Tile { z: 8, x, y: 0 }, 2, &[Some(8)], false, &[auto])
+        };
+        for (x, gray) in [(0, 200), (3, 100), (4, 50)] {
+            let image = at(x, true)?.image.context("写真が表示される")?;
+            assert_eq!(interior(&image), vec![egui::Color32::from_gray(gray); 4]);
+        }
+        assert!(at(3, false)?.image.is_none());
+        assert!(at(10, true)?.image.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn photo_layer_uses_japanese_name_only_for_rgb() {
         assert_eq!(layer_name("photo", "rgb"), Some("写真"));
         assert_eq!(layer_name("photo", "mask"), None);
