@@ -105,7 +105,7 @@ fn write_photos(
             "INSERT INTO surface_layers VALUES(1,1,'photo','rgb',0,?1,?2)",
             (
                 json!([SOURCE]).to_string(),
-                json!({"webpQuality":quality}).to_string(),
+                json!({"webpQuality":quality,"completeTileExtent":true}).to_string(),
             ),
         )?;
         for z in levels {

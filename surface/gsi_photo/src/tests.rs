@@ -167,6 +167,7 @@ fn packages_keep_images_sources_and_coverage() -> Result<()> {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(layers[0].settings["webpQuality"], 85);
+        assert_eq!(layers[0].settings["completeTileExtent"], true);
         assert_eq!(
             &actual.iter().map(|row| row.0).collect::<Vec<_>>(),
             selection["photo"].as_ref().unwrap()
