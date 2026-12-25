@@ -1705,6 +1705,14 @@ impl Viewer {
         let Some(state) = state else {
             return false;
         };
+        let show = self.photo_overlay.as_ref().filter(|_| self.observer.is_some())
+            .map_or(self.show_point_markers, |photo| photo.names);
+        let landmarks = self.points.iter().filter(|_| show).flat_map(|points| {
+            points.landmark_indices.iter().copied()
+                .filter(|&index| self.list.matches(index))
+                .filter_map(|index| points.point(index).landmark())
+        }).collect();
+        self.active_terrain_mut().unwrap().set_landmarks(landmarks);
         if self.active_terrain().unwrap().level_colors() {
             self.active_terrain_mut()
                 .unwrap()
@@ -1900,8 +1908,11 @@ impl Viewer {
             projection.as_ref().map_or_else(
                 || view.screen(rect, mark.world),
                 |p| {
-                    let height = if photo.is_some() {
-                        points.point(mark.index).elevation_m.filter(|v| v.is_finite())
+                    let point = points.point(mark.index);
+                    let height = if let Some(b) = point.landmark() {
+                        Some(b.summit())
+                    } else if photo.is_some() {
+                        point.elevation_m.filter(|v| v.is_finite())
                     } else {
                         Some(2.)
                     };
@@ -1936,9 +1947,15 @@ impl Viewer {
                 let queries = self
                     .marks
                     .iter()
-                    .map(|mark| [mark.world[0], mark.world[1], 0.])
+                    .map(|mark| {
+                        let [x, y] = mark.world;
+                        match points.point(mark.index).landmark() {
+                            Some(b) => [x, y, b.summit(), 1.],
+                            None => [x, y, 0., 0.],
+                        }
+                    })
                     .collect::<Vec<_>>();
-                if let Some(result) = terrain.point_projection(painter.ctx(), &queries) {
+                if let Some(result) = terrain.marker_projection(painter.ctx(), &queries) {
                     visible_marks = self
                         .marks
                         .iter()
@@ -2075,15 +2092,13 @@ impl Viewer {
                 .copied()
                 .unwrap_or_else(|| view.screen(rect, world));
             if rect.contains(position) {
-                let elevation = point
-                    .elevation_m
-                    .map_or("不明".into(), |value| format!("{value} m"));
+                let elevation = point.elevation_label();
                 Self::paint_marker_label(
                     painter,
                     rect,
                     position,
                     format!(
-                        "{}\n{}\n標高 {}　ID {}",
+                        "{}\n{}\n{}　ID {}",
                         self.observer.as_ref().map_or_else(
                             || point.name.clone(),
                             |observer| {

@@ -621,3 +621,34 @@ struct GlobeFragment { @location(0) color:vec4<f32>, @location(1) world:vec4<f32
  return GlobeFragment(vec4(base,1.),vec4(q,-1.,10000.),clamp(clip.z/clip.w,0.,1.));
 }
 fn earthLocal(q:vec2<f32>,h:f32)->vec3<f32>{return earthPosition(q,h,view.earth,view.offset.z);}
+
+// 円周を32分割し、各区間を側面2枚と上下のふた各1枚の三角形で描く。
+struct LandmarkVertex {
+ @builtin(position) clip:vec4<f32>,
+ @location(0) shade:f32,
+ @location(1) direction:vec2<f32>,
+}
+@vertex fn landmark_vs(@builtin(vertex_index) id:u32,
+ @location(0) site:vec4<f32>, @location(1) radii:vec2<f32>)->LandmarkVertex {
+ let i=id%12u;
+ let next=i==1u||i==4u||i==5u||i==7u||i==11u;
+ let upper=i==2u||i==3u||i==5u||i>=9u;
+ let angle=f32((id/12u+select(0u,1u,next))%32u)*6.28318530718/32.;
+ let radial=vec2(cos(angle),sin(angle));
+ let radius=select(radii.x,radii.y,upper);
+ let q=site.xy+radial*select(radius,0.,i==6u||i==9u);
+ let h=select(site.z,site.w,upper);
+ let normal=normalize(vec3(radial.x,(radii.x-radii.y)/max(.001,site.w-site.z)/view.offset.z,radial.y));
+ let light=normalize(vec3(-.55,1.,.65));
+ var shade=.46+.65*max(0.,dot(normal,light));
+ if i>=6u {shade=select(.35,1.12,upper);}
+ let position=earthLocal(q,h);
+ return LandmarkVertex(photoClip(position),shade,position.xz-view.eye.xz);
+}
+@fragment fn landmark_fs(v:LandmarkVertex)->@location(0) vec4<f32>{
+ if view.panorama.w>0. {
+  let a=panoramaRay(v.clip.xy).x;
+  if dot(v.direction,vec2(sin(a),-cos(a)))<.99*length(v.direction){discard;}
+ }
+ return vec4(linear(vec3(.97,.61,.24)*v.shade),1.);
+}

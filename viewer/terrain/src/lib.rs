@@ -2558,6 +2558,22 @@ impl DisplaySettings {
     }
 }
 
+/// 地点の座標は正規化メルカトル、標高と寸法は m。
+#[derive(Clone, Copy, Debug)]
+pub struct Landmark {
+    pub world: [f64; 2],
+    pub ground: f64,
+    pub height: f64,
+    pub base_diameter: f64,
+    pub top_diameter: f64,
+}
+
+impl Landmark {
+    pub fn summit(&self) -> f64 {
+        self.ground + self.height
+    }
+}
+
 /// 通常ビューワーへ埋め込む3D地形表示。
 pub struct TerrainView {
     label: String,
@@ -2762,10 +2778,24 @@ impl TerrainView {
         });
         receive
     }
+    pub fn set_landmarks(&mut self, landmarks: Vec<Landmark>) {
+        self.app.renderer.landmarks = landmarks;
+    }
+
     pub fn point_projection(
         &self,
         ctx: &egui::Context,
         points: &[[f64; 3]],
+    ) -> Option<Vec<[f32; 4]>> {
+        let queries: Vec<_> = points.iter().map(|p| [p[0], p[1], 0., 0.]).collect();
+        self.marker_projection(ctx, &queries)
+    }
+
+    /// XY、頂部標高、頂部を使うフラグ。通常の地点は描画中の地形に載せる。
+    pub fn marker_projection(
+        &self,
+        ctx: &egui::Context,
+        points: &[[f64; 4]],
     ) -> Option<Vec<[f32; 4]>> {
         use std::hash::{Hash, Hasher};
         let c = &self.app.camera;
@@ -2785,13 +2815,14 @@ impl TerrainView {
                 points
                     .iter()
                     .map(|p| {
+                        let height = if p[3] > 0. { p[2] } else { 2. };
                         projection
-                            .screen(rect, [p[0], p[1]], 2.)
+                            .screen(rect, [p[0], p[1]], height)
                             .map_or([0.; 4], |v| {
                                 [
                                     v.x / rect.width(),
                                     v.y / rect.height(),
-                                    2.,
+                                    height as f32,
                                     if rect.contains(v) { 1. } else { 0. },
                                 ]
                             })

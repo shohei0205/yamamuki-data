@@ -14,6 +14,11 @@ const AXIS: f64 = (1u32 << INDEX_DEPTH) as f64;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Point {
+    #[serde(rename = "type")]
+    kind: Option<PointKind>,
+    height_m: Option<f64>,
+    base_diameter_m: Option<f64>,
+    top_diameter_m: Option<f64>,
     pub id: String,
     pub name: String,
     pub latitude: f64,
@@ -36,7 +41,36 @@ pub const PROVENANCE_FIELDS: [(&str, &str); 3] = [
     ("elevationSource", "標高の出典"),
 ];
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PointKind {
+    Landmark,
+    #[serde(other)]
+    Other,
+}
+
 impl Point {
+    pub fn landmark(&self) -> Option<yamamuki_terrain_view::Landmark> {
+        if !matches!(self.kind, Some(PointKind::Landmark)) {
+            return None;
+        }
+        Some(yamamuki_terrain_view::Landmark {
+            world: project(self.latitude, self.longitude),
+            ground: self.elevation_m?,
+            height: self.height_m.filter(|v| *v > 0.)?,
+            base_diameter: self.base_diameter_m.filter(|v| *v > 0.)?,
+            top_diameter: self.top_diameter_m.filter(|v| *v >= 0.)?,
+        })
+    }
+
+    pub fn elevation_label(&self) -> String {
+        if let Some(b) = self.landmark() {
+            format!("地盤標高 {} m　高さ {} m　頂部標高 {:.1} m", b.ground, b.height, b.summit())
+        } else {
+            self.elevation_m.map_or("標高不明".into(), |v| format!("標高 {v} m"))
+        }
+    }
+
     pub fn provenance_codes(&self, field: &str) -> impl Iterator<Item = &str> {
         self.provenance
             .as_ref()
@@ -170,6 +204,7 @@ pub struct FileInfo {
 pub struct Points {
     pub info: FileInfo,
     entries: Vec<Entry>,
+    pub landmark_indices: Vec<usize>,
     pub bounds: [[f64; 2]; 2],
 }
 
@@ -302,6 +337,11 @@ impl Points {
                 && (-180.0..=180.0).contains(&point.longitude),
             "地点ID、名称、緯度、経度を確認してください"
         );
+        ensure!(
+            !matches!(point.kind, Some(PointKind::Landmark)) || point.landmark().is_some(),
+            "ランドマーク {} の地盤標高、高さ、上下の直径を確認してください",
+            point.id
+        );
         Ok(point)
     }
 
@@ -323,7 +363,11 @@ impl Points {
             });
         }
         entries.sort_unstable_by_key(|entry| entry.key);
+        let landmark_indices = entries.iter().enumerate()
+            .filter_map(|(index, entry)| entry.point.landmark().map(|_| index))
+            .collect();
         Ok(Self {
+            landmark_indices,
             entries,
             bounds,
             info,
@@ -424,6 +468,26 @@ mod tests {
 
     const V5: &str =
         r#"[{"id":"fuji","name":"富士山","latitude":35.36,"longitude":138.73,"elevationM":3776}]"#;
+
+    #[test]
+    fn landmark_dimensions_and_marker_height() {
+        let input = include_bytes!("../../points/landmarks/landmarks.json");
+        let data = Points::read(&input[..]).unwrap();
+        assert_eq!(data.landmark_indices.len(), 3);
+        let tower = data.landmark_indices.iter().map(|&i| data.point(i))
+            .find(|p| p.id == "landmarks:tokyo-skytree").unwrap();
+        let b = tower.landmark().unwrap();
+        assert_eq!(b.summit(), 635.9);
+        assert_eq!((b.base_diameter, b.top_diameter), (65., 6.));
+        assert!(tower.elevation_label().contains("頂部標高 635.9 m"));
+        let plain = Points::read(V5.as_bytes()).unwrap();
+        assert!(plain.landmark_indices.is_empty());
+        let source = std::str::from_utf8(input).unwrap();
+        for diameter in [0, 65, -1] {
+            let edited = source.replace(r#""topDiameterM":6"#, &format!(r#""topDiameterM":{diameter}"#));
+            assert_eq!(Points::read(edited.as_bytes()).is_ok(), diameter >= 0);
+        }
+    }
 
     #[test]
     fn opens_legacy_and_gzipped_v6_with_bom() {

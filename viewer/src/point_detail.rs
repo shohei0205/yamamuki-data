@@ -45,6 +45,7 @@ impl Detail {
                     .map(|code| {
                         let label = match code {
                             "unknown" => return "出典情報なし".into(),
+                            "gsi_std" => "国土地理院：標準地図",
                             "mountainList" => "国土地理院：山岳一覧",
                             "vector" => "国土地理院：ベクトルタイル",
                             "natural" => "国土地理院：自然地名",
@@ -120,13 +121,20 @@ impl Detail {
                             list.location_label(index),
                             point.latitude,
                             point.longitude,
-                            point
-                                .elevation_m
-                                .map_or("標高不明".into(), |value| format!("{value} m"))
+                            point.elevation_label()
                         ));
+                        if let Some(b) = point.landmark() {
+                            ui.label(format!(
+                                "円錐台の直径　下側 {} m　上側 {} m",
+                                b.base_diameter, b.top_diameter
+                            ));
+                        }
                         for ((_, label), value) in
                             PROVENANCE_FIELDS.into_iter().zip(&self.provenance)
                         {
+                            if point.landmark().is_some() && value == "出典情報なし" {
+                                continue;
+                            }
                             ui.label(format!("{label}　{value}"));
                         }
                         ui.label(format!("ID　{}", point.id));

@@ -183,7 +183,7 @@ pub fn query(
     state: &Mutex<State>,
     camera: &Camera,
     id: u64,
-    points: &[[f64; 3]],
+    points: &[[f64; 4]],
 ) -> Option<Vec<[f32; 4]>> {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -245,7 +245,7 @@ pub fn query(
                         (p[0] * WORLD - camera.center[0]) as f32,
                         (p[1] * WORLD - camera.center[1]) as f32,
                         p[2] as f32,
-                        0.,
+                        p[3] as f32,
                     ]
                 })
                 .collect(),
@@ -340,7 +340,7 @@ mod tests {
         // 視点の更新結果を待っても、同じ地点の表示を消さない。
         use std::hash::{Hash, Hasher};
         let camera = Camera::default();
-        let points = [[camera.center[0] / WORLD, camera.center[1] / WORLD, 0.]];
+        let points = [[camera.center[0] / WORLD, camera.center[1] / WORLD, 0., 0.]];
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         for p in &points {
             for v in p {
@@ -371,7 +371,7 @@ mod tests {
                 &state,
                 &camera,
                 3,
-                &[[0.1, 0.2, 0.]]
+                &[[0.1, 0.2, 0., 0.]]
             )
             .is_none()
         );

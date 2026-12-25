@@ -49,7 +49,8 @@ fn meshHeight(q:vec2<f32>,owner:u32)->vec2<f32>{
   let r=records[i];if r.draw.y>0u&&inside(q.xy,r)&&(r.data.z>z||(r.data.z==z&&r.bounds.z<side)){owner=i;z=r.data.z;side=r.bounds.z;}
  }
  var height=2.;
- if owner!=0xffffffffu{
+ if q.w>0.{height=q.z;}
+ else if owner!=0xffffffffu{
   let mesh=meshHeight(q.xy,owner);
   height=select(surface(q.xy,owner).x,mesh.x,mesh.y>0.)+2.;
  }

@@ -428,6 +428,7 @@ struct SharedPipelines {
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    landmark_pipeline: wgpu::RenderPipeline,
     indices: Arc<std::collections::HashMap<u32, wgpu::Buffer>>,
     direct_renderer: Arc<crate::direct_material::Renderer>,
     point_renderer: Arc<crate::point_visibility::LazyRenderer>,
@@ -436,6 +437,7 @@ struct SharedPipelines {
 #[derive(Default)]
 struct PipelineCache(Arc<std::sync::OnceLock<SharedPipelines>>);
 pub struct Renderer {
+    pub(crate) landmarks: Vec<crate::Landmark>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
     pub state: RenderState,
@@ -468,6 +470,7 @@ pub struct Renderer {
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    landmark_pipeline: wgpu::RenderPipeline,
     pub(crate) frozen_layout: Option<LayoutSnapshot>,
 }
 fn storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1163,6 +1166,20 @@ impl Renderer {
                                 .expect("制御点表示プログラムの準備が停止しました"),
                         )
                     });
+                    let mut building = descriptor.clone();
+                    building.label = Some("ランドマーク");
+                    building.vertex.entry_point = Some("landmark_vs");
+                    let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2];
+                    let buffers = [wgpu::VertexBufferLayout {
+                        array_stride: 24,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &attributes,
+                    }];
+                    building.vertex.buffers = &buffers;
+                    let fragment = building.fragment.as_mut().unwrap();
+                    fragment.entry_point = Some("landmark_fs");
+                    fragment.targets = &descriptor.fragment.as_ref().unwrap().targets[..1];
+                    let landmark_pipeline = d.create_render_pipeline(&building);
                     let fallback = pipeline.clone();
                     let control_fallback = control.clone();
                     descriptor.vertex.entry_point = Some("globe_vs");
@@ -1217,6 +1234,7 @@ impl Renderer {
                         control,
                         control_fallback,
                         globe_pipeline,
+                        landmark_pipeline,
                         indices,
                         direct_renderer: direct_job
                             .join()
@@ -1236,6 +1254,7 @@ impl Renderer {
             control,
             control_fallback,
             globe_pipeline,
+            landmark_pipeline,
             indices,
             direct_renderer,
             point_renderer,
@@ -1290,6 +1309,8 @@ impl Renderer {
             control,
             control_fallback,
             globe_pipeline,
+            landmark_pipeline,
+            landmarks: Vec::new(),
         }
     }
     pub fn set_external_materials(
@@ -2154,6 +2175,8 @@ impl Renderer {
                 control: self.control.clone(),
                 control_fallback: self.control_fallback.clone(),
                 globe_pipeline: self.globe_pipeline.clone(),
+                landmark_pipeline: self.landmark_pipeline.clone(),
+                landmarks: self.landmarks.clone(),
             },
         )
     }
@@ -2167,6 +2190,7 @@ fn crop_projection(projection: Mat4, [x, y, w, h]: [f32; 4]) -> Mat4 {
 }
 
 struct Frame {
+    landmarks: Vec<crate::Landmark>,
     photo_crop: Option<[f32; 4]>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
@@ -2210,6 +2234,7 @@ struct Frame {
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    landmark_pipeline: wgpu::RenderPipeline,
     frozen_layout: Option<LayoutSnapshot>,
 }
 impl CallbackTrait for Frame {
@@ -3476,6 +3501,48 @@ impl CallbackTrait for Frame {
                 self.size,
                 commands,
             );
+        }
+        // 地図を貼り終えた後、地形の深度は残したまま建物だけに色を付ける。
+        // 地点の遮蔽判定と地表のクリックに使う位置テクスチャは変更しない。
+        if !self.landmarks.is_empty() && !cache.bindings.is_empty() {
+            let instances: Vec<_> = self.landmarks.iter().map(|b| {
+                let latitude = (std::f64::consts::PI * (1. - 2. * b.world[1])).sinh().atan();
+                let scale = 0.5 / latitude.cos();
+                [
+                    (b.world[0] * WORLD - camera.center[0]) as f32,
+                    (b.world[1] * WORLD - camera.center[1]) as f32,
+                    b.ground as f32,
+                    b.summit() as f32,
+                    (b.base_diameter * scale) as f32,
+                    (b.top_diameter * scale) as f32,
+                ]
+            }).collect();
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ランドマークの位置と寸法"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ランドマーク"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.landmark_pipeline);
+            pass.set_bind_group(0, &cache.bindings[0], &[]);
+            pass.set_bind_group(1, &self.landcover_group, &[]);
+            pass.set_bind_group(2, &cache.previous_mesh.read, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..32 * 12, 0..instances.len() as u32);
         }
         if let (Some(tile), Some(point_renderer)) = (all.first(), self.point_renderer.as_ref()) {
             // メッシュ描画後の位置情報と、同じ曲面・境界・モーフの補間を使う。
@@ -5049,6 +5116,17 @@ mod upload_roundtrip_tests {
             camera.foot_lowering_depth_m = lowering_depth;
             camera.globe = camera_height == Some(1498.) && pitch == 0.6;
             camera.mesh_pixels = 0.6;
+            // 水平視点のケースでは、1 km 先に塔を置いて上半分と地中の色を調べる。
+            renderer.landmarks.clear();
+            if !lower_background && camera_height.is_none() {
+                renderer.landmarks.push(crate::Landmark {
+                    world: camera.center.map(|v| v / WORLD),
+                    ground: 1200.,
+                    height: 634.,
+                    base_diameter: 120.,
+                    top_diameter: 20.,
+                });
+            }
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64., 64.));
             for tin in [false, true] {
                 let callback = renderer.frame(
@@ -5088,7 +5166,7 @@ mod upload_roundtrip_tests {
                 );
                 let buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
-                    size: 512,
+                    size: 1024,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -5134,6 +5212,27 @@ mod upload_roundtrip_tests {
                         depth_or_array_layers: 1,
                     },
                 );
+                if !renderer.landmarks.is_empty() {
+                    for (y, offset) in [(16, 512), (48, 768)] {
+                        encoder.copy_texture_to_buffer(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &renderer.color,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x: 32, y, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &buffer,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset,
+                                    bytes_per_row: Some(256),
+                                    rows_per_image: None,
+                                },
+                            },
+                            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                        );
+                    }
+                }
                 state.queue.submit(
                     commands
                         .into_iter()
@@ -5186,6 +5285,9 @@ mod upload_roundtrip_tests {
                         pixel[67]
                     );
                 } else {
+                    let tower = |rgb: &[u8]| rgb[0] > rgb[1] && u16::from(rgb[1]) > 2 * u16::from(rgb[2]);
+                    assert!(tower(&range[512..515]), "塔の色がない {:?}", &range[512..515]);
+                    assert!(!tower(&range[768..771]), "地面より下の塔が見える");
                     assert_eq!(pixel[3], 0., "粗い背景が上空に描画されている: {pixel:?}");
                     assert!(
                         (pixel[67] - 11500.).abs() < 0.1,
