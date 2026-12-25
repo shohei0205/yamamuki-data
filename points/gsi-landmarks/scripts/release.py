@@ -9,12 +9,16 @@ from shapely.geometry import shape
 
 from release_tools import landmark_release
 from .generate import ROOT, SOURCE
+from . import snapshot
 
 DATASET = "gsi-landmarks"
-DATA = ROOT / "build/gsi-landmarks.json"
+DATA = ROOT / snapshot.FILENAME
 
 
 def validate(body, areas):
+    if isinstance(areas, dict):
+        from . import national
+        return national.validate(body, areas)
     expected = {}
     sources = [SOURCE]
     for area in areas:
@@ -49,8 +53,8 @@ def validate(body, areas):
 
 
 def prepare(version, directory):
-    body = json.loads(DATA.read_bytes())
-    validate(body, json.loads((ROOT / "sites.json").read_bytes()))
+    body = snapshot.verify(DATA.read_bytes(), json.loads((ROOT / "snapshot.json").read_bytes()),
+                           (ROOT / "sites.json").read_bytes())
     return landmark_release.prepare(version, directory, DATASET, "湖沼・ダム", body)
 
 

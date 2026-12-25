@@ -103,6 +103,10 @@ class WaterTests(unittest.TestCase):
             with write(str(archive)) as writer:
                 writer.write_tile(zxy_to_tileid(14, x, y), gzip.compress(payload))
                 writer.finalize({"tile_type": TileType.MVT, "tile_compression": Compression.GZIP}, {})
+            scanner = import_module("points.gsi-landmarks.scripts.archive")
+            self.assertEqual(scanner.scan(scanner.Archive(archive)), [
+                (321, "試験湖", x*4096+1500, y*4096+1500),
+                (521, "試験ダム", x*4096+1500, y*4096+3010)])
             west, north = gen.lonlat(np.array([[x * 4096 + 5, y * 4096 + 5]]))[0]
             east, south = gen.lonlat(np.array([[(x + 1) * 4096 - 5, (y + 1) * 4096 - 5]]))[0]
             areas = [{"bounds": [west, south, east, north], "sites": [
@@ -110,11 +114,9 @@ class WaterTests(unittest.TestCase):
                     "id": "test-dam", "name": "試験ダム", "crestM": 115, "source": "https://example.org/dam"}}]}]
             body = gen.generate(archive, directory, areas)
             self.assertEqual([r["elevationM"] for r in body["points"]], [100, 115])
-            data = directory / "gsi-landmarks.json"
-            data.write_text(gen.point_document_json(body), encoding="utf-8")
-            (directory / "sites.json").write_text(json.dumps(areas), encoding="utf-8")
-            with patch.object(release, "ROOT", directory), patch.object(release, "DATA", data):
-                tag, manifest = release.prepare("20261225T010203Z-1-1", directory)
+            release.validate(body, areas)
+            tag, manifest = release.landmark_release.prepare(
+                "20261225T010203Z-1-1", directory, "gsi-landmarks", "湖沼・ダム", json.loads(json.dumps(body)))
             self.assertEqual(tag, "gsi-landmarks-20261225T010203Z-1-1")
             self.assertEqual(manifest["fileName"], "gsi-landmarks.json.gz")
             key = point_release.manifest_path("gsi-landmarks", "stable")

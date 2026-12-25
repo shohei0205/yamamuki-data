@@ -2,15 +2,6 @@ name: 地点 / 湖沼・ダム：下書き Release 生成・検査
 
 on:
   workflow_dispatch:
-    inputs:
-      source_tag:
-        description: '受け渡し用の下書きタグ（input-gsi-landmarks- で始まるもの）'
-        required: true
-        type: string
-      sha256:
-        description: '手元で確認した gsi-landmarks.json の SHA-256'
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -37,17 +28,6 @@ jobs:
           python -m pip install -r points/requirements-geometry.txt -r points/gsi-landmarks/requirements.txt
           python -m unittest discover -s points/gsi-landmarks/tests -v
           echo "VERSION=$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
-      - name: 受け渡し用の下書きから原本を取得して照合
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_TAG: ${{ inputs.source_tag }}
-          EXPECTED: ${{ inputs.sha256 }}
-        run: |
-          [[ "$SOURCE_TAG" =~ ^input-gsi-landmarks-[A-Za-z0-9-]+$ ]]
-          [[ "$EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]]
-          [[ "$(gh release view "$SOURCE_TAG" --json isDraft --jq .isDraft)" == true ]]
-          gh release download "$SOURCE_TAG" --pattern gsi-landmarks.json --dir points/gsi-landmarks/build
-          echo "$EXPECTED  points/gsi-landmarks/build/gsi-landmarks.json" | sha256sum --check
       - name: 作業ブランチの配布ファイルを生成
         if: github.ref != 'refs/heads/main'
         run: python -m points.gsi-landmarks.scripts.release prepare --version "$VERSION"

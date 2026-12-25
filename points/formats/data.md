@@ -167,7 +167,7 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 
 ### 湖沼とダムの表示範囲
 
-[gsi-landmarks](../gsi-landmarks/README.md) は `labelGeometry` と `elevationM` を必須とする。位置は GeoJSON と同じ経度・緯度の順で十進数の度を使う。湖の Polygon は外周の後に島などの穴を並べ、各輪を閉じる。ダムの LineString は 2 点以上で構成する。代表点は湖面内または線上に置く。標高は湖の推定水面標高またはダムの天端標高。
+[gsi-landmarks](../gsi-landmarks/README.md) は `labelGeometry` と `elevationM` を必須とする。位置は GeoJSON と同じ経度・緯度の順で十進数の度を使う。湖の Polygon は外周の後に島などの穴を並べ、各輪を閉じる。ダムの LineString は 2 点以上で構成する。代表点は湖面内または線上に置く。標高は湖の推定水面標高またはダムの天端標高。ダムの `provenance.elevationSource` は資料で確認した値を `dam_crest`、標高タイルからの推定値を `dem1a_png`、`dem5a_png`、`dem_png` で区別する。
 
 ## JSON の例
 
@@ -409,7 +409,7 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 
 ### 版6.2（2026-12-25）
 
-- 湖沼とダムに `lake`、`dam` と任意項目 `labelGeometry` を追加した。共通の形式の版は 6 のまま。
+- 湖沼とダムに `lake`、`dam` と任意項目 `labelGeometry` を追加した。ダムの推定天端標高は使用した標高タイルを記録する。共通の形式の版は 6 のまま。
 
 ### 版6.1（2026-12-25）
 

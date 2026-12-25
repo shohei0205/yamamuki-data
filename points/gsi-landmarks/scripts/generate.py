@@ -1,11 +1,10 @@
-"""国土地理院の最適化ベクトルタイルと DEM10B から湖面とダムの表示位置を求める。"""
+"""国土地理院の最適化ベクトルタイルと標高タイルから湖面とダムの表示位置を求める。"""
 
 import argparse
 from collections import Counter, defaultdict
 import gzip
 import json
 import math
-import sys
 from pathlib import Path
 
 from mapbox_vector_tile.decoder import TileData
@@ -14,9 +13,6 @@ from PIL import Image
 from pmtiles.reader import MmapSource, Reader
 import shapely as shp
 from shapely.geometry import shape, mapping
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from document_metadata import point_document_json
 
 ROOT = Path(__file__).resolve().parents[1]
 ZOOM = 14
@@ -123,11 +119,15 @@ def level_mask(dems, level):
     return shp.union_all(spans).buffer(64, quad_segs=2)
 
 
-def lake_surface(water, dems, label, outlet=None):
+class LakeBoundaryError(ValueError):
+    """湖がタイルの検索範囲に収まらない。"""
+
+
+def lake_surface(water, dems, label, outlet=None, min_area=5000):
     level = estimate_level(dems, label, water)
     mask = level_mask(dems, level)
     shp.prepare(mask)
-    nearby = shp.union_all([p.intersection(mask) for p in polygons(water) if p.area > 5000 and mask.intersects(p)])
+    nearby = shp.union_all([p.intersection(mask) for p in polygons(water) if p.area > min_area and mask.intersects(p)])
     # 霞ヶ浦と北浦のように同じ標高の幅広い川でつながる場合は、出口で分ける。
     if outlet:
         cut = shp.LineString([((lon + 180) / 360 * WORLD,
@@ -146,7 +146,7 @@ def lake_surface(water, dems, label, outlet=None):
     east = (max(x for x, y in dems) + 1) * SIDE
     south = (max(y for x, y in dems) + 1) * SIDE
     if not shp.box(west + 1, north + 1, east - 1, south - 1).contains(lake):
-        raise ValueError("湖面が抽出範囲の端に達しました。範囲を広げてください")
+        raise LakeBoundaryError("湖面が抽出範囲の端に達しました。範囲を広げてください")
     return lake, level / 100
 
 
@@ -163,7 +163,7 @@ def boundary_arcs(polygon, max_turn):
         yield shp.LineString(ring[indices % len(ring)])
 
 
-def dam_line(dams, label, lake, max_turn=53):
+def dam_line(dams, label, lake, max_turn=53, min_contact=100):
     # ダム面のうち貯水池に沿う縁を堤頂の近似線として使う。
     shore = lake.buffer(65)
     arcs = []
@@ -173,7 +173,7 @@ def dam_line(dams, label, lake, max_turn=53):
         candidates = list(boundary_arcs(polygon, max_turn))
         if candidates:
             best = max(candidates, key=lambda line: line.intersection(shore).length)
-            if best.intersection(shore).length > 100:
+            if best.intersection(shore).length > min_contact:
                 arcs.append(best)
     # 矢木沢ダムのように中央の一点で左右の面が接する場合は、両側をつなぐ。
     lines = shp.get_parts(shp.line_merge(shp.MultiLineString(arcs)))
@@ -281,12 +281,33 @@ def generate(archive, dem, areas):
             "points": points}
 
 
+def build(archive, dem, directory, workers, candidates=None, fetch=False):
+    from . import extract, national, snapshot
+    directory.mkdir(parents=True, exist_ok=True)
+    config = json.loads((ROOT / "sites.json").read_bytes())
+    if dem.name != "DEM10B":
+        raise ValueError("--dem には DEM10B フォルダを指定してください")
+    if fetch:
+        workers = 1
+    elif not (dem / "14").is_dir():
+        raise ValueError("DEM10B/14 がありません。初回は --fetch-dem を指定してください")
+    if candidates is None:
+        rows = extract.extract_all(archive, dem, config, workers, directory, fetch)
+    else:
+        rows = json.loads(candidates.read_bytes())
+    extract.complete_dams(rows, archive, dem, workers, fetch)
+    body = national.assemble(rows, config, directory / "gsi-landmarks.csv")
+    snapshot.write(body, rows, directory)
+    print(f"原本 {len(body['points'])} 件: {directory / snapshot.FILENAME}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--dem", required=True, type=Path)
-    parser.add_argument("--output", type=Path, default=ROOT / "build/gsi-landmarks.json")
+    parser.add_argument("--directory", type=Path, default=ROOT / "build")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--candidates", type=Path, help="同じ元データと設定で抽出済みの候補から再開")
+    parser.add_argument("--fetch-dem", action="store_true", help="不足する標高タイルを逐次取得する")
     args = parser.parse_args()
-    data = generate(args.archive, args.dem, json.loads((ROOT / "sites.json").read_bytes()))
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(point_document_json(data), encoding="utf-8", newline="\n")
+    build(args.archive, args.dem, args.directory, args.workers, args.candidates, args.fetch_dem)

@@ -88,7 +88,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 | 共通：文字形式の確認 | 改行コードとBOM |
 | 共通：Draft-release を試用公開 | 下書きを Pre-release として公開 |
 | 地点 / ランドマーク：下書き Release 生成・検査 | [地点 JSON の圧縮と下書きの作成](points/landmarks/README.md#配布ファイルの生成と公開) |
-| 地点 / 湖沼・ダム：下書き Release 生成・検査 | [手元で生成した湖沼とダムの検査と下書き作成](points/gsi-landmarks/README.md#配布手順) |
+| 地点 / 湖沼・ダム：下書き Release 生成・検査 | [コミットした湖沼とダムの原本の検査と下書き作成](points/gsi-landmarks/README.md#配布手順) |
 | 共通：Pre-release を正式公開 | 試用版を正式公開。地点データは配布カタログも更新 |
 | 地形：下書き Release 加工・検査 | [地形SQLiteの全復号・配布用Draft作成](terrain/README.md#地形データの公開) |
 | 地表：下書き Release 加工・検査 | [ローカル生成物を加工・検査し、配布用Draftを作成](surface/README.md#地表データの公開) |
@@ -213,7 +213,7 @@ CI の「共通：文字形式の確認」はすべての PR で文字コード�
 | OpenStreetMap 由来の地点データ | © OpenStreetMap contributors | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) | [OSM 山頂の出典とライセンス](points/osm-peaks/README.md#出典とライセンス)。補足適用前の原本と旧形式のデータも含む |
 | 国土地理院由来の地点データ・OSM版の地点照合と補正に用いた情報 | 出典：国土地理院。資料名と加工内容を記録する | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [GSI 山頂](points/gsi-peaks/README.md#出典とライセンス)・[OSM 山頂](points/osm-peaks/README.md#出典とライセンス) の出典とライセンス |
 | ランドマーク | 出典：国土地理院（標準地図・標高タイル）を加工して作成。高さと直径は各施設の公式資料や構造設計資料を参照 | 地図・標高は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。施設の資料は各提供元の条件に従う | [ランドマークの出典とライセンス](points/landmarks/README.md#出典とライセンス) |
-| 湖沼・ダム | 出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成。ダムの天端標高は施設ごとの資料を参照 | 国土地理院は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。標高資料は各提供元の条件に従う | [湖沼とダムの出典](points/gsi-landmarks/README.md#出典とライセンス) |
+| 湖沼・ダム | 出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成。堤頂線の一部とダムの天端標高は標高タイルから推定 | 国土地理院は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) | [湖沼とダムの出典](points/gsi-landmarks/README.md#出典とライセンス) |
 | GSI 山頂データの概略提供範囲 | 出典：「日本の領海等概念図」（海上保安庁海洋情報部）を加工して作成 | [海洋情報部ホームページ利用ルール](https://www1.kaiho.mlit.go.jp/copyright.html)（政府標準利用規約第2.0版準拠） | [提供範囲の作成方法](points/gsi-peaks/README.md#提供範囲の更新)。公式概念図から陸域・領海・EEZ を含む概略ポリゴンを作成。加工した範囲を公式の境界として扱わない |
 | GSI の概略提供範囲の位置合わせに用いた情報 | 出典：地球地図日本 第2.1版（国土地理院）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [地球地図日本](https://www.gsi.go.jp/kankyochiri/gm_jpn.html)。6島の陸域重心を位置合わせに使用 |
 | ESA WorldCover 由来の地表データ（森林・水域） | © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | [ESA WorldCover の出典とライセンス](surface/esa_worldcover/README.md#出典とライセンス)。分類・穴埋め・ノイズ除去・縮小を行って作成 |

@@ -41,7 +41,7 @@
         },
         "else": {
           "properties": {
-            "provenance": {"properties": {"elevationSource": {"const": "dam_crest"}}},
+            "provenance": {"properties": {"elevationSource": {"enum": ["dam_crest", "dem1a_png", "dem5a_png", "dem_png"]}}},
             "labelGeometry": {"properties": {
               "type": {"const": "LineString"},
               "coordinates": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/position"}}
