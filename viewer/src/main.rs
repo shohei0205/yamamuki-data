@@ -2110,6 +2110,11 @@ impl Viewer {
                     for (i, mark) in self.marks.iter().enumerate().filter(|(_, m)| m.matched) {
                         let point = points.point(mark.index);
                         if let (Some(samples), Some(z)) = (&point.label_samples, point.elevation_m) {
+                            // 全国の格子点を展開する前に、視野に入らない輪郭を除く。
+                            // 代表点は上で照会済みなので地点と結果の対応は変わらない。
+                            if projection.as_ref().is_some_and(|p| !p.shape_in_view(&samples.shape)) {
+                                continue;
+                            }
                             let start = queries.len();
                             let kind = if samples.is_lake() { 3. } else { 1. };
                             queries.extend(samples.positions.iter().map(|&[x, y]| [x, y, z, kind]));

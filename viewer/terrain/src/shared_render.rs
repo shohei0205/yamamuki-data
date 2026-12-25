@@ -2253,7 +2253,10 @@ impl Renderer {
                 landmark_pipeline: self.landmark_pipeline.clone(),
                 hidden_landmark_pipeline: self.hidden_landmark_pipeline.clone(),
                 shape_pipelines: self.shape_pipelines.clone(),
-                point_shapes: self.point_shapes.clone(),
+                point_shapes: self.point_shapes.iter()
+                    .filter(|layer| layer.shape.in_view(&camera))
+                    .cloned()
+                    .collect(),
                 focused_landmark: self.focused_landmark,
                 landmarks: self.landmarks.clone(),
             },
