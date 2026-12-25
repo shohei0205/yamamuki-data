@@ -23,6 +23,7 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
         release("gsi-peaks-2"),
         release("landmarks-3", true),
         release("landmarks-2"),
+        release("gsi-lakes-dams-1"),
         release("peaks-1"),
         release("gsi-terrain-2"),
         release("osm-peaks-1"),
@@ -35,7 +36,7 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
     await page.goto(base + suffix)
     await titles.first().waitFor()
     assert.equal(await page.getByRole("button", { name: "最新の正式版" }).getAttribute("aria-pressed"), "true")
-    assert.deepEqual(await titles.allTextContents(), ["osm-peaks-2", "gsi-peaks-2", "landmarks-2", "gsi-terrain-2"])
+    assert.deepEqual(await titles.allTextContents(), ["osm-peaks-2", "gsi-peaks-2", "landmarks-2", "gsi-lakes-dams-1", "gsi-terrain-2"])
     assert.equal(await page.locator("#release-group-gsi-terrain").innerText(), "国土地理院の地形")
     assert.equal(await page.locator("#state").isDisabled(), true)
   }
@@ -57,6 +58,7 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
   await page.selectOption("#state", "")
   await page.waitForURL(base + "?group=points")
   assert.equal(await page.locator("#release-group-landmarks").innerText(), "ランドマーク")
+  assert.equal(await page.locator("#release-group-gsi-lakes-dams").innerText(), "国土地理院の湖沼・ダム")
   assert.ok((await titles.allTextContents()).includes("peaks-1"))
   await page.goto(base + "?group=peaks&state=preview&q=landmarks")
   await page.waitForURL(base + "?group=points&state=preview&q=landmarks")
@@ -65,5 +67,5 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
   await page.fill("#query", "")
   await page.getByRole("button", { name: "最新の正式版" }).click()
   await page.waitForURL(base + "?group=latest&state=stable")
-  assert.equal(await titles.count(), 4)
+  assert.equal(await titles.count(), 5)
 })

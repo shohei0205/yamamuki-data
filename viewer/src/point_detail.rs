@@ -58,6 +58,7 @@ impl Detail {
                             "dem5b_png" => "DEM5B",
                             "dem5c_png" => "DEM5C",
                             "dem_png" => "DEM10B",
+                            "dam_crest" => "ダムの天端標高",
                             "natural=peak" => "山頂",
                             "natural=volcano" => "火山",
                             _ => return code.to_owned(),
@@ -123,6 +124,9 @@ impl Detail {
                             point.longitude,
                             point.elevation_label()
                         ));
+                        if let Some(label) = point.lake_label.as_deref() {
+                            ui.label(label);
+                        }
                         if let Some(b) = point.landmark() {
                             ui.label(format!(
                                 "円錐台の直径　下側 {} m　上側 {} m",

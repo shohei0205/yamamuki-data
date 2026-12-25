@@ -75,6 +75,8 @@ struct Varying {
  @location(5) baseHeight: f32,
 }
 // 地形の頂点と山名の遮蔽判定で同じ円筒座標を使う。
+// 湖面と地形の丸め誤差を吸収する。地点の判定でも同じ値を使う。
+fn lakeAllowance(depth:f32)->f32{return min(.75,depth*.5);}
 fn photoClip(p:vec3<f32>)->vec4<f32>{
  if view.panorama.w<=0. {return view.matrix*vec4(p,1.);}
  let v=p-view.eye.xyz;
@@ -439,6 +441,43 @@ fn gridVertex(id:u32,instance:u32)->Varying{return meshVertex(id,patches[instanc
 @vertex fn vs(@builtin(vertex_index) id:u32,@builtin(instance_index) instance:u32)->Varying{
  return lowerGroundAtEye(gridVertex(id,instance));
 }
+// 湖の外周と島をまとめて走査し、東へ延ばした半直線との交差数で内外を判定する。
+@group(3) @binding(0) var lakeEdges:texture_2d<f32>;
+fn lakeEntry(i:u32)->vec4<f32>{
+ let width=textureDimensions(lakeEdges).x;
+ return textureLoad(lakeEdges,vec2<i32>(vec2(i%width,i/width)),0);
+}
+fn lakeHeight(q:vec2<f32>)->vec2<f32>{
+ let end=u32(lakeEntry(0u).x);
+ var i=1u;
+ while i<end {
+  let bounds=lakeEntry(i);
+  let info=lakeEntry(i+1u);
+  let bands=i+2u;
+  i=u32(info.z);
+  if any(q<bounds.xy)||any(q>=bounds.zw){continue;}
+  // 緯度帯がない項目は複数の湖を囲む範囲。内側なら最初の子に進む。
+  if info.y==0. {i=bands;continue;}
+  let row=min(u32((q.y-bounds.y)/(bounds.w-bounds.y)*info.y),u32(info.y)-1u);
+  let band=lakeEntry(bands+row);
+  var water=false;
+  for(var j=0u;j<u32(band.y);j++){
+   let edge=lakeEntry(u32(band.x)+j);
+   if (edge.y>q.y)!=(edge.w>q.y) {
+    let x=edge.x+(edge.z-edge.x)*(q.y-edge.y)/(edge.w-edge.y);
+    if q.x<x {water=!water;}
+   }
+  }
+  if water {return vec2(info.x,1.);}
+ }
+ return vec2(0.);
+}
+// 頂点を動かすと同じ三角形内の島や岸まで下がる。湖内で水面より高い部分だけを
+// 画素ごとに除く。水面より低い部分は湖の面を描いたときの深度で隠れる。
+fn coversLake(v:Varying)->bool{
+ let lake=lakeHeight(v.position.xz/view.offset.z);
+ return lake.y>0.&&v.height>lake.x+.01;
+}
 // 足元だけを下げても、すぐ横の斜面が視界を遮る。近い範囲では視点より下に抑える。
 fn lowerGroundAtEye(input:Varying)->Varying{
  var v=input;
@@ -501,7 +540,7 @@ fn acrossSeam(v:Varying)->bool{
  return dot(dir,vec2(sin(a),-cos(a)))<.99*length(dir);
 }
 @fragment fn fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
- if acrossSeam(v){discard;}
+ if acrossSeam(v)||coversLake(v){discard;}
  if isOverview()&&cameraGround.x>0.{discard;}
  if (view.extra.w&4u)!=0u&&coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if !front{
@@ -551,7 +590,7 @@ fn acrossSeam(v:Varying)->bool{
  out.uv=(q-records[view.flags.w].tile.xy)/records[view.flags.w].tile.z;out.bary=vec3(select(0.,1.,id%3u==0u),select(0.,1.,id%3u==1u),select(0.,1.,id%3u==2u));return lowerGroundAtEye(out);
 }
 @fragment fn control_fs(v:Varying,@builtin(front_facing)front:bool)->Fragment{
- if acrossSeam(v){discard;}
+ if acrossSeam(v)||coversLake(v){discard;}
  if isOverview()&&cameraGround.x>0.{discard;}
  if coveredByFiner(v.position.xz/view.offset.z,v.baseHeight){discard;}
  if any(v.uv<vec2(0.))||any(v.uv>vec2(1.)){discard;}
@@ -658,4 +697,103 @@ struct LandmarkVertex {
   color=airHaze(color,view.eye.xyz,v.position,view.earth.z,v.haze);
  }
  return vec4(color,1.);
+}
+
+// 地形と同じ位置情報と深度を水面にも書き、写真や地点の遮蔽判定に使う。
+struct LakeVertex {
+ @builtin(position) clip:vec4<f32>,
+ @location(0) xyh:vec3<f32>,
+}
+@vertex fn lake_vs(@builtin(vertex_index) id:u32,
+ @location(0) ab:vec4<f32>, @location(1) cd:vec4<f32>,
+ @location(2) params:vec4<f32>)->LakeVertex {
+ if params.y!=0. {return LakeVertex(vec4(0.,0.,0.,1.),vec3(0.));}
+ let pair=select(ab,cd,id==2u||id==3u||id==5u);
+ let q=select(pair.xy,pair.zw,id==1u||id==4u||id==5u);
+ return LakeVertex(photoClip(earthLocal(q,params.x)),vec3(q,params.x));
+}
+@fragment fn lake_fs(v:LakeVertex)->Fragment {
+ let p=earthLocal(v.xyh.xy,v.xyh.z);
+ if view.panorama.w>0. {
+  let a=panoramaRay(v.clip.xy).x;
+  let direction=p.xz-view.eye.xz;
+  if dot(direction,vec2(sin(a),-cos(a)))<.99*length(direction){discard;}
+ }
+ let local=vec3(v.xyh.x*view.offset.z,v.xyh.z,v.xyh.y*view.offset.z);
+ let color=landcoverColor(local,vec3(.27,.47,.58));
+ return Fragment(vec4(linear(color),1.),vec4(v.xyh.xy,1.,v.xyh.z+10000.));
+}
+
+// 地点の表示範囲。湖面の四隅または線分の両端を 1 インスタンスにまとめる。
+struct ShapeVertex {
+ @builtin(position) clip:vec4<f32>,
+ @location(0) @interpolate(flat) style:vec2<f32>,
+ @location(1) position:vec3<f32>,
+}
+@vertex fn shape_vs(@builtin(vertex_index) id:u32,
+ @location(0) ab:vec4<f32>, @location(1) cd:vec4<f32>,
+ @location(2) params:vec4<f32>)->ShapeVertex {
+ let right=id==1u||id==4u||id==5u;
+ let lower=id==2u||id==3u||id==5u;
+ let style=params.yz;
+ // 同じ標高の地表とちらつかないよう、わずかに上に描く。
+ let h=params.x+select(.35,0.,params.x==0.||style.x<2.);
+ if style.x==3. {
+  let p=earthLocal(select(ab.xy,ab.zw,right),select(h,0.,lower));
+  return ShapeVertex(photoClip(p),style,p);
+ }
+ if style.x==0. {
+  let pair=select(ab,cd,lower);
+  let p=earthLocal(select(pair.xy,pair.zw,right),h);
+  return ShapeVertex(photoClip(p),style,p);
+ }
+ let a=earthLocal(ab.xy,h);
+ let b=earthLocal(ab.zw,h);
+ let ca=photoClip(a);
+ let cb=photoClip(b);
+ // ピクセル単位の線幅を保つ。視点の後ろにある端点もクリップ前に扱う。
+ let delta=(cb.xy*ca.w-ca.xy*cb.w)*view.frame.xy;
+ let dir=delta/max(length(delta),.000001);
+ let halfWidth=select(1.,1.75,style.x==2.)+style.y*1.25;
+ let offset=(vec2(-dir.y,dir.x)*select(-1.,1.,lower)+dir*select(-.5,.5,right))*halfWidth;
+ var clip=select(ca,cb,right);
+ clip=vec4(clip.xy+offset*2.*clip.w/view.frame.xy,clip.zw);
+ return ShapeVertex(clip,style,select(a,b,right));
+}
+fn shapeColor(v:ShapeVertex)->vec4<f32>{
+ if view.panorama.w>0. {
+  let a=panoramaRay(v.clip.xy).x;
+  let direction=v.position.xz-view.eye.xz;
+  if dot(direction,vec2(sin(a),-cos(a)))<.99*length(direction){discard;}
+ }
+ if v.style.x==3. {
+  return vec4(linear(vec3(.62,.55,.46)),.85);
+ }
+ let selected=v.style.y>0.;
+ if v.style.x==0. {
+  return vec4(linear(vec3(.15,.81,1.)),select(.30,.42,selected));
+ }
+ let color=select(vec3(.04,.39,.94),vec3(1.,.46,.04),v.style.x==2.);
+ return vec4(linear(color),select(.88,1.,selected));
+}
+struct ShapeOutput {
+ @location(0) color:vec4<f32>,
+ @builtin(frag_depth) depth:f32,
+}
+fn shapeDepth(v:ShapeVertex)->f32{
+ if v.style.x>=2. {return v.clip.z;}
+ // 画面上の座標と標高を保ち、深度テストだけを手前にずらす。
+ let w=1./v.clip.w;
+ let closer=mix(v.position,view.eye.xyz,lakeAllowance(w)/w);
+ let clip=photoClip(closer);
+ return clamp(clip.z/clip.w,0.,1.);
+}
+@fragment fn shape_fs(v:ShapeVertex)->ShapeOutput{
+ return ShapeOutput(shapeColor(v),shapeDepth(v));
+}
+@fragment fn hidden_shape_fs(v:ShapeVertex)->ShapeOutput{
+ // 地形の裏まで堤体を透かすと地下の壁まで見えてしまう。
+ if v.style.x==3. {discard;}
+ let c=shapeColor(v);
+ return ShapeOutput(vec4(c.rgb,c.a*.30),shapeDepth(v));
 }

@@ -16,6 +16,10 @@ const AXIS: f64 = (1u32 << INDEX_DEPTH) as f64;
 pub struct Point {
     #[serde(rename = "type")]
     kind: Option<PointKind>,
+    #[serde(skip)]
+    pub label_samples: Option<Box<crate::label_geometry::Samples>>,
+    #[serde(skip)]
+    pub lake_label: Option<Box<str>>,
     height_m: Option<f64>,
     base_diameter_m: Option<f64>,
     top_diameter_m: Option<f64>,
@@ -44,6 +48,8 @@ pub const PROVENANCE_FIELDS: [(&str, &str); 3] = [
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum PointKind {
+    Dam,
+    Lake,
     Landmark,
     #[serde(other)]
     Other,
@@ -353,6 +359,46 @@ impl Points {
             "ランドマーク {} の地盤標高、高さ、上下の直径を確認してください",
             point.id
         );
+        if matches!(point.kind, Some(PointKind::Dam | PointKind::Lake)) {
+            #[derive(Deserialize)]
+            struct Range {
+                #[serde(rename = "labelGeometry")]
+                geometry: Option<crate::label_geometry::Geometry>,
+                #[serde(rename = "areaM2")]
+                area: Option<u64>,
+                #[serde(rename = "boundingBoxWidthM")]
+                width: Option<f64>,
+                #[serde(rename = "boundingBoxDepthM")]
+                depth: Option<f64>,
+            }
+            let range: Range = serde_json::from_str(point.original.as_ref().unwrap().get())?;
+            if matches!(point.kind, Some(PointKind::Lake)) {
+                let mut labels = Vec::new();
+                if let Some(area) = range.area {
+                    let mut digits = area.to_string();
+                    for offset in (1..=digits.len().saturating_sub(3)).rev().step_by(3) {
+                        digits.insert(offset, ',');
+                    }
+                    labels.push(format!("湖面積 {digits} m²"));
+                }
+                if let Some(width) = range.width {
+                    labels.push(format!("幅 {width:.1} m"));
+                }
+                if let Some(depth) = range.depth {
+                    labels.push(format!("奥行き {depth:.1} m"));
+                }
+                if !labels.is_empty() {
+                    point.lake_label = Some(labels.join("　").into_boxed_str());
+                }
+            }
+            if let Some(geometry) = range.geometry {
+                ensure!(matches!((&point.kind, &geometry),
+                    (Some(PointKind::Dam), crate::label_geometry::Geometry::LineString(_))
+                    | (Some(PointKind::Lake), crate::label_geometry::Geometry::Polygon(_))),
+                    "地点の種類と表示範囲が一致しません");
+                point.label_samples = Some(Box::new(geometry.samples()?));
+            }
+        }
         Ok(point)
     }
 
@@ -438,7 +484,7 @@ impl Points {
                 self.bounds[0][axis] = self.bounds[0][axis].min(value);
                 self.bounds[1][axis] = self.bounds[1][axis].max(value);
             }
-            if entry.point.landmark().is_some() {
+            if entry.point.landmark().is_some() || entry.point.label_samples.is_some() {
                 self.landmark_indices.push(index);
             }
         }
@@ -545,6 +591,18 @@ mod tests {
 
     const V5: &str =
         r#"[{"id":"fuji","name":"富士山","latitude":35.36,"longitude":138.73,"elevationM":3776}]"#;
+
+    #[test]
+    fn lake_label_skips_missing_values_and_dams() {
+        let data = Points::read(br#"[
+            {"id":"old","type":"lake","name":"A","latitude":36,"longitude":138},
+            {"id":"dam","type":"dam","name":"B","latitude":36,"longitude":138,"areaM2":100},
+            {"id":"lake","type":"lake","name":"C","latitude":36,"longitude":138,"areaM2":1234567}
+        ]"#.as_slice()).unwrap();
+        assert!(data.point(0).lake_label.is_none());
+        assert!(data.point(1).lake_label.is_none());
+        assert_eq!(data.point(2).lake_label.as_deref(), Some("湖面積 1,234,567 m²"));
+    }
 
     #[test]
     fn landmark_dimensions_and_marker_height() {

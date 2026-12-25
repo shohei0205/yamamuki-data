@@ -1,0 +1,3 @@
+-r ../gsi-peaks/requirements-vector.txt
+-r ../landmarks/requirements.txt
+numpy>=2,<3

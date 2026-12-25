@@ -18,7 +18,7 @@ Release のタグ・ファイル名・置き場所など、データごとの配
 
 | 形式の版 | 機械検証用スキーマ | 規格 |
 |---|---|---|
-| 6 | [data-v6.schema.json](../schemas/data-v6.schema.json)（ランドマークは追加で [landmarks-v6.schema.json](../schemas/landmarks-v6.schema.json)） | JSON Schema Draft 2020-12 |
+| 6 | [data-v6.schema.json](../schemas/data-v6.schema.json)（ランドマークは追加で [landmarks-v6.schema.json](../schemas/landmarks-v6.schema.json)、湖沼とダムは [gsi-lakes-dams-v6.schema.json](../schemas/gsi-lakes-dams-v6.schema.json)） | JSON Schema Draft 2020-12 |
 | 5 | [data-v5.schema.json](../schemas/data-v5.schema.json) | JSON Schema Draft 2020-12 |
 | 1〜4 | スキーマなし。変更履歴を参照 | — |
 
@@ -57,6 +57,10 @@ gzip で圧縮した UTF-8（BOM なし）の JSON object。`points` に 1 地�
 | `heightM` | number | 任意 | 建造物の地上高（m）。正の値 | [版6.1] 追加 |
 | `baseDiameterM` | number | 任意 | 円錐台で近似したときの下側の直径（m）。正の値 | [版6.1] 追加 |
 | `topDiameterM` | number | 任意 | 円錐台で近似したときの上側の直径（m）。0 以上 | [版6.1] 追加 |
+| `areaM2` | integer | 湖沼のみ必須 | 島を除いた湖面積（m²） | [版6.2] 追加 |
+| `boundingBoxWidthM` | number | 湖沼のみ必須 | 湖面を囲む最小面積の長方形の長辺（m） | [版6.2] 追加 |
+| `boundingBoxDepthM` | number | 湖沼のみ必須 | 同じ長方形の短辺（m）。水深とは異なる | [版6.2] 追加 |
+| `labelGeometry` | object | 任意 | 名前を置ける範囲。湖面は Polygon、堤頂の近似線は LineString | [版6.2] 追加 |
 | `aliases` | object の配列 または null | 任意 | 別名と読み（「別名のよみがな」を参照）。空の名前・表示名と同じ名前・名前の重複は含めない | [版2] 文字列配列を追加<br>[版5] 任意化<br>[版6] object 配列に変更 |
 | `wikipediaUrl` | string または null | 任意 | Wikipedia 記事の HTTPS URL。記事の本文は入れない | [版2] 追加<br>[版5] 任意化 |
 | `wikidataUrl` | string または null | 任意 | Wikidata 項目の HTTPS URL | [版2] 追加<br>[版5] 任意化 |
@@ -80,6 +84,8 @@ gzip で圧縮した UTF-8（BOM なし）の JSON object。`points` に 1 地�
 | `parking` | 駐車場 |
 | `trailhead` | 登山口 |
 | `landmark` | 塔などの目印 |
+| `lake` | 湖沼・ダム湖 |
+| `dam` | ダム |
 | `mountain_hut` | 山小屋・避難小屋 |
 | `campsite` | キャンプ場・テント場 |
 | `water_source` | 水場 |
@@ -162,7 +168,21 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 
 [landmarks](../landmarks/README.md) では `type` を `landmark` に固定し、地盤標高 `elevationM` と `heightM`・`baseDiameterM`・`topDiameterM`を必須とする。頂部の標高は `elevationM + heightM`。上下の直径が同じなら円柱、上側が 0 なら円錐になる。アイコンはアプリで決めるため、`icon` と `graphic` を含めない。これらの制約は他のデータセットには適用しない。
 
+### 湖沼とダムの表示範囲
+
+[gsi-lakes-dams](../gsi-lakes-dams/README.md) は `labelGeometry` と `elevationM` を必須とする。位置は GeoJSON と同じ経度・緯度の順で十進数の度を使う。湖の Polygon は外周の後に島などの穴を並べ、各輪を閉じる。ダムの LineString は 2 点以上で構成する。代表点は湖面内または線上に置く。標高は湖の推定水面標高またはダムの天端標高。ダムの `provenance.elevationSource` は資料で確認した値を `dam_crest`、標高タイルからの推定値を `dem1a_png`、`dem5a_png`、`dem_png` で区別する。
+
+湖沼の面積と寸法は、表示用に島を省略したり岸線を簡略化したりする前の水域から求める。長方形は東西・南北に固定せず、回転して面積が最小になる向きを使う。ダムには面積・幅・奥行きの 3 項目を付けない。
+
 ## JSON の例
+
+### 版6.2
+
+ダムの `labelGeometry` の例（架空の座標）。
+
+```json
+{"type":"LineString","coordinates":[[139.01,35.01],[139.012,35.011]]}
+```
 
 ### 版6.1
 
@@ -391,6 +411,10 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 ```
 
 ## 変更履歴
+
+### 版6.2（2026-12-25）
+
+- 湖沼とダムに `lake`、`dam` と任意項目 `labelGeometry` を追加した。湖沼には湖面積と最小外接矩形の長辺・短辺を追加した。ダムの推定天端標高は使用した標高タイルを記録する。共通の形式の版は 6 のまま。
 
 ### 版6.1（2026-12-25）
 

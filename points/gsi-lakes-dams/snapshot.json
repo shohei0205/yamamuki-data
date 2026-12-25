@@ -1,0 +1,36 @@
+{
+  "generatedAt": "2026-12-25T07:58:42+00:00",
+  "sourceDate": null,
+  "sources": [
+    {
+      "name": "国土地理院（最適化ベクトルタイル・標高タイル DEM1A、DEM5A、DEM10B）",
+      "source": "https://maps.gsi.go.jp/development/ichiran.html",
+      "license": "PDL-1.0 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
+      "attribution": "出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成",
+      "changes": "水域とダムの表示範囲を抽出し、標高タイルから水面と堤頂の標高を推定した。"
+    }
+  ],
+  "vector": {
+    "url": "https://cyberjapandata.gsi.go.jp/xyz/optimal_bvmap-v1/optimal_bvmap-v1.pmtiles",
+    "zoom": 14,
+    "annotationCodes": [
+      321,
+      521
+    ]
+  },
+  "elevationTiles": [
+    "https://cyberjapandata.gsi.go.jp/xyz/dem_png/14/{x}/{y}.png",
+    "https://cyberjapandata.gsi.go.jp/xyz/dem5a_png/15/{x}/{y}.png",
+    "https://cyberjapandata.gsi.go.jp/xyz/dem1a_png/17/{x}/{y}.png"
+  ],
+  "method": "島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
+  "inputSha256": "1825355bdcaa8cf4fe097b8b5f771b9b3f26d4d776ec1430e8b9fd3825106994",
+  "sitesSha256": "c76d576a5958e37cb48d3263e1c8098e05db61b1ef63f30f9501bc27a57aef0d",
+  "candidateCount": 5801,
+  "pointCount": 3125,
+  "counts": {
+    "dam": 975,
+    "lake": 2150
+  },
+  "demCrestCount": 93
+}

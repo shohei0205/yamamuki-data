@@ -9,6 +9,7 @@
 | OpenStreetMap の山頂 | 全国 JSON を下書きに保存し、確認後に正式版を Release で配布 | [osm-peaks](osm-peaks/README.md) |
 | 国土地理院の山頂 | コミット済み JSON から下書きを作り、確認後に正式版を Release で配布 | [gsi-peaks](gsi-peaks/README.md) |
 | ランドマーク | 手入力の JSON から下書きを作り、確認後に正式版を Release で配布 | [landmarks](landmarks/README.md) |
+| 国土地理院の湖沼・ダム | 国土地理院の地図から名称の表示範囲を抽出 | [gsi-lakes-dams](gsi-lakes-dams/README.md) |
 
 ## データを取得して利用する
 
@@ -39,9 +40,10 @@ points/
   osm-peaks/        OpenStreetMap の山頂データ
   gsi-peaks/        国土地理院の山頂データ
   landmarks/        ランドマークの地点 JSON と算出根拠
+  gsi-lakes-dams/    湖面と堤頂線の原本と全国生成処理
 ```
 
-フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md)・[GSI 山頂](gsi-peaks/README.md)・[ランドマーク](landmarks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
+フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md)・[GSI 山頂](gsi-peaks/README.md)・[ランドマーク](landmarks/README.md)・[国土地理院の湖沼・ダム](gsi-lakes-dams/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
 
 ## 地点データの manifest
 
@@ -68,6 +70,7 @@ manifest の項目と検証ルールは [manifest フォーマット](../formats
 - [OSM 山頂のテスト](osm-peaks/README.md#テスト)
 - [国土地理院山頂のテスト](gsi-peaks/README.md#テスト)
 - [ランドマークのテスト](landmarks/README.md#テスト)
+- [国土地理院の湖沼・ダムのテスト](gsi-lakes-dams/README.md#テスト)
 
 ### 共通ビューアのテスト
 
@@ -83,6 +86,8 @@ python -m unittest discover -s points/tests -v
 CI の「共通：データ処理のテスト」（`.github/workflows/test.yml`）では、「地点 / 共通ビューア」ジョブで Python と Node.js を準備し、push・PR 時に実行する。山頂データの生成テストとは分けて確認する。
 
 ## 地点データをブラウザで確認する
+
+[国土地理院の湖沼・ダムの原本](gsi-lakes-dams/gsi-lakes-dams-source.json) や配布用 gzip を開くと、地図上に湖面を青、堤頂線を橙で表示する。形状をクリックすると地点を選べる。湖沼の詳細には、原本に記録された湖面積と最小外接矩形の幅・奥行きも表示する。「形状を表示」をオフにすると地点の丸印だけを残す。
 
 [ランドマークの原本](landmarks/landmarks.json)や配布用 gzip も開ける。地点一覧の標高は地盤標高を表す。施設を選ぶと地図の吹き出しに地盤標高・地上高・頂部の標高が出る。詳細には上下の近似直径も表示する。
 

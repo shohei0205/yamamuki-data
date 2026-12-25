@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "国土地理院の湖沼・ダム（地点データ版6）",
+  "$ref": "data-v6.schema.json",
+  "$defs": {
+    "position": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "prefixItems": [
+        {"type": "number", "minimum": -180, "maximum": 180},
+        {"type": "number", "minimum": -90, "maximum": 90}
+      ]
+    },
+    "ring": {"type": "array", "minItems": 4, "items": {"$ref": "#/$defs/position"}}
+  },
+  "required": ["metadata"],
+  "properties": {
+    "metadata": {"required": ["pointCount", "sources"]},
+    "points": {
+      "minItems": 1,
+      "items": {
+        "required": ["type", "elevationM", "labelGeometry", "provenance"],
+        "properties": {
+          "id": {"pattern": "^gsi-lakes-dams:[a-z0-9]+(-[a-z0-9]+)*$"},
+          "type": {"enum": ["lake", "dam"]},
+          "elevationM": {"type": "number"},
+          "labelGeometry": {"type": "object", "required": ["type", "coordinates"]},
+          "provenance": {
+            "type": "object", "required": ["dataSource", "elevationSource"],
+            "properties": {"dataSource": {"const": "vector"}}
+          }
+        },
+        "if": {"properties": {"type": {"const": "lake"}}},
+        "then": {
+          "required": ["areaM2", "boundingBoxWidthM", "boundingBoxDepthM"],
+          "properties": {
+            "areaM2": {"type": "integer", "minimum": 1},
+            "boundingBoxWidthM": {"type": "number", "exclusiveMinimum": 0},
+            "boundingBoxDepthM": {"type": "number", "exclusiveMinimum": 0},
+            "provenance": {"properties": {"elevationSource": {"const": "dem_png"}}},
+            "labelGeometry": {"properties": {
+              "type": {"const": "Polygon"},
+              "coordinates": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/ring"}}
+            }}
+          }
+        },
+        "else": {
+          "properties": {
+            "areaM2": false, "boundingBoxWidthM": false, "boundingBoxDepthM": false,
+            "provenance": {"properties": {"elevationSource": {"enum": ["dam_crest", "dem1a_png", "dem5a_png", "dem_png"]}}},
+            "labelGeometry": {"properties": {
+              "type": {"const": "LineString"},
+              "coordinates": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/position"}}
+            }}
+          }
+        }
+      }
+    }
+  }
+}

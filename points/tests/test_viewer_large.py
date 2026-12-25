@@ -25,6 +25,9 @@ assert.equal(mapPointDescription(tower),'塔 / 地盤標高: 1.9 m / 地上高: 
 assert.equal(mapPointDescription({...tower,elevation:null}),'塔 / 地上高: 634 m');
 assert.deepEqual(landmarkDetails({source:{type:'landmark',topDiameterM:0}}),[{label:'上側の直径（近似）',value:'0 m'}]);
 assert.deepEqual(landmarkDetails({source:{type:'peak'}}),[]);
+assert.deepEqual(landmarkDetails({source:{type:'lake',areaM2:15800,boundingBoxWidthM:200,boundingBoxDepthM:80}}).map(d=>d.value),['15,800 m²','200 m','80 m']);
+assert.deepEqual(landmarkDetails({source:{type:'lake'}}),[]);
+assert.deepEqual(landmarkDetails({source:{type:'dam'}}),[]);
 assert.equal(mapPointDescription({pointName:'山',elevation:100}),'山 / 標高: 100 m');
 let terminated=0;
 globalThis.Worker=class{

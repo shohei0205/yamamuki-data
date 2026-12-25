@@ -14,6 +14,8 @@ pub use hit_test::Hit;
 pub mod direct_material;
 mod landcover;
 mod point_visibility;
+mod point_shape;
+pub use point_shape::{PointShape, ShapeLayer};
 #[path = "shared_selection.rs"]
 mod selection;
 pub use selection::OBSERVER_MIN_FOV_DEGREES;
@@ -2805,6 +2807,10 @@ impl TerrainView {
         });
         receive
     }
+    pub fn set_point_shapes(&mut self, shapes: Vec<ShapeLayer>) {
+        self.app.renderer.point_shapes = shapes;
+    }
+
     pub fn set_landmarks(&mut self, landmarks: Vec<Landmark>, focus: Option<usize>) {
         self.app.renderer.landmarks = landmarks;
         self.app.renderer.focused_landmark = focus;
@@ -2820,6 +2826,7 @@ impl TerrainView {
     }
 
     /// XY、標高、種別。0 は地形に載せ、1 は指定標高を使う。
+    /// 湖面の標高には岸の誤差を許容する 3、注目中の湖面には 4 を使う。
     /// 注目地点は地形なら -1、指定標高なら 2 とし、隠れたときに結果の第 4 成分で -1 を返す。
     pub fn marker_projection(
         &self,
