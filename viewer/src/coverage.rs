@@ -122,10 +122,6 @@ impl Coverage {
         None
     }
 
-    pub fn paint(&self, painter: &egui::Painter, rect: Rect, view: &View, visibility: &Visibility) {
-        self.paint_on_map(painter, rect, view, visibility, None);
-    }
-
     pub fn paint_on_map(
         &self,
         painter: &egui::Painter,
@@ -353,11 +349,12 @@ mod tests {
         let mut counts = Vec::new();
         for (overall, finest) in [(false, false), (true, false), (false, true), (true, true)] {
             let output = ctx.run(Default::default(), |ctx| {
-                coverage.paint(
+                coverage.paint_on_map(
                     &ctx.layer_painter(egui::LayerId::background()),
                     rect,
                     &view,
                     &Visibility { overall, finest },
+                    None,
                 );
             });
             counts.push(output.shapes.len());
