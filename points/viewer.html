@@ -1492,9 +1492,15 @@ function provenanceValueText(value,field){return value==='unknown'?'出典情報
 function pointProvenanceDetails(point){const info=provenanceOf(point);return [['dataSource','出典'],['classification','取得元での分類'],['elevationSource','標高の出典']].filter(([field])=>point.source?.type!=='landmark'||field!=='classification'||info.classification!=='unknown').map(([field,label])=>({label,value:provenanceValues(info,field).map(value=>provenanceValueText(value,field)).join('、')}));}
 function landmarkDetails(point,includeDiameters=true){
   const source=point.source;
-  if(source?.type!=='landmark')return [];
   const details=[];
   const add=(label,meters)=>{if(Number.isFinite(meters))details.push({label,value:meters+' m'});};
+  if(source?.type==='lake'){
+    if(Number.isFinite(source.areaM2))details.push({label:'湖面積',value:source.areaM2.toLocaleString('ja-JP')+' m²'});
+    add('幅（最小外接矩形の長辺）',source.boundingBoxWidthM);
+    add('奥行き（最小外接矩形の短辺）',source.boundingBoxDepthM);
+    return details;
+  }
+  if(source?.type!=='landmark')return [];
   add('地盤標高',point.elevation);
   add('地上高',source.heightM);
   if(Number.isFinite(point.elevation)&&Number.isFinite(source.heightM)){

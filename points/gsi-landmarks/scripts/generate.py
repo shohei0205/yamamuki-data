@@ -203,6 +203,36 @@ def display_lake(geometry, center):
     return None
 
 
+def lake_dimensions(geometry):
+    # 表示用の丸めや小島の省略より前に、湖の中央を原点とする東・北の平面に投影する。
+    # WGS84 楕円体上の位置を使う。メルカトル座標のまま測ると高緯度ほど大きくなる。
+    west, north, east, south = geometry.bounds
+    x0, y0 = (west + east) / 2, (north + south) / 2
+    lat0 = math.atan(math.sinh(math.pi * (1 - 2*y0/WORLD)))
+    flattening = 1 / 298.257223563
+    e2 = flattening * (2 - flattening)
+    sin0, cos0 = math.sin(lat0), math.cos(lat0)
+    radius0 = 6378137 / math.sqrt(1 - e2*sin0**2)
+
+    def meters(xy):
+        lon = (xy[:, 0] - x0) * (2*math.pi/WORLD)
+        lat = np.arctan(np.sinh(math.pi * (1 - 2*xy[:, 1]/WORLD)))
+        radius = 6378137 / np.sqrt(1 - e2*np.sin(lat)**2)
+        radial = radius * np.cos(lat)
+        east_m = radial * np.sin(lon)
+        north_m = ((1-e2) * (radius*np.sin(lat) - radius0*sin0) * cos0
+                   - (radial*np.cos(lon) - radius0*cos0) * sin0)
+        return np.column_stack((east_m, north_m))
+
+    lake = shp.transform(geometry, meters)
+    box = shp.minimum_rotated_rectangle(lake)
+    if box.geom_type != "Polygon" or lake.area <= 0:
+        raise ValueError("湖面の面積と外接矩形を求められません")
+    sides = np.linalg.norm(np.diff(np.asarray(box.exterior.coords), axis=0), axis=1)
+    return {"areaM2": round(lake.area), "boundingBoxWidthM": round(float(sides.max()), 1),
+            "boundingBoxDepthM": round(float(sides.min()), 1)}
+
+
 def point(key, name, kind, elevation, geometry):
     geom = shp.transform(geometry.simplify(12 if kind == "lake" else 5), lonlat)
     if geom.is_empty or not geom.is_valid or not geom.is_simple:
@@ -217,7 +247,9 @@ def point(key, name, kind, elevation, geometry):
     return {
         "id": "gsi-landmarks:" + key, "type": kind, "name": name,
         "latitude": round(center[1], 7), "longitude": round(center[0], 7),
-        "elevationM": elevation, "labelGeometry": mapping(geom),
+        "elevationM": elevation,
+        **(lake_dimensions(geometry) if kind == "lake" else {}),
+        "labelGeometry": mapping(geom),
         "provenance": {"dataSource": "vector",
                        "elevationSource": "dem_png" if kind == "lake" else "dam_crest"},
     }

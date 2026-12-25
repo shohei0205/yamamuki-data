@@ -215,12 +215,13 @@ def extract(site, reservoir=False):
                             raise
             else:
                 geom, elevation = lake_candidate(label)
-            result["area"] = round(geom.area * metric(label)**2 / 1e6, 4)
         else:
             geom, elevation, level, spread, source = dam_candidate(label)
             result.update(water=level, spread=spread, length=round(geom.length * metric(label)))
         item = gen.point(key, name, kind, elevation, geom)
         item["provenance"]["elevationSource"] = "dem_png" if lake else source
+        if lake:
+            result["area"] = round(item["areaM2"] / 1e6, 6)
         result["point"] = item
     except (ValueError, shp.errors.GEOSException) as error:
         result["error"] = str(error)
@@ -283,8 +284,15 @@ def validate(body, sites):
                 or geom.distance(label) > .005
                 or (not geom.contains(pos) if lake else geom.distance(pos) > 1e-7)):
             raise ValueError(f"{name} の種別、標高、代表点または形状が不正です")
+        dimensions = ("areaM2", "boundingBoxWidthM", "boundingBoxDepthM")
         if lake:
+            area, width, depth = (row.get(field, 0) for field in dimensions)
+            if (not all(math.isfinite(v) for v in (area, width, depth)) or area <= 0
+                    or not width >= depth > 0 or area > (width+.05)*(depth+.05)+.5):
+                raise ValueError(f"{name} の面積または外接矩形の寸法が不正です")
             lakes.append(geom)
+        elif any(field in row for field in dimensions):
+            raise ValueError(f"{name} のダムに湖面の寸法があります")
     if expected:
         raise ValueError("収録対象が不足しています")
     # 面積制限の対象外にした湖は収録済みのダムに接し、その天端より低いことを確認する。
@@ -417,7 +425,8 @@ def assemble(rows, sites, report):
     with report.open("w", encoding="utf-8-sig", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["判定", "名称", "種別", "ID", "代表緯度", "代表経度", "標高(m)", "標高の出典", "湖面積(km²)",
-                         "表示線長(m)", "比較用水面(m)", "天端推定の幅(m)", "水面との比較", "対応するダム", "保留理由",
+                         "湖面の幅(m)", "湖面の奥行き(m)", "表示線長(m)",
+                         "比較用水面(m)", "天端推定の幅(m)", "水面との比較", "対応するダム", "保留理由",
                          "出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成"])
         for row in rows:
             key = row["key"]
@@ -435,7 +444,8 @@ def assemble(rows, sites, report):
             writer.writerow(["保留" if why else "収録", row["name"], "湖沼" if key.startswith("lake") else "ダム",
                              "gsi-landmarks:" + key, p.get("latitude"), p.get("longitude"),
                              p.get("elevationM"), p.get("provenance", {}).get("elevationSource"),
-                             row.get("area"), row.get("length"), row.get("water"), row.get("spread"),
+                             row.get("area"), p.get("boundingBoxWidthM"), p.get("boundingBoxDepthM"),
+                             row.get("length"), row.get("water"), row.get("spread"),
                              comparison(row), sites["include"].get(sites.get("reservoirs", {}).get(key)), why, ""])
     if errors:
         raise ValueError("収録条件を満たさない地点があります: " + "、".join(errors))

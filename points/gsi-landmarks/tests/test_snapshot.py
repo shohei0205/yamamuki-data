@@ -48,7 +48,7 @@ class SnapshotTests(unittest.TestCase):
         previous = {"points": [point, dict(point, id="y")]}
         current = {"points": [dict(point, id="z"), dict(point, elevationM=11, labelGeometry={"a": 1})]}
         self.assertEqual(snapshot.changes(previous, current),
-                         {"追加": 1, "削除": 1, "名称変更": 0, "標高変更": 1, "形状変更": 1, "代表点変更": 0})
+                         {"追加": 1, "削除": 1, "名称変更": 0, "標高変更": 1, "形状変更": 1, "湖面の面積・寸法変更": 0, "代表点変更": 0})
 
     def test_overlapping_ranges(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -74,6 +74,33 @@ class WaterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ダム面"):
             gen.dam_line(area, shp.Point(1000, 0), lake)
 
+    def test_rotated_rectangle_with_island(self):
+        # 赤道付近で東西と南北の縮尺を個別に設定し、200 m × 80 m の湖を回転する。
+        theta = np.radians(33)
+        rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        scale = np.array([6378137, 6335439.327]) * (2*np.pi/gen.WORLD)
+        def project(xy):
+            return (xy @ rotation) / scale + gen.WORLD/2
+
+        water = shp.box(-100, -40, 100, 40)
+        lake = shp.transform(water.difference(shp.box(-10, -5, 10, 5)), project)
+        self.assertEqual(gen.lake_dimensions(lake),
+                         {"areaM2": 15800, "boundingBoxWidthM": 200., "boundingBoxDepthM": 80.})
+        point = gen.point("test", "試験湖", "lake", 123., lake)
+        self.assertEqual(point["areaM2"], 15800)
+        self.assertEqual(len(point["labelGeometry"]["coordinates"]), 1)
+        dam = gen.point("test", "試験ダム", "dam", 133.,
+                        shp.transform(shp.LineString([(0, 0), (100, 0)]), project))
+        for key in gen.lake_dimensions(lake):
+            self.assertNotIn(key, dam)
+
+    def test_lake_dimensions_account_for_latitude(self):
+        def square(latitude):
+            y = gen.WORLD * (1-np.arcsinh(np.tan(np.radians(latitude)))/np.pi)/2
+            return gen.lake_dimensions(shp.box(500, y-500, 1500, y+500))
+        ratio = square(45)["areaM2"] / square(0)["areaM2"]
+        self.assertAlmostEqual(ratio, .5, delta=.005)
+
     def test_read_dem(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "elevation.png"

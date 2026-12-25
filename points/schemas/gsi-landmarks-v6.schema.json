@@ -31,7 +31,11 @@
         },
         "if": {"properties": {"type": {"const": "lake"}}},
         "then": {
+          "required": ["areaM2", "boundingBoxWidthM", "boundingBoxDepthM"],
           "properties": {
+            "areaM2": {"type": "integer", "minimum": 1},
+            "boundingBoxWidthM": {"type": "number", "exclusiveMinimum": 0},
+            "boundingBoxDepthM": {"type": "number", "exclusiveMinimum": 0},
             "provenance": {"properties": {"elevationSource": {"const": "dem_png"}}},
             "labelGeometry": {"properties": {
               "type": {"const": "Polygon"},
@@ -41,6 +45,7 @@
         },
         "else": {
           "properties": {
+            "areaM2": false, "boundingBoxWidthM": false, "boundingBoxDepthM": false,
             "provenance": {"properties": {"elevationSource": {"enum": ["dam_crest", "dem1a_png", "dem5a_png", "dem_png"]}}},
             "labelGeometry": {"properties": {
               "type": {"const": "LineString"},

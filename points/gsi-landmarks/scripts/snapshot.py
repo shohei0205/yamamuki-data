@@ -38,7 +38,7 @@ def write(body, rows, directory):
         "vector": {"url": VECTOR, "zoom": 14, "annotationCodes": [321, 521]},
         "elevationTiles": [f"https://cyberjapandata.gsi.go.jp/xyz/{name}/{z}/{{x}}/{{y}}.png"
                            for name, z in LAYERS.values()],
-        "method": "湖面を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
+        "method": "島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
         "inputSha256": digest(raw),
         "sitesSha256": digest((ROOT / "sites.json").read_bytes()),
         "candidateCount": len(rows),
@@ -76,6 +76,9 @@ def changes(previous, current):
     result = {"追加": len(new.keys()-old.keys()), "削除": len(old.keys()-new.keys())}
     for field, name in (("name", "名称"), ("elevationM", "標高"), ("labelGeometry", "形状")):
         result[name+"変更"] = sum(old[k][field] != new[k][field] for k in common)
+    result["湖面の面積・寸法変更"] = sum(
+        any(old[k].get(f) != new[k].get(f) for f in ("areaM2", "boundingBoxWidthM", "boundingBoxDepthM"))
+        for k in common)
     result["代表点変更"] = sum(any(old[k][f] != new[k][f] for f in ("latitude", "longitude"))
                            for k in common)
     return result

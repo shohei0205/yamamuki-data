@@ -46,6 +46,8 @@ class NationalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             doc = national.assemble(rows, sites, Path(tmp) / "test.csv")
         self.assertEqual(doc["points"], [dam, lake])
+        with self.assertRaisesRegex(ValueError, "ダムに湖面"):
+            national.validate(dict(doc, points=[dict(dam, areaM2=1), lake]), sites)
         lake["elevationM"] = 110
         with self.assertRaisesRegex(ValueError, "不整合"):
             national.validate(doc, sites)
@@ -121,6 +123,13 @@ class NationalTests(unittest.TestCase):
             path = Path(tmp) / "check.csv"
             doc = national.assemble([row, other], sites, path)
             self.assertEqual(doc["points"], [point])
+            with path.open(encoding="utf-8-sig") as report:
+                item = next(csv.DictReader(report))
+                self.assertEqual(float(item["湖面の幅(m)"]), point["boundingBoxWidthM"])
+                self.assertEqual(float(item["湖面の奥行き(m)"]), point["boundingBoxDepthM"])
+            broken = dict(point, boundingBoxDepthM=point["boundingBoxWidthM"]+1)
+            with self.assertRaisesRegex(ValueError, "寸法"):
+                national.validate(dict(doc, points=[broken]), sites)
             with path.open(encoding="utf-8-sig") as report:
                 self.assertEqual([r[0] for r in csv.reader(report)], ["判定", "収録", "保留"])
             with self.assertRaisesRegex(ValueError, "収録条件"):
