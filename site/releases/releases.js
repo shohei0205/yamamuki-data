@@ -12,7 +12,7 @@ const categories = new Map([
 const datasets = new Map([
   ["osm-peaks", { category: "peaks", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
   ["gsi-peaks", { category: "peaks", label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
-  ["gsi-terrain", { category: "terrain", label: "国土地理院 DEM", directory: "terrain/gsi_dem" }],
+  ["gsi-terrain", { category: "terrain", label: "国土地理院の地形", directory: "terrain/gsi_dem" }],
   ["esa-worldcover", { category: "surface", label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
   ["gsi-photo", { category: "surface", label: "国土地理院の写真", directory: "surface/gsi_photo" }],
   ["gsi-elevation", { category: "surface", label: "国土地理院の標高", directory: "surface/gsi_elevation" }],
@@ -168,7 +168,7 @@ function showCategories() {
   query.value = params.get("q") ?? ""
   state.value = params.get("state") ?? ""
   if (state.selectedIndex < 0) state.value = ""
-  selectCategory(available.has(requested) ? requested : releases[0]?.category)
+  selectCategory(available.has(requested) ? requested : "latest")
   categoryButtons.replaceChildren()
   for (const [key, { label }] of [["latest", { label: "最新の正式版" }], ...categories]) {
     if (!available.has(key)) continue

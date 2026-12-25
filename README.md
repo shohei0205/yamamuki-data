@@ -33,8 +33,7 @@ LICENSES/          Release に添付するライセンスの本文
 
 ## データの配布
 
-- [データセットごとの最新の正式版](https://shohei0205.github.io/yamamuki-data/releases/?group=latest)
-- [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)（種類・公開状態・名前やタグで絞り込み。絞り込み条件は URL に残る）
+- [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)を開くと、データセットごとの最新の正式版が表示される。種類・公開状態・名前やタグで絞り込むと、条件が URL に残る。
 - [正式版の Release 一覧](https://github.com/shohei0205/yamamuki-data/releases?q=draft%3Afalse+prerelease%3Afalse)
 - [下書き Release の一覧](https://github.com/shohei0205/yamamuki-data/releases?q=draft%3Atrue)（リポジトリへの書き込み権限が必要）
 
