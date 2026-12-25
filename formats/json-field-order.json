@@ -91,6 +91,7 @@
       "heightM",
       "baseDiameterM",
       "topDiameterM",
+      "labelGeometry",
       "aliases",
       "wikipediaUrl",
       "wikidataUrl",

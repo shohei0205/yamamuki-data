@@ -22,6 +22,7 @@ mod photo_export;
 mod photo_compare;
 mod photo_align;
 mod photo_view;
+mod label_geometry;
 mod point_detail;
 mod point_list;
 mod points;
@@ -2051,7 +2052,7 @@ impl Viewer {
         let mut projected = std::collections::HashMap::new();
         if self.show_terrain {
             if let Some(terrain) = self.terrain.as_ref() {
-                let queries = self
+                let mut queries = self
                     .marks
                     .iter()
                     .map(|mark| {
@@ -2060,13 +2061,34 @@ impl Viewer {
                             return point_list::list_elevation(points.point(mark.index))
                                 .map_or([x, y, 0., -1.], |z| [x, y, z, 2.]);
                         }
-                        match points.point(mark.index).landmark() {
+                        let point = points.point(mark.index);
+                        if point.label_samples.is_some() && let Some(z) = point.elevation_m {
+                            return [x, y, z, 1.];
+                        }
+                        match point.landmark() {
                             Some(b) => [x, y, b.summit(), 1.],
                             None => [x, y, 0., 0.],
                         }
                     })
                     .collect::<Vec<_>>();
-                if let Some(result) = terrain.marker_projection(painter.ctx(), &queries) {
+                // 代表点と表示候補を一度に照会し、表示位置だけを置き換える。
+                let mut ranges = Vec::new();
+                if self.observer.is_some() && photo.is_none() {
+                    for (i, mark) in self.marks.iter().enumerate().filter(|(_, m)| m.matched) {
+                        let point = points.point(mark.index);
+                        if let (Some(samples), Some(z)) = (&point.label_samples, point.elevation_m) {
+                            let start = queries.len();
+                            queries.extend(samples.positions.iter().map(|&[x, y]| [x, y, z, 1.]));
+                            ranges.push((i, samples, start..queries.len()));
+                        }
+                    }
+                }
+                if let Some(mut result) = terrain.marker_projection(painter.ctx(), &queries) {
+                    for (i, samples, range) in ranges {
+                        if let Some(hit) = samples.visible(&result[range], rect.aspect_ratio()) {
+                            result[i] = hit;
+                        }
+                    }
                     visible_marks = self
                         .marks
                         .iter()

@@ -1,0 +1,201 @@
+[
+  {
+    "bounds": [
+      137.59,
+      36.46,
+      137.71,
+      36.59
+    ],
+    "sites": [
+      {
+        "id": "kurobe-lake",
+        "name": "黒部湖",
+        "dam": {
+          "id": "kurobe-dam",
+          "name": "黒部ダム",
+          "crestM": 1454,
+          "maxTurnDeg": 85,
+          "source": "https://netlog.jpn.org/r271-635/2024/09/tateyama-02.html"
+        }
+      }
+    ]
+  },
+  {
+    "bounds": [
+      139.16,
+      35.46,
+      139.28,
+      35.57
+    ],
+    "sites": [
+      {
+        "id": "miyagase-lake",
+        "name": "宮ヶ瀬湖",
+        "dam": {
+          "id": "miyagase-dam",
+          "name": "宮ヶ瀬ダム",
+          "crestM": 290,
+          "source": "https://www.ktr.mlit.go.jp/ktr_content/content/000643299.pdf#page=7"
+        }
+      }
+    ]
+  },
+  {
+    "bounds": [
+      138.94,
+      35.72,
+      139.09,
+      35.83
+    ],
+    "sites": [
+      {
+        "id": "okutama-lake",
+        "name": "奥多摩湖",
+        "dam": {
+          "id": "ogochi-dam",
+          "name": "小河内ダム",
+          "crestM": 530,
+          "source": "https://www.waterworks.metro.tokyo.lg.jp/suigen/antei/ogochi/"
+        }
+      }
+    ]
+  },
+  {
+    "bounds": [
+      138.98,
+      36.84,
+      139.18,
+      36.995
+    ],
+    "sites": [
+      {
+        "id": "okutone-lake",
+        "name": "奥利根湖",
+        "dam": {
+          "id": "yagisawa-dam",
+          "name": "矢木沢ダム",
+          "crestM": 856,
+          "source": "https://www.water.go.jp/kanto/numata/03_yagisawa/yagisawa002.html"
+        }
+      },
+      {
+        "id": "naramata-lake",
+        "name": "ならまた湖",
+        "dam": {
+          "id": "naramata-dam",
+          "name": "奈良俣ダム",
+          "crestM": 896,
+          "source": "https://www.water.go.jp/kanto/numata/04_naramata/naramata002.html"
+        }
+      }
+    ]
+  },
+  {
+    "bounds": [
+      135.82,
+      34.96,
+      136.32,
+      35.55
+    ],
+    "sites": [
+      {
+        "id": "biwa-lake",
+        "name": "琵琶湖"
+      }
+    ]
+  },
+  {
+    "bounds": [
+      139.38,
+      36.68,
+      139.54,
+      36.79
+    ],
+    "sites": [
+      {
+        "id": "chuzenji-lake",
+        "name": "中禅寺湖"
+      }
+    ]
+  },
+  {
+    "bounds": [
+      138.95,
+      35.165,
+      139.055,
+      35.27
+    ],
+    "sites": [
+      {
+        "id": "ashi-lake",
+        "name": "芦ノ湖"
+      }
+    ]
+  },
+  {
+    "bounds": [
+      138.694,
+      35.485,
+      138.805,
+      35.548
+    ],
+    "sites": [
+      {
+        "id": "kawaguchi-lake",
+        "name": "河口湖"
+      }
+    ]
+  },
+  {
+    "bounds": [
+      138.025,
+      36.0,
+      138.145,
+      36.11
+    ],
+    "sites": [
+      {
+        "id": "suwa-lake",
+        "name": "諏訪湖"
+      }
+    ]
+  },
+  {
+    "bounds": [
+      140.17,
+      35.89,
+      140.62,
+      36.2
+    ],
+    "sites": [
+      {
+        "id": "kasumigaura-lake",
+        "name": "霞ヶ浦",
+        "outlet": [
+          [
+            140.5081,
+            35.9673
+          ],
+          [
+            140.5081,
+            35.9549
+          ]
+        ]
+      },
+      {
+        "id": "kitaura-lake",
+        "name": "北浦",
+        "outlet": [
+          [
+            140.5883,
+            35.96005
+          ],
+          [
+            140.6195,
+            35.96005
+          ]
+        ]
+      }
+    ]
+  }
+]

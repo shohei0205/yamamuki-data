@@ -58,6 +58,7 @@ impl Detail {
                             "dem5b_png" => "DEM5B",
                             "dem5c_png" => "DEM5C",
                             "dem_png" => "DEM10B",
+                            "dam_crest" => "ダムの天端標高",
                             "natural=peak" => "山頂",
                             "natural=volcano" => "火山",
                             _ => return code.to_owned(),

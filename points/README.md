@@ -9,6 +9,7 @@
 | OpenStreetMap の山頂 | 全国 JSON を下書きに保存し、確認後に正式版を Release で配布 | [osm-peaks](osm-peaks/README.md) |
 | 国土地理院の山頂 | コミット済み JSON から下書きを作り、確認後に正式版を Release で配布 | [gsi-peaks](gsi-peaks/README.md) |
 | ランドマーク | 手入力の JSON から下書きを作り、確認後に正式版を Release で配布 | [landmarks](landmarks/README.md) |
+| 湖沼・ダム | 国土地理院の地図から名称の表示範囲を抽出 | [gsi-landmarks](gsi-landmarks/README.md) |
 
 ## データを取得して利用する
 
@@ -39,9 +40,10 @@ points/
   osm-peaks/        OpenStreetMap の山頂データ
   gsi-peaks/        国土地理院の山頂データ
   landmarks/        ランドマークの地点 JSON と算出根拠
+  gsi-landmarks/    湖面と堤頂の表示範囲を生成する処理と収録対象
 ```
 
-フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md)・[GSI 山頂](gsi-peaks/README.md)・[ランドマーク](landmarks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
+フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md)・[GSI 山頂](gsi-peaks/README.md)・[ランドマーク](landmarks/README.md)・[湖沼とダム](gsi-landmarks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
 
 ## 地点データの manifest
 
@@ -68,6 +70,7 @@ manifest の項目と検証ルールは [manifest フォーマット](../formats
 - [OSM 山頂のテスト](osm-peaks/README.md#テスト)
 - [国土地理院山頂のテスト](gsi-peaks/README.md#テスト)
 - [ランドマークのテスト](landmarks/README.md#テスト)
+- [湖沼とダムのテスト](gsi-landmarks/README.md#テスト)
 
 ### 共通ビューアのテスト
 

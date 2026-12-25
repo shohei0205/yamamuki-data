@@ -16,6 +16,8 @@ const AXIS: f64 = (1u32 << INDEX_DEPTH) as f64;
 pub struct Point {
     #[serde(rename = "type")]
     kind: Option<PointKind>,
+    #[serde(skip)]
+    pub label_samples: Option<Box<crate::label_geometry::Samples>>,
     height_m: Option<f64>,
     base_diameter_m: Option<f64>,
     top_diameter_m: Option<f64>,
@@ -44,6 +46,8 @@ pub const PROVENANCE_FIELDS: [(&str, &str); 3] = [
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum PointKind {
+    Dam,
+    Lake,
     Landmark,
     #[serde(other)]
     Other,
@@ -353,6 +357,21 @@ impl Points {
             "ランドマーク {} の地盤標高、高さ、上下の直径を確認してください",
             point.id
         );
+        if matches!(point.kind, Some(PointKind::Dam | PointKind::Lake)) {
+            #[derive(Deserialize)]
+            struct Range {
+                #[serde(rename = "labelGeometry")]
+                geometry: Option<crate::label_geometry::Geometry>,
+            }
+            let range: Range = serde_json::from_str(point.original.as_ref().unwrap().get())?;
+            if let Some(geometry) = range.geometry {
+                ensure!(matches!((&point.kind, &geometry),
+                    (Some(PointKind::Dam), crate::label_geometry::Geometry::LineString(_))
+                    | (Some(PointKind::Lake), crate::label_geometry::Geometry::Polygon(_))),
+                    "地点の種類と表示範囲が一致しません");
+                point.label_samples = Some(Box::new(geometry.samples()?));
+            }
+        }
         Ok(point)
     }
 
@@ -438,7 +457,7 @@ impl Points {
                 self.bounds[0][axis] = self.bounds[0][axis].min(value);
                 self.bounds[1][axis] = self.bounds[1][axis].max(value);
             }
-            if entry.point.landmark().is_some() {
+            if entry.point.landmark().is_some() || entry.point.label_samples.is_some() {
                 self.landmark_indices.push(index);
             }
         }
