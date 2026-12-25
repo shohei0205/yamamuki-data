@@ -52,6 +52,8 @@ pub(crate) struct Snapshot {
     show_online_map: bool,
     show_terrain: bool,
     show_names: bool,
+    #[serde(default = "shapes_enabled")]
+    show_shapes: bool,
     show_markers: bool,
     points: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -63,6 +65,9 @@ pub(crate) struct Snapshot {
     pin_elevation: Option<([f64; 2], f64)>,
     surfaces: Vec<SurfaceState>,
     terrain: Option<yamamuki_terrain_view::snapshot::Snapshot>,
+}
+fn shapes_enabled() -> bool {
+    true
 }
 fn animation_enabled() -> bool {
     true
@@ -217,6 +222,7 @@ impl Viewer {
             show_online_map: self.show_online_map,
             show_terrain: self.show_terrain,
             show_names: self.show_point_names,
+            show_shapes: self.show_point_shapes,
             show_markers: self.show_point_markers,
             points: self.points.as_ref().map(|p| p.files[0].path.canonicalize()).transpose()?,
             point_tab: self.list.active_tab(),
@@ -446,6 +452,7 @@ impl Viewer {
         self.show_online_map = s.show_online_map;
         self.show_terrain = s.show_terrain;
         self.show_point_names = s.show_names;
+        self.show_point_shapes = s.show_shapes;
         self.show_point_markers = s.show_markers;
         self.map_pin = s.pin;
         self.map_pin_elevation = s.pin_elevation;

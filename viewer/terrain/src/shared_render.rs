@@ -430,6 +430,7 @@ struct SharedPipelines {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
+    shape_pipelines: [wgpu::RenderPipeline; 2],
     indices: Arc<std::collections::HashMap<u32, wgpu::Buffer>>,
     direct_renderer: Arc<crate::direct_material::Renderer>,
     point_renderer: Arc<crate::point_visibility::LazyRenderer>,
@@ -440,6 +441,7 @@ struct PipelineCache(Arc<std::sync::OnceLock<SharedPipelines>>);
 pub struct Renderer {
     pub(crate) landmarks: Vec<crate::Landmark>,
     pub(crate) focused_landmark: Option<usize>,
+    pub(crate) point_shapes: Vec<crate::ShapeLayer>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
     pub state: RenderState,
@@ -474,6 +476,7 @@ pub struct Renderer {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
+    shape_pipelines: [wgpu::RenderPipeline; 2],
     pub(crate) frozen_layout: Option<LayoutSnapshot>,
 }
 fn storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1206,6 +1209,26 @@ impl Renderer {
                     building.fragment.as_mut().unwrap().targets = &targets;
                     building.label = Some("地形に隠れた注目ランドマーク");
                     let hidden_landmark_pipeline = d.create_render_pipeline(&building);
+                    let mut shape = descriptor.clone();
+                    shape.label = Some("湖面と堤頂線");
+                    let shape_attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+                    let shape_buffers = [wgpu::VertexBufferLayout {
+                        array_stride: 48,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &shape_attributes,
+                    }];
+                    shape.vertex.entry_point = Some("shape_vs");
+                    shape.vertex.buffers = &shape_buffers;
+                    let mut shape_targets = descriptor.fragment.as_ref().unwrap().targets[..1].to_vec();
+                    shape_targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+                    let fragment = shape.fragment.as_mut().unwrap();
+                    fragment.targets = &shape_targets;
+                    fragment.entry_point = Some("shape_fs");
+                    shape.depth_stencil.as_mut().unwrap().depth_write_enabled = false;
+                    let visible = d.create_render_pipeline(&shape);
+                    shape.depth_stencil.as_mut().unwrap().depth_compare = wgpu::CompareFunction::Less;
+                    shape.fragment.as_mut().unwrap().entry_point = Some("hidden_shape_fs");
+                    let shape_pipelines = [visible, d.create_render_pipeline(&shape)];
                     let fallback = pipeline.clone();
                     let control_fallback = control.clone();
                     descriptor.vertex.entry_point = Some("globe_vs");
@@ -1262,6 +1285,7 @@ impl Renderer {
                         globe_pipeline,
                         landmark_pipeline,
                         hidden_landmark_pipeline,
+                        shape_pipelines,
                         indices,
                         direct_renderer: direct_job
                             .join()
@@ -1283,6 +1307,7 @@ impl Renderer {
             globe_pipeline,
             landmark_pipeline,
             hidden_landmark_pipeline,
+            shape_pipelines,
             indices,
             direct_renderer,
             point_renderer,
@@ -1339,6 +1364,8 @@ impl Renderer {
             globe_pipeline,
             landmark_pipeline,
             hidden_landmark_pipeline,
+            shape_pipelines,
+            point_shapes: Vec::new(),
             focused_landmark: None,
             landmarks: Vec::new(),
         }
@@ -2207,6 +2234,8 @@ impl Renderer {
                 globe_pipeline: self.globe_pipeline.clone(),
                 landmark_pipeline: self.landmark_pipeline.clone(),
                 hidden_landmark_pipeline: self.hidden_landmark_pipeline.clone(),
+                shape_pipelines: self.shape_pipelines.clone(),
+                point_shapes: self.point_shapes.clone(),
                 focused_landmark: self.focused_landmark,
                 landmarks: self.landmarks.clone(),
             },
@@ -2222,6 +2251,7 @@ fn crop_projection(projection: Mat4, [x, y, w, h]: [f32; 4]) -> Mat4 {
 }
 
 struct Frame {
+    point_shapes: Vec<crate::ShapeLayer>,
     focused_landmark: Option<usize>,
     landmarks: Vec<crate::Landmark>,
     photo_crop: Option<[f32; 4]>,
@@ -2269,6 +2299,7 @@ struct Frame {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
+    shape_pipelines: [wgpu::RenderPipeline; 2],
     frozen_layout: Option<LayoutSnapshot>,
 }
 impl CallbackTrait for Frame {
@@ -3536,9 +3567,22 @@ impl CallbackTrait for Frame {
                 commands,
             );
         }
-        // 地図を貼り終えた後、地形の深度は残したまま建物だけに色を付ける。
+        // 地図を貼り終えた後に湖面・堤頂線と建物を描く。
         // 地点の遮蔽判定と地表のクリックに使う位置テクスチャは変更しない。
-        if !self.landmarks.is_empty() && !cache.bindings.is_empty() {
+        if (!self.landmarks.is_empty() || !self.point_shapes.is_empty()) && !cache.bindings.is_empty() {
+            let mut quads = Vec::new();
+            for layer in self.point_shapes.iter().filter(|s| !s.selected) {
+                layer.instances(camera.center, &mut quads);
+            }
+            let focused = quads.len() as u32;
+            for layer in self.point_shapes.iter().filter(|s| s.selected) {
+                layer.instances(camera.center, &mut quads);
+            }
+            let shape_buffer = (!quads.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("湖面・輪郭・堤頂線"),
+                contents: bytemuck::cast_slice(&quads),
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
             let instances: Vec<_> = self.landmarks.iter().map(|b| {
                 let latitude = (std::f64::consts::PI * (1. - 2. * b.world[1])).sinh().atan();
                 let scale = 0.5 / latitude.cos();
@@ -3552,11 +3596,11 @@ impl CallbackTrait for Frame {
                     camera.haze_strength as f32,
                 ]
             }).collect();
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let buffer = (!instances.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ランドマークの位置と寸法"),
                 contents: bytemuck::cast_slice(&instances),
                 usage: wgpu::BufferUsages::VERTEX,
-            });
+            }));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ランドマーク"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3575,14 +3619,26 @@ impl CallbackTrait for Frame {
             pass.set_bind_group(0, &cache.bindings[0], &[]);
             pass.set_bind_group(1, &self.landcover_group, &[]);
             pass.set_bind_group(2, &cache.previous_mesh.read, &[]);
-            pass.set_vertex_buffer(0, buffer.slice(..));
-            if let Some(index) = self.focused_landmark.filter(|&i| i < instances.len()) {
-                pass.set_pipeline(&self.hidden_landmark_pipeline);
-                pass.set_blend_constant(wgpu::Color { r: 0.25, g: 0.25, b: 0.25, a: 1. });
-                pass.draw(0..32 * 12, index as u32..index as u32 + 1);
+            if let Some(buffer) = shape_buffer {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                let count = quads.len() as u32;
+                pass.set_pipeline(&self.shape_pipelines[0]);
+                pass.draw(0..6, 0..count);
+                if focused < count {
+                    pass.set_pipeline(&self.shape_pipelines[1]);
+                    pass.draw(0..6, focused..count);
+                }
             }
-            pass.set_pipeline(&self.landmark_pipeline);
-            pass.draw(0..32 * 12, 0..instances.len() as u32);
+            if let Some(buffer) = buffer {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                if let Some(index) = self.focused_landmark.filter(|&i| i < instances.len()) {
+                    pass.set_pipeline(&self.hidden_landmark_pipeline);
+                    pass.set_blend_constant(wgpu::Color { r: 0.25, g: 0.25, b: 0.25, a: 1. });
+                    pass.draw(0..32 * 12, index as u32..index as u32 + 1);
+                }
+                pass.set_pipeline(&self.landmark_pipeline);
+                pass.draw(0..32 * 12, 0..instances.len() as u32);
+            }
         }
         if let (Some(tile), Some(point_renderer)) = (all.first(), self.point_renderer.as_ref()) {
             // メッシュ描画後の位置情報と、同じ曲面・境界・モーフの補間を使う。
@@ -5187,10 +5243,30 @@ mod upload_roundtrip_tests {
             let cases = [(false, 0.), (true, 0.)].into_iter()
                 .chain(haze_case.then_some((false, 2.)));
             let mut normal = None;
+            let mut terrain_color = Vec::new();
             for (tin, haze, focus) in cases.map(|(tin, haze)| (tin, haze, false))
                 .chain(haze_case.then_some((false, 0., true)))
             {
                 renderer.focused_landmark = focus.then_some(0);
+                renderer.point_shapes.clear();
+                if focus {
+                    // 塔の右側に堤頂線と、地形の裏に隠れた湖を置く。
+                    let pos = |dx: f64, dy: f64| [
+                        (camera.center[0] + dx / camera.scale()) / WORLD,
+                        (camera.center[1] + dy / camera.scale()) / WORLD,
+                    ];
+                    let dam = [(pos(60., 0.), pos(160., 0.))];
+                    let [a, b, c, d] = [pos(40., -400.), pos(200., -400.),
+                        pos(200., 400.), pos(40., 400.)];
+                    let lake = [(a, b), (b, c), (c, d), (d, a)];
+                    for (edges, elevation, fill) in [(&dam[..], 1707., false), (&lake[..], 1284., true)] {
+                        renderer.point_shapes.push(crate::ShapeLayer {
+                            shape: std::sync::Arc::new(crate::PointShape::new(edges, fill)?),
+                            selected: true,
+                            elevation,
+                        });
+                    }
+                }
                 if haze_case {
                     camera.globe = true;
                     camera.haze_strength = haze;
@@ -5352,6 +5428,9 @@ mod upload_roundtrip_tests {
                         assert!(range[514] > clear_blue.unwrap(), "塔に霞がかかっていない");
                     }
                     if focus {
+                        let dam = &range[544..547];
+                        assert!(dam[0] > dam[1] && dam[1] > dam[2], "堤頂線がない {dam:?}");
+                        assert_ne!(&range[800..803], terrain_color.as_slice(), "地形裏の湖面が見えない");
                         let (top, bottom): (Vec<u8>, Vec<u8>) = normal.take().unwrap();
                         assert_eq!(&range[512..515], top.as_slice(), "地上部分の色が変わった");
                         assert_ne!(&range[768..771], bottom.as_slice(), "隠れた部分が見えない");
@@ -5359,6 +5438,7 @@ mod upload_roundtrip_tests {
                     } else {
                         assert!(!tower(&range[768..771]), "地面より下の塔が見える (TIN={tin}, 球面={})", camera.globe);
                         if haze_case && !tin && haze == 0. {
+                            terrain_color = range[800..803].to_vec();
                             normal = Some((range[512..515].to_vec(), range[768..771].to_vec()));
                         }
                     }

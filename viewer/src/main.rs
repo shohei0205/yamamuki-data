@@ -58,6 +58,7 @@ const APP_ID: &str = "yamamuki-viewer";
 const MAP_SOURCE_KEY: &str = "map_source";
 const LOD_KEY: &str = "auto_lod";
 const SURFACE_LOD_KEY: &str = "surface_auto_lod";
+const POINT_SHAPES_KEY: &str = "show_point_shapes";
 const POINT_NAMES_KEY: &str = "show_point_names";
 const SURFACE_PALETTE_KEY: &str = "surface_palette";
 const ELEVATION_PREFERENCES_KEY: &str = "surface_elevation_preferences";
@@ -210,6 +211,7 @@ struct Viewer {
     map_hit_job: Option<mpsc::Receiver<Result<Option<yamamuki_terrain_view::Hit>>>>,
     pin_observer_pending_yaw: Option<f64>,
     show_point_names: bool,
+    show_point_shapes: bool,
     observer_height_job: Option<(
         [f64; 2],
         Option<(u32, i32, i32, u32)>,
@@ -346,6 +348,7 @@ impl Viewer {
             }
             SettingsSection::Points => {
                 self.show_point_names = false;
+                self.show_point_shapes = true;
                 self.point_coverage_visibility = Default::default();
                 self.mark_view = None;
             }
@@ -565,6 +568,8 @@ impl Viewer {
                         }
                     }
                     SettingsSection::Points => {
+                        ui.checkbox(&mut self.show_point_shapes, "地点の形状を表示")
+                            .on_hover_text("湖面と岸の輪郭、ダムの堤頂線を表示します。");
                         ui.checkbox(&mut self.show_point_names, "地点名を常時表示")
                             .on_hover_text("丸印の横に名前を表示します。重なる名前は省きます。");
                     }
@@ -646,6 +651,7 @@ impl Viewer {
             map_hit_job: None,
             pin_observer_pending_yaw: None,
             show_point_names: false,
+            show_point_shapes: true,
             observer_height_job: None,
             terrain: None,
             terrain_overlay: None,
@@ -1805,12 +1811,24 @@ impl Viewer {
             .map_or(self.show_point_markers, |photo| photo.names);
         let target = self.scenery_target();
         let mut landmarks = Vec::new();
+        let mut shapes = Vec::new();
         let mut focus = None;
         if let Some(points) = self.points.as_ref().filter(|_| show) {
             for &index in &points.landmark_indices {
-                if points.file(index).enabled && self.list.matches(index)
-                    && let Some(building) = points.point(index).landmark()
+                if !points.file(index).enabled || !self.list.matches(index) {
+                    continue;
+                }
+                let point = points.point(index);
+                if self.show_point_shapes
+                    && let (Some(samples), Some(elevation)) = (&point.label_samples, point.elevation_m)
                 {
+                    shapes.push(yamamuki_terrain_view::ShapeLayer {
+                        shape: Arc::clone(&samples.shape),
+                        elevation,
+                        selected: self.selected == Some(index),
+                    });
+                }
+                if let Some(building) = point.landmark() {
                     if Some(index) == target {
                         focus = Some(landmarks.len());
                     }
@@ -1818,7 +1836,9 @@ impl Viewer {
                 }
             }
         }
-        self.active_terrain_mut().unwrap().set_landmarks(landmarks, focus);
+        let terrain = self.active_terrain_mut().unwrap();
+        terrain.set_point_shapes(shapes);
+        terrain.set_landmarks(landmarks, focus);
         let haze = if self.haze.enabled {
             self.haze.strength
         } else {
@@ -2444,6 +2464,7 @@ impl eframe::App for Viewer {
         eframe::set_value(storage, "surface_edge_filter", &self.surface_edge_filter);
         eframe::set_value(storage, SURFACE_LOD_KEY, &self.surface_lod);
         eframe::set_value(storage, SURFACE_PALETTE_KEY, &self.surface_palette);
+        eframe::set_value(storage, POINT_SHAPES_KEY, &self.show_point_shapes);
         eframe::set_value(storage, POINT_NAMES_KEY, &self.show_point_names);
         eframe::set_value(storage, NORMAL_WINDOW_SIZE_KEY, &self.normal_window_size);
         if let Some(position) = self.normal_window_position {
@@ -4172,6 +4193,10 @@ fn run() -> Result<()> {
             }
             viewer.terrain_overlay = initial_surface;
             viewer.terrain_capture = terrain_capture;
+            viewer.show_point_shapes = cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, POINT_SHAPES_KEY))
+                .unwrap_or(true);
             viewer.show_point_names = cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, POINT_NAMES_KEY))
@@ -5711,6 +5736,7 @@ mod surface_palette_checks {
         viewer.surface_edge_filter = Interpolation::Nearest;
         viewer.surface_palette = surface_palette::Palette::Contrast;
         viewer.show_point_names = true;
+        viewer.show_point_shapes = false;
         viewer.settings_section = SettingsSection::OnlineMap;
         viewer.reset_settings_section();
         assert!(!viewer.map_borders);
@@ -5729,6 +5755,7 @@ mod surface_palette_checks {
         viewer.settings_section = SettingsSection::Points;
         viewer.reset_settings_section();
         assert!(!viewer.show_point_names);
+        assert!(viewer.show_point_shapes);
         // 未読込のタブでも安全に操作できる。
         viewer.settings_section = SettingsSection::Terrain;
         viewer.reset_settings_section();

@@ -14,6 +14,8 @@ pub use hit_test::Hit;
 pub mod direct_material;
 mod landcover;
 mod point_visibility;
+mod point_shape;
+pub use point_shape::{PointShape, ShapeLayer};
 #[path = "shared_selection.rs"]
 mod selection;
 pub use selection::OBSERVER_MIN_FOV_DEGREES;
@@ -2805,6 +2807,10 @@ impl TerrainView {
         });
         receive
     }
+    pub fn set_point_shapes(&mut self, shapes: Vec<ShapeLayer>) {
+        self.app.renderer.point_shapes = shapes;
+    }
+
     pub fn set_landmarks(&mut self, landmarks: Vec<Landmark>, focus: Option<usize>) {
         self.app.renderer.landmarks = landmarks;
         self.app.renderer.focused_landmark = focus;

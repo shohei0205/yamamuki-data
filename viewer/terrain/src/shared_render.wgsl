@@ -659,3 +659,56 @@ struct LandmarkVertex {
  }
  return vec4(color,1.);
 }
+
+// 地点の表示範囲。湖面の四隅または線分の両端を 1 インスタンスにまとめる。
+struct ShapeVertex {
+ @builtin(position) clip:vec4<f32>,
+ @location(0) @interpolate(flat) style:vec2<f32>,
+ @location(1) position:vec3<f32>,
+}
+@vertex fn shape_vs(@builtin(vertex_index) id:u32,
+ @location(0) ab:vec4<f32>, @location(1) cd:vec4<f32>,
+ @location(2) params:vec4<f32>)->ShapeVertex {
+ let right=id==1u||id==4u||id==5u;
+ let lower=id==2u||id==3u||id==5u;
+ let style=params.yz;
+ // 同じ標高の地表とちらつかないよう、わずかに上に描く。
+ let h=params.x+.35;
+ if style.x==0. {
+  let pair=select(ab,cd,lower);
+  let p=earthLocal(select(pair.xy,pair.zw,right),h);
+  return ShapeVertex(photoClip(p),style,p);
+ }
+ let a=earthLocal(ab.xy,h);
+ let b=earthLocal(ab.zw,h);
+ let ca=photoClip(a);
+ let cb=photoClip(b);
+ // ピクセル単位の線幅を保つ。視点の後ろにある端点もクリップ前に扱う。
+ let delta=(cb.xy*ca.w-ca.xy*cb.w)*view.frame.xy;
+ let dir=delta/max(length(delta),.000001);
+ let halfWidth=select(1.,1.75,style.x==2.)+style.y*1.25;
+ let offset=(vec2(-dir.y,dir.x)*select(-1.,1.,lower)+dir*select(-.5,.5,right))*halfWidth;
+ var clip=select(ca,cb,right);
+ clip=vec4(clip.xy+offset*2.*clip.w/view.frame.xy,clip.zw);
+ return ShapeVertex(clip,style,select(a,b,right));
+}
+fn shapeColor(v:ShapeVertex)->vec4<f32>{
+ if view.panorama.w>0. {
+  let a=panoramaRay(v.clip.xy).x;
+  let direction=v.position.xz-view.eye.xz;
+  if dot(direction,vec2(sin(a),-cos(a)))<.99*length(direction){discard;}
+ }
+ let selected=v.style.y>0.;
+ if v.style.x==0. {
+  return vec4(linear(vec3(.15,.81,1.)),select(.30,.42,selected));
+ }
+ let color=select(vec3(.04,.39,.94),vec3(1.,.46,.04),v.style.x==2.);
+ return vec4(linear(color),select(.88,1.,selected));
+}
+@fragment fn shape_fs(v:ShapeVertex)->@location(0) vec4<f32>{
+ return shapeColor(v);
+}
+@fragment fn hidden_shape_fs(v:ShapeVertex)->@location(0) vec4<f32>{
+ let c=shapeColor(v);
+ return vec4(c.rgb,c.a*.30);
+}

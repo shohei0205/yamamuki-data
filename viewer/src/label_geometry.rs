@@ -2,6 +2,8 @@
 use crate::points::project;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
+use std::sync::Arc;
+use yamamuki_terrain_view::PointShape;
 
 type XY = [f64; 2];
 type Hit = [f32; 4];
@@ -16,6 +18,7 @@ pub enum Geometry {
 
 pub struct Samples {
     pub positions: Vec<XY>,
+    pub shape: Arc<PointShape>,
     // 湖面だけ、各格子に対応する照会番号を持つ。島や陸地は空欄。
     cells: Vec<Option<usize>>,
 }
@@ -60,6 +63,10 @@ impl Geometry {
                 Ok(Samples {
                     positions,
                     cells: Vec::new(),
+                    shape: Arc::new(PointShape::new(
+                        &line.windows(2).map(|p| (p[0], p[1])).collect::<Vec<_>>(),
+                        false,
+                    )?),
                 })
             }
             Self::Polygon(rings) => {
@@ -104,7 +111,11 @@ impl Geometry {
                         }
                     }
                 }
-                Ok(Samples { positions, cells })
+                Ok(Samples {
+                    positions,
+                    cells,
+                    shape: Arc::new(PointShape::new(&edges, true)?),
+                })
             }
         }
     }
