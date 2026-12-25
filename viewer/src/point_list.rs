@@ -569,7 +569,7 @@ pub fn tags(point: &Point) -> String {
     point.tags.as_deref().unwrap_or_default().join("、")
 }
 
-fn list_elevation(point: &Point) -> Option<f64> {
+pub(crate) fn list_elevation(point: &Point) -> Option<f64> {
     point.landmark().map(|building| building.summit()).or(point.elevation_m)
 }
 

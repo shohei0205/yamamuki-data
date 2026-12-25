@@ -425,6 +425,10 @@ impl Viewer {
             .filter(|i| self.points.as_ref().is_some_and(|p| *i < p.len()));
         self.view = s.view;
         self.observer = s.observer;
+        if let Some(observer) = &mut self.observer {
+            observer.point_index = observer.point_index
+                .filter(|i| self.points.as_ref().is_some_and(|p| *i < p.len()));
+        }
         self.map_source = s.map_source;
         self.map_levels = s.map_levels;
         self.haze = s.haze;

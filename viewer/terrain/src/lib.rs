@@ -2052,6 +2052,30 @@ fn install_fonts(ctx: &egui::Context) {
 pub struct Projection {
     camera: selection::Camera,
 }
+/// 正規化した地図座標から、地球の丸みを含めて対象を中央に置く方位と傾きを求める。
+pub fn observer_target_angles(
+    origin: [f64; 2], height: f64, target: [f64; 2], elevation: f64,
+) -> Option<[f64; 2]> {
+    let origin = origin.map(|v| v * shared_data::WORLD);
+    let target = target.map(|v| v * shared_data::WORLD);
+    let mut direction = globe::local(origin, target, elevation) - glam::DVec3::Y * height;
+    if !direction.is_finite() || direction.x.hypot(direction.z) < 0.01 {
+        return None;
+    }
+    let angles = |v: glam::DVec3| {
+        [(-v.x).atan2(-v.z), (-v.y).atan2(v.x.hypot(v.z)).clamp(-1.5, 1.5)]
+    };
+    // 描画の接平面は視点の 1 km 前方を基準にするため、同じ座標系で向きを補正する。
+    let mut camera = selection::Camera::default();
+    for _ in 0..3 {
+        let [yaw, pitch] = angles(direction);
+        camera.set_observer(origin, height, yaw, pitch, camera.fov_y, camera.viewport);
+        direction = globe::local(camera.center, target, elevation)
+            - glam::DVec3::Y * camera.height - camera.back() * camera.distance;
+    }
+    Some(angles(direction))
+}
+
 impl Projection {
     fn cylinder_ray(&self, x: f64, y: f64) -> glam::DVec3 {
         let c = &self.camera;
@@ -3877,6 +3901,22 @@ mod projection_tests {
         camera.set_observer(origin, 3.9, yaw, pitch, 0.8, [1200., 800.]);
         let (after, _) = Projection { camera }.projected(rect, anchor, ground, false).unwrap();
         assert!(after.distance(pointer) < 0.5, "{after:?}, {pointer:?}");
+    }
+
+    #[test]
+    fn target_angles_center_skytree_from_tsukuba() {
+        let origin = selection::lonlat(140.1068, 36.2254);
+        let world = origin.map(|v| v / shared_data::WORLD);
+        let target = selection::lonlat(139.810714, 35.710045).map(|v| v / shared_data::WORLD);
+        assert!(observer_target_angles(world, 879., world, 635.9).is_none());
+        let [yaw, pitch] = observer_target_angles(world, 879., target, 635.9).unwrap();
+        assert!((204. ..206.).contains(&(-yaw).to_degrees().rem_euclid(360.)));
+        assert!((0.008..0.010).contains(&pitch));
+        let mut camera = selection::Camera { globe: true, ..Default::default() };
+        camera.set_observer(origin, 879., yaw, pitch, 0.08, [1200., 800.]);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.));
+        let (at, _) = (Projection { camera }).projected(rect, target, 635.9, false).unwrap();
+        assert!(at.distance(rect.center()) < 0.1);
     }
 
     #[test]
