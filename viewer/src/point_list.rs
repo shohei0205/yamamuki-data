@@ -282,7 +282,7 @@ impl Tab {
                 Sort::Svg => a.graphic.is_some().cmp(&b.graphic.is_some()),
                 Sort::Id => a.id.cmp(&b.id),
                 Sort::Name => a.name.cmp(&b.name),
-                Sort::Elevation => match (a.elevation_m, b.elevation_m) {
+                Sort::Elevation => match (list_elevation(a), list_elevation(b)) {
                     (Some(a), Some(b)) => a.total_cmp(&b),
                     (Some(_), None) => return Ordering::Less,
                     (None, Some(_)) => return Ordering::Greater,
@@ -569,10 +569,14 @@ pub fn tags(point: &Point) -> String {
     point.tags.as_deref().unwrap_or_default().join("、")
 }
 
+fn list_elevation(point: &Point) -> Option<f64> {
+    point.landmark().map(|building| building.summit()).or(point.elevation_m)
+}
+
 pub fn point_cells(row: &mut egui_extras::TableRow<'_, '_>, point: &Point, location: &str) {
     let values = [
         point.name.clone(),
-        point.elevation_m.map_or(String::new(), |v| v.to_string()),
+        list_elevation(point).map_or(String::new(), |v| v.to_string()),
         location.into(),
         format!("{:.6}, {:.6}", point.latitude, point.longitude),
         reading(point),
@@ -854,6 +858,27 @@ mod tests {
     }
 
     #[test]
+    fn landmark_rows_sort_by_summit_elevation() {
+        let input = include_bytes!("../../points/landmarks/landmarks.json");
+        let points = Points::read(&input[..]).unwrap();
+        let mut list = PointList::default();
+        list.reset(&points);
+        let tab = &mut list.tabs[0];
+        tab.sort = Sort::Elevation;
+        tab.descending = true;
+        tab.sort_rows(&points, None);
+        let rows: Vec<_> = tab.rows.iter().map(|&i| {
+            let point = points.point(i);
+            (point.name.as_str(), list_elevation(point))
+        }).collect();
+        assert_eq!(rows, [
+            ("東京スカイツリー", Some(635.9)),
+            ("あべのハルカス", Some(316.2)),
+            ("横浜ランドマークタワー", Some(300.4)),
+        ]);
+    }
+
+    #[test]
     fn elevation_sort_keeps_missing_values_last_in_both_directions() {
         let points = Points::read(DATA.as_bytes()).unwrap();
         let mut list = PointList::default();
@@ -865,7 +890,7 @@ mod tests {
             let values: Vec<_> = list.tabs[0]
                 .rows
                 .iter()
-                .map(|&i| points.point(i).elevation_m)
+                .map(|&i| list_elevation(points.point(i)))
                 .collect();
             let expected = if descending {
                 [Some(3776.), Some(2932.), None]
