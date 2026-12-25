@@ -5,8 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 
-from jsonschema import Draft202012Validator
-from referencing import Registry, Resource
+from points.landmarks.scripts.release_landmarks import landmark_validator
 
 POINTS = Path(__file__).resolve().parents[2]
 DATA = POINTS / "landmarks/landmarks.json"
@@ -19,16 +18,7 @@ class LandmarkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.data = json.loads(DATA.read_bytes())
-        # 共通スキーマの相対参照もリポジトリ内で解決する。
-        schema = POINTS / "schemas/landmarks-v6.schema.json"
-        registry = Registry()
-        for path in (schema, POINTS / "schemas/data-v6.schema.json",
-                     POINTS / "schemas/point-common-v1.schema.json",
-                     POINTS.parent / "schemas/metadata-v1.schema.json"):
-            definition = json.loads(path.read_bytes())
-            Draft202012Validator.check_schema(definition)
-            registry = registry.with_resource(path.as_uri(), Resource.from_contents(definition))
-        cls.validator = Draft202012Validator({"$ref": schema.as_uri()}, registry=registry)
+        cls.validator = landmark_validator()
 
     def test_document(self):
         self.validator.validate(self.data)
@@ -49,6 +39,8 @@ class LandmarkTests(unittest.TestCase):
         ]:
             with self.subTest(key=key):
                 point = by_id["landmarks:" + key]
+                dem = "dem5a_png" if key == "abeno-harukas" else "dem1a_png"
+                self.assertEqual(point["provenance"], {"dataSource": "gsi_std", "elevationSource": dem})
                 self.assertEqual((point["name"], point["latitude"], point["longitude"]), (name, lat, lon))
                 self.assertEqual((point["elevationM"], point["heightM"]), (ground, height))
                 self.assertEqual((point["baseDiameterM"], point["topDiameterM"]), (base, top))

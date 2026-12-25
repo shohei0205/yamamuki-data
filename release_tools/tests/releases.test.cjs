@@ -21,6 +21,9 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
         release("gsi-photo-3", true),
         release("osm-peaks-2"),
         release("gsi-peaks-2"),
+        release("landmarks-3", true),
+        release("landmarks-2"),
+        release("peaks-1"),
         release("gsi-terrain-2"),
         release("osm-peaks-1"),
       ] })
@@ -32,19 +35,19 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
     await page.goto(base + suffix)
     await titles.first().waitFor()
     assert.equal(await page.getByRole("button", { name: "最新の正式版" }).getAttribute("aria-pressed"), "true")
-    assert.deepEqual(await titles.allTextContents(), ["osm-peaks-2", "gsi-peaks-2", "gsi-terrain-2"])
+    assert.deepEqual(await titles.allTextContents(), ["osm-peaks-2", "gsi-peaks-2", "landmarks-2", "gsi-terrain-2"])
     assert.equal(await page.locator("#release-group-gsi-terrain").innerText(), "国土地理院の地形")
     assert.equal(await page.locator("#state").isDisabled(), true)
   }
   await page.fill("#query", "osm-peaks-1")
   assert.equal(await titles.count(), 0)
 
-  await page.getByRole("button", { name: "山頂" }).click()
+  await page.getByRole("button", { name: "地点" }).click()
   await page.selectOption("#state", "preview")
   await page.fill("#query", "山 + &")
   await page.waitForURL(url => url.searchParams.get("q") === "山 + &")
   const url = new URL(page.url())
-  assert.deepEqual(Object.fromEntries(url.searchParams), { group: "peaks", state: "preview", q: "山 + &" })
+  assert.deepEqual(Object.fromEntries(url.searchParams), { group: "points", state: "preview", q: "山 + &" })
   await page.reload()
   await titles.first().waitFor()
   assert.deepEqual(await titles.allTextContents(), ["山 + &"])
@@ -52,8 +55,15 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
   assert.equal(await page.inputValue("#state"), "preview")
   await page.fill("#query", "")
   await page.selectOption("#state", "")
-  await page.waitForURL(base + "?group=peaks")
+  await page.waitForURL(base + "?group=points")
+  assert.equal(await page.locator("#release-group-landmarks").innerText(), "ランドマーク")
+  assert.ok((await titles.allTextContents()).includes("peaks-1"))
+  await page.goto(base + "?group=peaks&state=preview&q=landmarks")
+  await page.waitForURL(base + "?group=points&state=preview&q=landmarks")
+  await titles.first().waitFor()
+  assert.deepEqual(await titles.allTextContents(), ["landmarks-3"])
+  await page.fill("#query", "")
   await page.getByRole("button", { name: "最新の正式版" }).click()
   await page.waitForURL(base + "?group=latest&state=stable")
-  assert.equal(await titles.count(), 3)
+  assert.equal(await titles.count(), 4)
 })

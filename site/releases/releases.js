@@ -4,14 +4,15 @@ const repository = "shohei0205/yamamuki-data"
 const releaseBase = `https://github.com/${repository}/releases`
 const hiddenReleaseTags = new Set(["peaks-20261007T084736Z-37595744056-1"])
 const categories = new Map([
-  ["peaks", { label: "山頂", directory: "points" }],
+  ["points", { label: "地点", directory: "points" }],
   ["terrain", { label: "地形", directory: "terrain" }],
   ["surface", { label: "地表", directory: "surface" }],
   ["viewer", { label: "データビューワ", directory: "viewer" }],
 ])
 const datasets = new Map([
-  ["osm-peaks", { category: "peaks", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
-  ["gsi-peaks", { category: "peaks", label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
+  ["osm-peaks", { category: "points", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
+  ["gsi-peaks", { category: "points", label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
+  ["landmarks", { category: "points", label: "ランドマーク", directory: "points/landmarks" }],
   ["gsi-terrain", { category: "terrain", label: "国土地理院の地形", directory: "terrain/gsi_dem" }],
   ["esa-worldcover", { category: "surface", label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
   ["gsi-photo", { category: "surface", label: "国土地理院の写真", directory: "surface/gsi_photo" }],
@@ -43,6 +44,7 @@ async function fetchReleases() {
   return items.filter(item => !hiddenReleaseTags.has(item.tag_name)).map(item => {
     const dataset = [...datasets.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     const category = datasets.get(dataset)?.category ??
+      (item.tag_name.startsWith("peaks-") ? "points" : undefined) ??
       [...categories.keys()].find(key => item.tag_name.startsWith(`${key}-`))
     return { ...item, dataset, category, state: item.prerelease ? "preview" : "stable" }
   }).filter(item => item.category)
@@ -164,6 +166,11 @@ function showCategories() {
   const available = new Set(releases.map(item => item.category))
   available.add("latest")
   const params = new URLSearchParams(window.location.search)
+  // 旧リンクの検索語や公開状態を保ったまま地点一覧に移す。
+  if (params.get("group") === "peaks") {
+    params.set("group", "points")
+    window.history.replaceState(window.history.state, "", "?" + params + window.location.hash)
+  }
   const requested = params.get("group")
   query.value = params.get("q") ?? ""
   state.value = params.get("state") ?? ""

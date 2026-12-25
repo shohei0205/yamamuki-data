@@ -39,8 +39,8 @@
     "language": "ja"
   },
   "points": [
-    {"id":"landmarks:tokyo-skytree","type":"landmark","name":"東京スカイツリー","latitude":35.710045,"longitude":139.810714,"elevationM":1.9,"heightM":634,"baseDiameterM":65,"topDiameterM":6},
-    {"id":"landmarks:abeno-harukas","type":"landmark","name":"あべのハルカス","latitude":34.646007,"longitude":135.513504,"elevationM":16.2,"heightM":300,"baseDiameterM":88,"topDiameterM":48},
-    {"id":"landmarks:yokohama-landmark-tower","type":"landmark","name":"横浜ランドマークタワー","latitude":35.454601,"longitude":139.631467,"elevationM":4.4,"heightM":296,"baseDiameterM":78,"topDiameterM":48}
+    {"id":"landmarks:tokyo-skytree","type":"landmark","name":"東京スカイツリー","latitude":35.710045,"longitude":139.810714,"elevationM":1.9,"heightM":634,"baseDiameterM":65,"topDiameterM":6,"provenance":{"dataSource":"gsi_std","elevationSource":"dem1a_png"}},
+    {"id":"landmarks:abeno-harukas","type":"landmark","name":"あべのハルカス","latitude":34.646007,"longitude":135.513504,"elevationM":16.2,"heightM":300,"baseDiameterM":88,"topDiameterM":48,"provenance":{"dataSource":"gsi_std","elevationSource":"dem5a_png"}},
+    {"id":"landmarks:yokohama-landmark-tower","type":"landmark","name":"横浜ランドマークタワー","latitude":35.454601,"longitude":139.631467,"elevationM":4.4,"heightM":296,"baseDiameterM":78,"topDiameterM":48,"provenance":{"dataSource":"gsi_std","elevationSource":"dem1a_png"}}
   ]
 }

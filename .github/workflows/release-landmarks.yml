@@ -1,0 +1,46 @@
+name: 地点 / ランドマーク：下書き Release 生成・検査
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-landmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: 原本と配布処理をテスト
+        run: |
+          python -m pip install -r points/requirements-geometry.txt -r points/landmarks/requirements.txt
+          python -m unittest discover -s points/landmarks/tests -v
+          echo "VERSION=$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+      - name: 作業ブランチの配布ファイルを生成
+        if: github.ref != 'refs/heads/main'
+        run: python -m points.landmarks.scripts.release_landmarks prepare --version "$VERSION"
+      - name: 作業ブランチの生成物を保存
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: landmarks-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: points/landmarks/dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: 配布ファイルを生成して下書き Release を作成
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m points.landmarks.scripts.release_landmarks draft --version "$VERSION"
