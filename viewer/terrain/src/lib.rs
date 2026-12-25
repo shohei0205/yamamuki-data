@@ -2083,7 +2083,9 @@ impl Projection {
                 source.fov_y,
                 source.viewport,
             );
-            Projection { camera }.screen(rect, world, height)
+            // 描画済みの地面には、足元を掘り下げて標高 0 m より低くなった部分もある。
+            // 通常の地点表示用の地平線判定では、そこをつかんで回転できない。
+            Projection { camera }.projected(rect, world, height, false).map(|(p, _)| p)
         };
         let mut angles = [source.yaw, source.pitch];
         for _ in 0..8 {
@@ -2114,7 +2116,7 @@ impl Projection {
             .may_be_visible(bounds.map(|v| v * shared_data::WORLD))
     }
     pub fn screen(&self, rect: egui::Rect, world: [f64; 2], height: f64) -> Option<egui::Pos2> {
-        self.projected(rect, world, height).map(|(screen, _)| screen)
+        self.projected(rect, world, height, true).map(|(screen, _)| screen)
     }
     /// 投影位置と、その奥行きでの地図座標 1 単位あたりの画面上の長さ。
     pub fn screen_with_scale(
@@ -2123,7 +2125,7 @@ impl Projection {
         world: [f64; 2],
         height: f64,
     ) -> Option<(egui::Pos2, f64)> {
-        let (screen, pixels_per_meter) = self.projected(rect, world, height)?;
+        let (screen, pixels_per_meter) = self.projected(rect, world, height, true)?;
         let meters_per_unit = if self.camera.globe {
             globe::latitude(world[1] * shared_data::WORLD).cos()
                 * (1. + height / globe::RADIUS)
@@ -2138,6 +2140,7 @@ impl Projection {
         rect: egui::Rect,
         world: [f64; 2],
         height: f64,
+        check_horizon: bool,
     ) -> Option<(egui::Pos2, f64)> {
         let c = &self.camera;
         let back = c.back();
@@ -2153,7 +2156,7 @@ impl Projection {
                 (world[1] * shared_data::WORLD - c.center[1]) * c.scale(),
             )
         };
-        if c.globe {
+        if check_horizon && c.globe {
             let point = d + glam::DVec3::Y * c.height;
             let eye = back * c.distance + glam::DVec3::Y * c.height;
             if let Some(hit) = globe::intersect(eye, point - eye, 0.) {
@@ -3856,6 +3859,24 @@ mod projection_tests {
         }
         camera.set_map_view([0.5,0.5], 10., 0., 0., [1200.,800.]);
         assert_eq!(camera.roll,0.);
+    }
+
+    #[test]
+    fn skytree_observer_can_grab_lowered_ground_below_sea_level() {
+        let origin = selection::lonlat(139.810714, 35.710045);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.));
+        let mut camera = selection::Camera { globe: true, ..Default::default() };
+        camera.set_observer(origin, 3.9, 0., 0., 0.8, [1200., 800.]);
+        let projection = Projection { camera: camera.clone() };
+        let start = rect.center() + egui::vec2(0., 250.);
+        let ground = -1.;
+        let anchor = projection.world_at_height(rect, start, ground).unwrap();
+        assert!(projection.screen(rect, anchor, ground).is_none());
+        let pointer = start + egui::vec2(70., -35.);
+        let [yaw, pitch] = projection.observer_grab_angles(rect, anchor, ground, pointer).unwrap();
+        camera.set_observer(origin, 3.9, yaw, pitch, 0.8, [1200., 800.]);
+        let (after, _) = Projection { camera }.projected(rect, anchor, ground, false).unwrap();
+        assert!(after.distance(pointer) < 0.5, "{after:?}, {pointer:?}");
     }
 
     #[test]

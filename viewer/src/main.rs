@@ -1537,20 +1537,16 @@ impl Viewer {
             }
         }
     }
-    fn pan_observer_to_anchor(
+    fn observer_anchor_angles(
         &mut self,
         rect: Rect,
         pointer: Pos2,
         anchor: yamamuki_terrain_view::Hit,
-    ) {
-        let Some(observer) = self.observer.clone() else {
-            return;
-        };
+    ) -> Option<[f64; 2]> {
+        let observer = self.observer.clone()?;
         let height = observer.height();
         let roll = self.photo_overlay.as_ref().map_or(0., |p| f64::from(p.roll).to_radians());
-        let Some(terrain) = self.active_terrain_mut() else {
-            return;
-        };
+        let terrain = self.active_terrain_mut()?;
         terrain.set_rolled_observer_camera(
             observer.world,
             height,
@@ -1561,16 +1557,26 @@ impl Viewer {
             observer.panorama_aspect > 0.,
             rect,
         );
-        if let Some([yaw, pitch]) =
-            terrain
-                .projection()
-                .observer_grab_angles(rect, anchor.world, anchor.height, pointer)
-        {
-            let observer = self.observer.as_mut().unwrap();
+        terrain.projection().observer_grab_angles(rect, anchor.world, anchor.height, pointer)
+    }
+
+    fn pan_observer(&mut self, rect: Rect, pointer: Pos2, delta: egui::Vec2) {
+        // ドラッグ開始後に古い画面の読み戻しで視点が跳ねないよう、ここでつかむ位置を決める。
+        self.drag_hit_job = None;
+        let angles = self.drag_anchor.and_then(|hit| self.observer_anchor_angles(rect, pointer, hit));
+        let Some(observer) = self.observer.as_mut() else { return };
+        if let Some([yaw, pitch]) = angles {
             observer.yaw = yaw;
             observer.pitch = pitch;
+        } else {
+            // 地面の座標が取れないときも、空と同じ感度で見回せるようにする。
+            self.drag_anchor = None;
+            let radians_per_pixel = 2. * (observer.fov / 2.).tan() / f64::from(rect.height().max(1.));
+            observer.yaw += f64::from(delta.x) * radians_per_pixel;
+            observer.pitch = (observer.pitch - f64::from(delta.y) * radians_per_pixel).clamp(-1.5, 1.5);
         }
     }
+
     fn refresh_observer_point(&mut self) {
         let Some(observer) = &self.observer else { return };
         // ファイルを閉じて地点との対応が切れた後は、次の地点が選ばれるまで動かさない。
@@ -3318,19 +3324,8 @@ impl eframe::App for Viewer {
                             observer.pitch =
                                 (observer.pitch + f64::from(d.y) * sensitivity).clamp(-1.5, 1.5);
                         } else if response.dragged_by(egui::PointerButton::Primary) {
-                            if let Some(anchor) = self.drag_anchor {
-                                let pointer =
-                                    response.interact_pointer_pos().unwrap_or(rect.center());
-                                self.pan_observer_to_anchor(rect, pointer, anchor);
-                            } else if self.drag_started_in_sky {
-                                self.drag_hit_job = None;
-                                let observer = self.observer.as_mut().unwrap();
-                                let radians_per_pixel = 2. * (observer.fov / 2.).tan()
-                                    / f64::from(rect.height().max(1.));
-                                observer.yaw += f64::from(d.x) * radians_per_pixel;
-                                observer.pitch = (observer.pitch - f64::from(d.y) * radians_per_pixel)
-                                    .clamp(-1.5, 1.5);
-                            }
+                            let pointer = response.interact_pointer_pos().unwrap_or(rect.center());
+                            self.pan_observer(rect, pointer, d);
                         }
                     } else if rotating {
                         self.view.orientation.orbit(d);
@@ -5093,6 +5088,27 @@ mod tests {
         assert_eq!(turned.world, observer.world);
         assert_eq!(turned.eye_offset, observer.eye_offset);
         assert!(viewer.drag_hit_job.is_none());
+        let _ = frame(&mut viewer, vec![button(end, false)]);
+
+        // 地面を押して座標の読み戻しが間に合わない場合も、最初の移動を捨てない。
+        for pending in [false, true] {
+            let before = viewer.observer.clone().unwrap();
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(origin)]);
+            let _ = frame(&mut viewer, vec![button(origin, true)]);
+            let (send, receive) = mpsc::channel();
+            viewer.drag_hit_job = Some(receive);
+            if !pending {
+                send.send(Ok(None))?;
+            }
+            assert!(!viewer.drag_started_in_sky);
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(middle)]);
+            let after = viewer.observer.as_ref().unwrap();
+            assert!(after.yaw > before.yaw && after.pitch < before.pitch);
+            assert_eq!(after.world, before.world);
+            assert_eq!(after.height(), before.height());
+            assert!(viewer.drag_hit_job.is_none());
+            let _ = frame(&mut viewer, vec![button(middle, false)]);
+        }
         Ok(())
     }
 
