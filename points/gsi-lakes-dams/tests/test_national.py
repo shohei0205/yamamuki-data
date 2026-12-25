@@ -10,8 +10,8 @@ from unittest.mock import patch
 import numpy as np
 import shapely as shp
 
-national = import_module("points.gsi-landmarks.scripts.national")
-gen = import_module("points.gsi-landmarks.scripts.generate")
+national = import_module("points.gsi-lakes-dams.scripts.national")
+gen = import_module("points.gsi-lakes-dams.scripts.generate")
 
 
 class NationalTests(unittest.TestCase):
@@ -118,7 +118,7 @@ class NationalTests(unittest.TestCase):
         lake = shp.box(59398000, 26198000, 59402000, 26202000)
         point = gen.point(key, "試験湖", "lake", 100, lake)
         row = {"key": key, "name": "試験湖", "area": 4, "point": point}
-        other = dict(row, key=second, name="別名", point=dict(point, id="gsi-landmarks:"+second, name="別名"))
+        other = dict(row, key=second, name="別名", point=dict(point, id="gsi-lakes-dams:"+second, name="別名"))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "check.csv"
             doc = national.assemble([row, other], sites, path)

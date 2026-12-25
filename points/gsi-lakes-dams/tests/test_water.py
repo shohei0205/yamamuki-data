@@ -18,8 +18,8 @@ import shapely as shp
 
 from release_tools import point_release, release_data
 
-gen = import_module("points.gsi-landmarks.scripts.generate")
-release = import_module("points.gsi-landmarks.scripts.release")
+gen = import_module("points.gsi-lakes-dams.scripts.generate")
+release = import_module("points.gsi-lakes-dams.scripts.release")
 
 
 class WaterTests(unittest.TestCase):
@@ -130,7 +130,7 @@ class WaterTests(unittest.TestCase):
             with write(str(archive)) as writer:
                 writer.write_tile(zxy_to_tileid(14, x, y), gzip.compress(payload))
                 writer.finalize({"tile_type": TileType.MVT, "tile_compression": Compression.GZIP}, {})
-            scanner = import_module("points.gsi-landmarks.scripts.archive")
+            scanner = import_module("points.gsi-lakes-dams.scripts.archive")
             self.assertEqual(scanner.scan(scanner.Archive(archive)), [
                 (321, "試験湖", x*4096+1500, y*4096+1500),
                 (521, "試験ダム", x*4096+1500, y*4096+3010)])
@@ -143,12 +143,12 @@ class WaterTests(unittest.TestCase):
             self.assertEqual([r["elevationM"] for r in body["points"]], [100, 115])
             release.validate(body, areas)
             tag, manifest = release.landmark_release.prepare(
-                "20261225T010203Z-1-1", directory, "gsi-landmarks", release.NAME, json.loads(json.dumps(body)))
-            self.assertEqual(tag, "gsi-landmarks-20261225T010203Z-1-1")
+                "20261225T010203Z-1-1", directory, "gsi-lakes-dams", release.NAME, json.loads(json.dumps(body)))
+            self.assertEqual(tag, "gsi-lakes-dams-20261225T010203Z-1-1")
             self.assertEqual(manifest["name"], "国土地理院の湖沼・ダム")
-            self.assertEqual(manifest["fileName"], "gsi-landmarks.json.gz")
-            key = point_release.manifest_path("gsi-landmarks", "stable")
-            self.assertEqual(release_data.points_catalog({key: manifest})["datasets"][0]["id"], "gsi-landmarks")
+            self.assertEqual(manifest["fileName"], "gsi-lakes-dams.json.gz")
+            key = point_release.manifest_path("gsi-lakes-dams", "stable")
+            self.assertEqual(release_data.points_catalog({key: manifest})["datasets"][0]["id"], "gsi-lakes-dams")
             body["points"][0]["latitude"] = 0
             with self.assertRaisesRegex(ValueError, "代表点"):
                 release.validate(body, areas)

@@ -245,7 +245,7 @@ def point(key, name, kind, elevation, geometry):
     else:
         center = geom.interpolate(0.5, normalized=True).coords[0]
     return {
-        "id": "gsi-landmarks:" + key, "type": kind, "name": name,
+        "id": "gsi-lakes-dams:" + key, "type": kind, "name": name,
         "latitude": round(center[1], 7), "longitude": round(center[0], 7),
         "elevationM": elevation,
         **(lake_dimensions(geometry) if kind == "lake" else {}),
@@ -328,7 +328,7 @@ def build(archive, dem, directory, workers, candidates=None, fetch=False):
     else:
         rows = json.loads(candidates.read_bytes())
     extract.complete_dams(rows, archive, dem, workers, fetch)
-    body = national.assemble(rows, config, directory / "gsi-landmarks.csv")
+    body = national.assemble(rows, config, directory / "gsi-lakes-dams.csv")
     snapshot.write(body, rows, directory)
     print(f"原本 {len(body['points'])} 件: {directory / snapshot.FILENAME}")
 

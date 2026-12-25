@@ -267,8 +267,8 @@ def validate(body, sites):
         raise ValueError("全国版の出典または地点数が収録対象と一致しません")
     lakes = []
     for row in body["points"]:
-        key = row["id"].removeprefix("gsi-landmarks:")
-        if not row["id"].startswith("gsi-landmarks:") or expected.pop(key, None) != row["name"]:
+        key = row["id"].removeprefix("gsi-lakes-dams:")
+        if not row["id"].startswith("gsi-lakes-dams:") or expected.pop(key, None) != row["name"]:
             raise ValueError(f"収録対象外、名称違いまたは重複した地点: {key}")
         code, name, x, y = site_from_key(key, row["name"])
         lake = code == 321
@@ -296,7 +296,7 @@ def validate(body, sites):
     if expected:
         raise ValueError("収録対象が不足しています")
     # 面積制限の対象外にした湖は収録済みのダムに接し、その天端より低いことを確認する。
-    by_key = {row["id"].removeprefix("gsi-landmarks:"): row for row in body["points"]}
+    by_key = {row["id"].removeprefix("gsi-lakes-dams:"): row for row in body["points"]}
     for lake_key, dam_key in sites.get("reservoirs", {}).items():
         lake = by_key.get(lake_key)
         dam = by_key.get(dam_key)
@@ -329,7 +329,7 @@ def compact_lakes(points, reservoirs):
     original = [shape(p["labelGeometry"]) for p in lakes]
     outlines = original.copy()
     for i, (point, lake) in enumerate(zip(lakes, original)):
-        key = point["id"].removeprefix("gsi-landmarks:")
+        key = point["id"].removeprefix("gsi-lakes-dams:")
         if key in reservoirs:
             continue
         _, _, x, y = site_from_key(key, point["name"])
@@ -367,7 +367,7 @@ def compact_lakes(points, reservoirs):
 
 def all_sites(points, sites):
     # include は継続して照合する地点。全国走査で見つけた新規地点も収録できる。
-    expected = {p["id"].removeprefix("gsi-landmarks:"): p["name"] for p in points}
+    expected = {p["id"].removeprefix("gsi-lakes-dams:"): p["name"] for p in points}
     if len(expected) != len(points):
         raise ValueError("地点 ID が重複しています")
     for key, name in sites["include"].items():
@@ -442,7 +442,7 @@ def assemble(rows, sites, report):
             else:
                 points.append(p)
             writer.writerow(["保留" if why else "収録", row["name"], "湖沼" if key.startswith("lake") else "ダム",
-                             "gsi-landmarks:" + key, p.get("latitude"), p.get("longitude"),
+                             "gsi-lakes-dams:" + key, p.get("latitude"), p.get("longitude"),
                              p.get("elevationM"), p.get("provenance", {}).get("elevationSource"),
                              row.get("area"), p.get("boundingBoxWidthM"), p.get("boundingBoxDepthM"),
                              row.get("length"), row.get("water"), row.get("spread"),

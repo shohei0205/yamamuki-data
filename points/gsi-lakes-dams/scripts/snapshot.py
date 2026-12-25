@@ -15,7 +15,7 @@ from .generate import ROOT
 sys.path.insert(0, str(ROOT.parent))
 from document_metadata import point_document_json
 
-FILENAME = "gsi-landmarks-source.json"
+FILENAME = "gsi-lakes-dams-source.json"
 VECTOR = "https://cyberjapandata.gsi.go.jp/xyz/optimal_bvmap-v1/optimal_bvmap-v1.pmtiles"
 
 
@@ -30,7 +30,7 @@ def counts(body):
 def write(body, rows, directory):
     raw = point_document_json(body).encode("utf-8")
     included = {p["id"] for p in body["points"]}
-    inferred = sum(r.get("inferred", False) and "gsi-landmarks:"+r["key"] in included for r in rows)
+    inferred = sum(r.get("inferred", False) and "gsi-lakes-dams:"+r["key"] in included for r in rows)
     summary = {
         "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sourceDate": None,

@@ -41,20 +41,20 @@ jobs:
           python -m unittest discover -s points/landmarks/tests -v
       - name: 国土地理院の湖沼・ダムの抽出・配布を検証
         run: |
-          python -m pip install -r points/gsi-landmarks/requirements.txt
-          python -m unittest discover -s points/gsi-landmarks/tests -v
+          python -m pip install -r points/gsi-lakes-dams/requirements.txt
+          python -m unittest discover -s points/gsi-lakes-dams/tests -v
       - name: 国土地理院の湖沼・ダムの原本の差分を集計
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE"
-          source=points/gsi-landmarks/gsi-landmarks-source.json
-          previous="$RUNNER_TEMP/previous-landmarks.json"
+          source=points/gsi-lakes-dams/gsi-lakes-dams-source.json
+          previous="$RUNNER_TEMP/previous-lakes-dams.json"
           if git cat-file -e "$BASE:$source" 2>/dev/null; then
             git show "$BASE:$source" > "$previous"
           fi
-          python -m points.gsi-landmarks.scripts.snapshot "$previous" >> "$GITHUB_STEP_SUMMARY"
+          python -m points.gsi-lakes-dams.scripts.snapshot "$previous" >> "$GITHUB_STEP_SUMMARY"
       - name: 共通ビューアのテスト
         run: python -m unittest discover -s points/tests -v
 

@@ -18,7 +18,7 @@ Release のタグ・ファイル名・置き場所など、データごとの配
 
 | 形式の版 | 機械検証用スキーマ | 規格 |
 |---|---|---|
-| 6 | [data-v6.schema.json](../schemas/data-v6.schema.json)（ランドマークは追加で [landmarks-v6.schema.json](../schemas/landmarks-v6.schema.json)、湖沼とダムは [gsi-landmarks-v6.schema.json](../schemas/gsi-landmarks-v6.schema.json)） | JSON Schema Draft 2020-12 |
+| 6 | [data-v6.schema.json](../schemas/data-v6.schema.json)（ランドマークは追加で [landmarks-v6.schema.json](../schemas/landmarks-v6.schema.json)、湖沼とダムは [gsi-lakes-dams-v6.schema.json](../schemas/gsi-lakes-dams-v6.schema.json)） | JSON Schema Draft 2020-12 |
 | 5 | [data-v5.schema.json](../schemas/data-v5.schema.json) | JSON Schema Draft 2020-12 |
 | 1〜4 | スキーマなし。変更履歴を参照 | — |
 
@@ -170,7 +170,7 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 
 ### 湖沼とダムの表示範囲
 
-[gsi-landmarks](../gsi-landmarks/README.md) は `labelGeometry` と `elevationM` を必須とする。位置は GeoJSON と同じ経度・緯度の順で十進数の度を使う。湖の Polygon は外周の後に島などの穴を並べ、各輪を閉じる。ダムの LineString は 2 点以上で構成する。代表点は湖面内または線上に置く。標高は湖の推定水面標高またはダムの天端標高。ダムの `provenance.elevationSource` は資料で確認した値を `dam_crest`、標高タイルからの推定値を `dem1a_png`、`dem5a_png`、`dem_png` で区別する。
+[gsi-lakes-dams](../gsi-lakes-dams/README.md) は `labelGeometry` と `elevationM` を必須とする。位置は GeoJSON と同じ経度・緯度の順で十進数の度を使う。湖の Polygon は外周の後に島などの穴を並べ、各輪を閉じる。ダムの LineString は 2 点以上で構成する。代表点は湖面内または線上に置く。標高は湖の推定水面標高またはダムの天端標高。ダムの `provenance.elevationSource` は資料で確認した値を `dam_crest`、標高タイルからの推定値を `dem1a_png`、`dem5a_png`、`dem_png` で区別する。
 
 湖沼の面積と寸法は、表示用に島を省略したり岸線を簡略化したりする前の水域から求める。長方形は東西・南北に固定せず、回転して面積が最小になる向きを使う。ダムには面積・幅・奥行きの 3 項目を付けない。
 

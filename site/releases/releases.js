@@ -13,7 +13,7 @@ const datasets = new Map([
   ["osm-peaks", { category: "points", label: "OpenStreetMap の山頂", directory: "points/osm-peaks" }],
   ["gsi-peaks", { category: "points", label: "国土地理院の山頂", directory: "points/gsi-peaks" }],
   ["landmarks", { category: "points", label: "ランドマーク", directory: "points/landmarks" }],
-  ["gsi-landmarks", { category: "points", label: "国土地理院の湖沼・ダム", directory: "points/gsi-landmarks" }],
+  ["gsi-lakes-dams", { category: "points", label: "国土地理院の湖沼・ダム", directory: "points/gsi-lakes-dams" }],
   ["gsi-terrain", { category: "terrain", label: "国土地理院の地形", directory: "terrain/gsi_dem" }],
   ["esa-worldcover", { category: "surface", label: "ESA WorldCover", directory: "surface/esa_worldcover" }],
   ["gsi-photo", { category: "surface", label: "国土地理院の写真", directory: "surface/gsi_photo" }],

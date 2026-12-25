@@ -15,11 +15,11 @@ import numpy as np
 from PIL import Image
 import shapely as shp
 
-archive = import_module("points.gsi-landmarks.scripts.archive")
-dam = import_module("points.gsi-landmarks.scripts.dam")
-download = import_module("points.gsi-landmarks.scripts.download")
-snapshot = import_module("points.gsi-landmarks.scripts.snapshot")
-release = import_module("points.gsi-landmarks.scripts.release")
+archive = import_module("points.gsi-lakes-dams.scripts.archive")
+dam = import_module("points.gsi-lakes-dams.scripts.dam")
+download = import_module("points.gsi-lakes-dams.scripts.download")
+snapshot = import_module("points.gsi-lakes-dams.scripts.snapshot")
+release = import_module("points.gsi-lakes-dams.scripts.release")
 ROOT = snapshot.ROOT
 
 

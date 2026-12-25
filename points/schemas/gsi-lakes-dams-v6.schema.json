@@ -20,7 +20,7 @@
       "items": {
         "required": ["type", "elevationM", "labelGeometry", "provenance"],
         "properties": {
-          "id": {"pattern": "^gsi-landmarks:[a-z0-9]+(-[a-z0-9]+)*$"},
+          "id": {"pattern": "^gsi-lakes-dams:[a-z0-9]+(-[a-z0-9]+)*$"},
           "type": {"enum": ["lake", "dam"]},
           "elevationM": {"type": "number"},
           "labelGeometry": {"type": "object", "required": ["type", "coordinates"]},

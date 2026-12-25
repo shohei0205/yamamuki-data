@@ -11,7 +11,7 @@ from release_tools import landmark_release
 from .generate import ROOT, SOURCE
 from . import snapshot
 
-DATASET = "gsi-landmarks"
+DATASET = "gsi-lakes-dams"
 NAME = "国土地理院の湖沼・ダム"
 DATA = ROOT / snapshot.FILENAME
 

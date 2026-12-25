@@ -46,7 +46,7 @@ assert.equal(lake.style.color,'#c02575');
 toggle.checked=false;refreshPointShapes();assert.equal(visible.size,0);
 assert.equal(shapeCoordinates({type:'Polygon',coordinates:[ring.slice(0,3)]}),null);
 assert.equal(shapeCoordinates({type:'LineString',coordinates:[[1,2],[3,99]]}),null);
-points=JSON.parse(fs.readFileSync('gsi-landmarks/gsi-landmarks-source.json','utf8')).points.map(source=>({source}));
+points=JSON.parse(fs.readFileSync('gsi-lakes-dams/gsi-lakes-dams-source.json','utf8')).points.map(source=>({source}));
 resetPointShapes();assert.equal(pointShapes.size,points.length);
 points=[];resetPointShapes();assert.equal(pointShapes.size,0);assert.equal(legend.hidden,true);
 """

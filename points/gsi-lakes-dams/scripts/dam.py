@@ -148,7 +148,7 @@ def infer(row):
     level = national.water_reference(basin, label)
     coords = gen.lonlat(best["ends"]/scale+[x, y])
     lon, lat = np.mean(coords, axis=0)
-    point = dict(id="gsi-landmarks:"+row["key"], name=name, type="dam",
+    point = dict(id="gsi-lakes-dams:"+row["key"], name=name, type="dam",
                  latitude=round(float(lat), 8), longitude=round(float(lon), 8),
                  elevationM=round(best["elevation"], 1),
                  labelGeometry={"type": "LineString", "coordinates": coords.tolist()},
