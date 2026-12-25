@@ -197,6 +197,41 @@ struct Decision {
     witness: Option<[f64; 3]>,
     star: BTreeSet<[i64; 3]>,
 }
+// 高精度 DEM は画素ごとに許容する標高範囲が違う。削除候補の周辺を
+// 元の画素で先に調べ、違反がなければ従来どおり影響域の全画素を検査する。
+fn nearby_violation(
+    patch: &Patch,
+    point: [f64; 3],
+    input: &Input,
+    raster: &[f64],
+    circles: &[[f64; 3]],
+    error: f64,
+) -> Result<Option<[f64; 3]>> {
+    if !input.native_detail() {
+        return Ok(None);
+    }
+    let x = (point[0] / STEP).floor() as i32 - input.x * 256;
+    let y = (point[1] / STEP).floor() as i32 - input.y * 256;
+    if !(0..256).contains(&x) || !(0..256).contains(&y) {
+        return Ok(None);
+    }
+    let (x, y) = (x as usize, y as usize);
+    for r in [0usize, 2] {
+        let range = [
+            x.saturating_sub(r),
+            y.saturating_sub(r),
+            (x + r + 1).min(256),
+            (y + r + 1).min(256),
+        ];
+        if let Some(at) = detail::witness(patch, input, raster, range, error + 1e-8, |q| {
+            inside(q, patch.certified_bounds) && circles.iter().any(|&c| circle_hits_point(c, q))
+        })? {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
 fn evaluate(mut j: Job, error: f64, root: &Path) -> Result<Decision> {
     ensure!(
         !root.join("stop-requested").exists(),
@@ -214,6 +249,7 @@ fn evaluate(mut j: Job, error: f64, root: &Path) -> Result<Decision> {
             star: j.star,
         });
     }
+    let point = j.patch.point(j.index);
     let hint = j.patch.hint_face;
     let undo = j.patch.model.remove_local(j.index)?;
     j.patch.hint_face = undo.start_face;
@@ -221,6 +257,14 @@ fn evaluate(mut j: Job, error: f64, root: &Path) -> Result<Decision> {
     j.patch.epoch += 1;
     // 同じPatch・同じ世代で初期判定済み。自点と既知反例を二重に評価しない。
     let mut witness = None;
+    for (input, raster, _, _) in &j.samples {
+        if let Some(raster) = raster {
+            witness = nearby_violation(&j.patch, point, input, raster, &j.changed_circles, error)?;
+            if witness.is_some() {
+                break;
+            }
+        }
+    }
     if witness.is_none() {
         // 近傍が広い候補でも領域を4件ずつ並列評価する。
         // 全領域を先読みせず、反例が見つかった区切りで残りを打ち切る。
@@ -344,10 +388,56 @@ fn region_within_changed_error_policy(
     work: &mut Work,
     hermite_bounds: bool,
 ) -> Result<Option<[f64; 3]>> {
-    if i.detail.is_some() {
-        return detail::witness(p, i, raster, range, error, |q| {
-            circles.iter().any(|&c| circle_hits_point(c, q))
-        });
+    if i.native_detail() {
+        // z17 タイル単位で外接円との交差を調べ、影響のない原本は開かない。
+        let mut tiles = Vec::new();
+        for by in range[1] / 32..range[3].div_ceil(32) {
+            for bx in range[0] / 32..range[2].div_ceil(32) {
+                let r = [
+                    range[0].max(bx * 32),
+                    range[1].max(by * 32),
+                    range[2].min((bx + 1) * 32),
+                    range[3].min((by + 1) * 32),
+                ];
+                let b = [
+                    (i.x as f64 * 256. + r[0] as f64) * STEP,
+                    (i.y as f64 * 256. + r[1] as f64) * STEP,
+                    (i.x as f64 * 256. + r[2] as f64) * STEP,
+                    (i.y as f64 * 256. + r[3] as f64) * STEP,
+                ];
+                let relevant: Vec<_> = circles
+                    .iter()
+                    .copied()
+                    .filter(|&c| circle_hits(c, b))
+                    .collect();
+                if !relevant.is_empty() {
+                    tiles.push((r, relevant));
+                }
+            }
+        }
+        // 大きい外接円の評価を空いたワーカーに分ける。反例は元の走査順で選ぶ。
+        let check = |(r, relevant): ([usize; 4], Vec<[f64; 3]>)| {
+            let rows = |top, bottom| {
+                detail::witness(p, i, raster, [r[0], top, r[2], bottom], error, |q| {
+                    relevant.iter().any(|&c| circle_hits_point(c, q))
+                })
+                .transpose()
+            };
+            if (r[2] - r[0]) * (r[3] - r[1]) < 256 || !detail::has_fine_tile(i, r[0], r[1]) {
+                return rows(r[1], r[3]);
+            }
+            // 最初の行で原本を一度だけ復号する。残りを分けても先頭の反例を優先する。
+            rows(r[1], r[1] + 1).or_else(|| {
+                (r[1] + 1..r[3])
+                    .into_par_iter()
+                    .step_by(4)
+                    .find_map_first(|y| rows(y, (y + 4).min(r[3])))
+            })
+        };
+        if tiles.len() < 2 {
+            return tiles.into_iter().find_map(check).transpose();
+        }
+        return tiles.into_par_iter().find_map_first(check).transpose();
     }
     work.set_start(p.hint_face);
     let min_bound_pixels = std::env::var("TERRAIN_PRUNE_BOUND_MIN_PIXELS")
@@ -442,7 +532,7 @@ fn source_at(
     let Some(i) = source.get(&(x.div_euclid(256), y.div_euclid(256))) else {
         return Ok(None);
     };
-    if i.detail.is_some() {
+    if i.native_detail() {
         return Ok(None);
     }
     let h = dem.read(i)?[(y.rem_euclid(256) * 256 + x.rem_euclid(256)) as usize];
@@ -1378,8 +1468,7 @@ pub(super) fn run(
         )?;
         return Ok(());
     }
-    let (ok, max, valid) = audit_all(s, z, error, inputs, dem, root, true)?;
-    ensure!(ok, "並列削減後の全画素監査が未達です");
+    let (max, valid) = audit_pruned(s, z, error, inputs, dem, root)?;
     done(
         s,
         &name,
@@ -1392,6 +1481,79 @@ pub(super) fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn detail_prune_checks_the_candidate_then_the_whole_influence() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("DEM1A/17/0");
+        fs::create_dir_all(&dir)?;
+        {
+            let mut png = png::Encoder::new(fs::File::create(dir.join("0.png"))?, 256, 256);
+            png.set_color(png::ColorType::Rgb);
+            png.set_depth(png::BitDepth::Eight);
+            png.write_header()?
+                .write_image_data(&[0, 39, 16].repeat(65536))?;
+        }
+        let (src, _) = detail::Sources::scan(tmp.path())?;
+        let input = Input {
+            x: 0,
+            y: 0,
+            grid_only: false,
+            detail: Some(Arc::new(src)),
+            sha: String::new(),
+        };
+        let side = STEP * 256.;
+        let patch = Patch {
+            id_index: std::sync::OnceLock::new(),
+            model: crate::natural_regional_surface::Fast::certified(vec![
+                [0., 0., 0.],
+                [side, 0., 0.],
+                [side, side, 0.],
+                [0., side, 0.],
+            ])?,
+            ids: vec![1, 2, 3, 4],
+            epoch: 0,
+            origin: [0.; 2],
+            hint_face: 0,
+            point_limit: usize::MAX,
+            certified_bounds: [0., 0., side, side],
+        };
+        let mut raster = vec![0.; 65536];
+        let q = [32.5 * STEP, 1.5 * STEP, 0.];
+        let near = [[31.5 * STEP, q[1], STEP * STEP]];
+        let at = |cs: &[[f64; 3]]| nearby_violation(&patch, q, &input, &raster, cs, FINEST_ERROR);
+        assert!(at(&near)?.is_some());
+        let far = [[58.5 * STEP, q[1], STEP * STEP]];
+        assert!(at(&far)?.is_none());
+        // 先に調べた点では合格でも、別のタイルにある違反画素は見逃さない。
+        raster[256 + 58] = 100.;
+        // 二つのタイルに違反がある場合も、最初のタイルの反例を返す。
+        let both = [near[0], far[0]];
+        let first = detail::witness(&patch, &input, &raster, [0, 0, 64, 4], FINEST_ERROR, |p| {
+            both.iter().any(|&c| circle_hits_point(c, p))
+        })?;
+        assert!(first.is_some_and(|at| at[0] < 32. * STEP));
+        assert_eq!(
+            region_within_changed_error(
+                &patch,
+                &input,
+                &raster,
+                [0, 0, 64, 4],
+                FINEST_ERROR,
+                &both
+            )?,
+            first
+        );
+        let range = [0, 0, 64, 4];
+        let full = detail::witness(&patch, &input, &raster, range, FINEST_ERROR, |p| {
+            circle_hits_point(far[0], p)
+        })?;
+        assert!(full.is_some());
+        assert_eq!(
+            region_within_changed_error(&patch, &input, &raster, range, FINEST_ERROR, &far)?,
+            full
+        );
+        Ok(())
+    }
     #[test]
     fn hermite_removal_bound_matches_pixel_oracle_and_profiles_cost() -> Result<()> {
         let side = STEP * 256.;
@@ -1420,6 +1582,7 @@ mod tests {
             certified_bounds: [0., 0., side, side],
         };
         let i = Input {
+            grid_only: false,
             detail: None,
             x: 0,
             y: 0,
@@ -1489,6 +1652,7 @@ mod tests {
     {
         let side = STEP * 256.;
         let i = Input {
+            grid_only: false,
             detail: None,
             x: 14500,
             y: 6400,

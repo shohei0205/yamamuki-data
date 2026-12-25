@@ -4,6 +4,7 @@ mod reduction;
 mod saved_identity;
 #[path = "detail.rs"]
 pub(crate) mod detail;
+pub use detail::prepare_seed_tiles;
 pub use reduction::{prepare_shape_reduction, resume_shape_reduction_copy};
 #[path = "natural_shared_fit_cache.rs"]
 mod fit_cache;
@@ -64,10 +65,31 @@ fn fixed_job(job: &Value) -> bool {
 
 #[derive(Clone)]
 struct Input {
+    // 合成標高の読み出し元は共通。粗いレベルだけ z14 の代表格子で検証する。
+    grid_only: bool,
     detail: Option<Arc<detail::Sources>>,
     x: i32,
     y: i32,
     sha: String,
+}
+impl Input {
+    fn native_detail(&self) -> bool {
+        !self.grid_only && self.detail.is_some()
+    }
+}
+fn use_coarse_reference(job: &Value, inputs: &mut [Input], dem: &mut Dem) {
+    if job["source_smoothing"]["coarseReference"] == "merged-grid-v1" {
+        for input in inputs {
+            input.grid_only = true;
+        }
+    } else {
+        // 既存の作業領域は生成時に記録した基準を維持する。
+        dem.cache.clear();
+        dem.order.clear();
+        for input in inputs {
+            input.detail = None;
+        }
+    }
 }
 static DEM_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEM_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -194,7 +216,12 @@ impl Dem {
         DEM_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let read_started = Instant::now();
         if sqlite {
-            let a = Arc::new(crate::national_smoothing::read_tile(&self.root, i.x, i.y)?.0);
+            let base = crate::national_smoothing::read_tile(&self.root, i.x, i.y)?.0;
+            let a = Arc::new(if i.detail.as_ref().is_some_and(|src| src.seeds.is_some()) {
+                detail::merged(i, &base)?.heights
+            } else {
+                base
+            });
             self.insert_cached(key, a.clone(), dem_cache_limit());
             DEM_READ_NS.fetch_add(
                 read_started.elapsed().as_nanos() as u64,
@@ -483,6 +510,7 @@ fn initialize_internal(
     let inputs = st
         .query_map([], |r| {
             Ok(Input {
+                grid_only: false,
                 detail: None,
                 x: r.get(0)?,
                 y: r.get(1)?,
@@ -553,7 +581,7 @@ fn audit_region_until(
     range: [usize; 4],
     limit: f64,
 ) -> Result<Audit> {
-    if i.detail.is_some() {
+    if i.native_detail() {
         let mut work = Work::at_face(p.hint_face);
         return detail::audit(i, raster, range, limit, |q| p.evaluate(q, &mut work));
     }
@@ -629,7 +657,7 @@ fn region_bound(
     Ok(Some((up.max(down), count)))
 }
 fn audit_fit_region(p: &Patch, i: &Input, raster: &[f64], range: [usize; 4]) -> Result<Audit> {
-    if i.detail.is_some() {
+    if i.native_detail() {
         return audit_region(p, i, raster, range);
     }
     match region_bound(p, i, raster, range)? {
@@ -657,7 +685,7 @@ fn region_within_error(
     range: [usize; 4],
     error: f64,
 ) -> Result<Option<[f64; 3]>> {
-    if i.detail.is_some() {
+    if i.native_detail() {
         return detail::witness(p, i, raster, range, error, |_| true);
     }
     for y in (range[1]..range[3]).step_by(16) {
@@ -1009,7 +1037,8 @@ fn seed_fixed_features(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) 
         .transpose()?
         .unwrap_or(0);
     for (n, input) in inputs.iter().enumerate().skip(cursor) {
-        let (center, mask) = crate::national_smoothing::read_tile(&dem.root, input.x, input.y)?;
+        let (_, mask) = crate::national_smoothing::read_tile(&dem.root, input.x, input.y)?;
+        let center = dem.read(input)?;
         let mut neighbors = HashMap::new();
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -1270,6 +1299,10 @@ fn seed_global(s: &Store, inputs: &[Input], dem: &Dem, root: &Path) -> Result<()
                     cache: HashMap::new(),
                     order: VecDeque::new(),
                 };
+                if i.detail.as_ref().is_some_and(|src| src.seeds.is_some()) {
+                    let (base, _) = crate::national_smoothing::read_tile(&cache_root, i.x, i.y)?;
+                    return detail::merged(i, &base)?.peak.map(quant).transpose();
+                }
                 let raster = local.read(i)?;
                 let mut best = None;
                 for (k, &h) in raster.iter().enumerate() {
@@ -1413,16 +1446,63 @@ fn fit_proposal(
             ]
         })
         .collect::<Vec<_>>();
+    // 最初の候補選びだけは、合成した各セルの中央付近を先に調べる。
+    // 粗い候補が尽きたら全領域を元解像度で調べ直してから確定する。
+    let mut sparse = i.detail.as_ref().is_some_and(|src| src.seeds.is_some());
+    let mut local = i.clone();
+    if let Some(src) = &i.detail {
+        local.detail = Some(Arc::new(src.for_fit(i.x, i.y)?));
+    }
+    let check = |patch: &Patch, range, sparse| {
+        let i = &local;
+        if sparse {
+            let mut work = Work::at_face(patch.hint_face);
+            detail::audit_samples(i, raster, range, f64::INFINITY, true, |q| {
+                patch.evaluate(q, &mut work)
+            })
+        } else {
+            audit_fit_region(patch, i, raster, range)
+        }
+    };
     let mut blocks = ranges
         .par_iter()
-        .map(|&r| audit_fit_region(&p, i, &raster, r))
+        .map(|&r| check(&p, r, sparse))
         .collect::<Result<Vec<_>>>()?;
+    // 追加点の影響が重なる間は再計算をまとめる。候補の採用前と終了前に
+    // 必ず最新の曲面で確認し、元解像度での検査も省略しない。
+    let mut dirty = vec![false; blocks.len()];
     loop {
         let index = (0..blocks.len())
             .max_by(|&a, &b| blocks[a].max.total_cmp(&blocks[b].max))
             .unwrap();
+        if blocks[index].max <= FINEST_ERROR + 1e-8 && dirty.iter().any(|&v| v) {
+            blocks
+                .par_iter_mut()
+                .enumerate()
+                .try_for_each(|(k, a)| -> Result<()> {
+                    if dirty[k] {
+                        *a = check(&p, ranges[k], sparse)?;
+                    }
+                    Ok(())
+                })?;
+            dirty.fill(false);
+            continue;
+        }
+        if dirty[index] {
+            blocks[index] = check(&p, ranges[index], sparse)?;
+            dirty[index] = false;
+            continue;
+        }
         let a = &blocks[index];
         if a.max <= FINEST_ERROR + 1e-8 {
+            if sparse {
+                sparse = false;
+                blocks = ranges
+                    .par_iter()
+                    .map(|&r| check(&p, r, false))
+                    .collect::<Result<Vec<_>>>()?;
+                continue;
+            }
             break;
         }
         if a.max > FINEST_ERROR + 1e-8 {
@@ -1498,7 +1578,7 @@ fn fit_proposal(
                     && b[2] >= influence[0]
                     && b[3] >= influence[1]
                 {
-                    blocks[k] = audit_fit_region(&p, i, &raster, r)?;
+                    dirty[k] = true;
                 }
             }
         }
@@ -1511,11 +1591,29 @@ fn fit_proposal(
     })
 }
 fn fit_finest(s: &Store, inputs: &[Input], dem: &mut Dem, root: &Path) -> Result<()> {
-    let workers = if inputs.len() < 512 {
-        1
-    } else {
-        rayon::current_num_threads().max(1)
-    };
+    // 処理帯の数は再開位置を決める。実行スレッド数を下げても保存時の帯を維持する。
+    let cursor =
+        s.db.query_row(
+            "SELECT value FROM meta WHERE key='fit-cursor-v1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let workers = cursor
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v["workers"].as_u64())
+        .filter(|&n| n > 0 && n <= inputs.len() as u64)
+        .map_or_else(
+            || {
+                if inputs.len() < 512 {
+                    1
+                } else {
+                    rayon::current_num_threads()
+                }
+            },
+            |n| n as usize,
+        );
     fit_finest_workers(s, inputs, dem, root, workers)
 }
 fn fit_finest_workers(
@@ -1658,6 +1756,7 @@ fn fit_finest_budget(
         let mut prepare_seconds = 0.;
         let mut proposal_seconds = 0.;
         let mut commit_seconds = 0.;
+        let mut last_report = 0.;
         for offset in offset_start..stride {
             let indices = (0..workers)
                 .map(|w| w * stride + offset)
@@ -1676,7 +1775,7 @@ fn fit_finest_budget(
                     reused_total += 1;
                     continue;
                 }
-                if i.detail.is_some() || raster.iter().any(|h| h.is_finite()) {
+                if i.native_detail() || raster.iter().any(|h| h.is_finite()) {
                     pending.push((i.clone(), raster));
                 } else {
                     verified.mark(i);
@@ -1811,7 +1910,11 @@ fn fit_finest_budget(
                 index_base = s.cached_points(13).unwrap_or(0);
                 index_rebuilds += 1;
             }
-            if offset % 8 == 0 || offset + 1 == stride {
+            if offset % 8 == 0
+                || offset + 1 == stride
+                || elapsed_before + started.elapsed().as_secs_f64() - last_report >= 30.
+            {
+                last_report = elapsed_before + started.elapsed().as_secs_f64();
                 progress(
                     root,
                     json!({"stage":"fit-batch","z":13,"pass":pass,"done":completed,"total":inputs.len(),"workers":workers,"fallback_tiles":fallback,"added_this_pass":added,"pass_seconds":elapsed_before+started.elapsed().as_secs_f64(),"resumed_completed_inputs":resumed_completed,"inputs_this_run":completed-resumed_completed,"run_seconds":started.elapsed().as_secs_f64(),"index_rebuilds_this_run":index_rebuilds,"verified_inputs_reused":reused_total,"profile":{"prepare_seconds":prepare_seconds,"proposal_seconds":proposal_seconds,"commit_seconds":commit_seconds},"complete":false}),
@@ -1854,6 +1957,136 @@ fn fit_finest_budget(
     }
     Ok(())
 }
+// z13 は原本から再適合する。粗いレベルでは一段細かいレベルから点を戻し、
+// 境界を越える影響も含めて同じ許容値で再検査する。
+fn audit_pruned(
+    s: &Store,
+    z: i64,
+    error: f64,
+    inputs: &[Input],
+    dem: &mut Dem,
+    root: &Path,
+) -> Result<(f64, u64)> {
+    let (ok, max, valid) = audit_all(s, z, error, inputs, dem, root, true)?;
+    if ok {
+        return Ok((max, valid));
+    }
+    let epoch = s.epoch(z)?;
+    let mut pass = 0;
+    let repaired = loop {
+        pass += 1;
+        if z == 13 {
+            ensure!(error == FINEST_ERROR, "z13 の許容値が不正です");
+            repair_certify_fit(s, inputs, dem, root)?;
+        } else {
+            restore_pruned_points(s, z, error, inputs, dem, root, pass)?;
+        }
+        let (ok, after, count) = audit_all(s, z, error, inputs, dem, root, true)?;
+        ensure!(
+            count == valid,
+            "z{z} 削減後の再検査で有効画素数が変わりました {count} / {valid}"
+        );
+        if ok {
+            break after;
+        }
+        ensure!(
+            z < 13,
+            "z13 再適合後も最大誤差 {after} m が許容値を超えています"
+        );
+    };
+    done(
+        s,
+        &format!("prune-repair-{z}"),
+        json!({"before":max,"after":repaired,"valid":valid,"epoch":s.epoch(z)?,"added":s.epoch(z)?-epoch,"passes":pass}),
+    )?;
+    Ok((repaired, valid))
+}
+
+fn restore_pruned_points(
+    s: &Store,
+    z: i64,
+    error: f64,
+    inputs: &[Input],
+    dem: &mut Dem,
+    root: &Path,
+    pass: usize,
+) -> Result<()> {
+    let limit = error + 1e-8;
+    let failed =
+        s.db.prepare("SELECT x,y FROM audit WHERE z=?1 AND max(up,down)>?2")?
+            .query_map(params![z, limit], |r| {
+                Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?))
+            })?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut restored = 0usize;
+    for i in inputs.iter().filter(|i| failed.contains(&(i.x, i.y))) {
+        let raster = dem.read(i)?;
+        loop {
+            ensure!(
+                !root.join("stop-requested").exists(),
+                "誤差修復を停止。復帰済み点は保存されています"
+            );
+            // 隣の区画で戻した点も反映してから、最大誤差の画素を選び直す。
+            let audit = audit_patch(&s.patch(z, rect(i))?, i, &raster)?;
+            if audit.max <= limit {
+                break;
+            }
+            let q = audit.candidate.context("誤差超過の画素がありません")?;
+            let point = coarse_repair_point(s, z, i, q, limit)?;
+            ensure!(
+                s.insert(z, point, false)?,
+                "z{z} の制御点 {point:?} を復帰できません"
+            );
+            restored += 1;
+            if restored == 1 || restored % 32 == 0 {
+                progress(
+                    root,
+                    json!({"stage":"prune-repair","z":z,"pass":pass,"restored":restored,"complete":false}),
+                )?;
+            }
+        }
+    }
+    ensure!(restored > 0, "z{z} 削減後の誤差超過を再現できません");
+    Ok(())
+}
+
+fn coarse_repair_point(
+    s: &Store,
+    z: i64,
+    input: &Input,
+    q: [i32; 3],
+    limit: f64,
+) -> Result<[i32; 3]> {
+    let xy = [q[0] as f64 / 16., q[1] as f64 / 16.];
+    // z13 は水平許容範囲付きの原画素、z12 は合成格子の中心で検査する。
+    // z13 自体が格子上で超過している場合、遠方の点を復帰しても解消しない。
+    if z == 12 && input.grid_only {
+        let fine = s.patch(13, rect(input))?;
+        let center = xy.map(|v| (v / STEP).floor() * STEP + 0.5 * STEP);
+        let height = fine.evaluate(center, &mut Work::at_face(fine.hint_face))?;
+        if (height - q[2] as f64 / 8.).abs() > limit {
+            // 既存の共通点の標高は上書きしない。新しい格子点は両レベルで共有する。
+            let existing =
+                s.db.query_row(
+                    "SELECT h FROM points WHERE x=? AND y=?",
+                    params![q[0], q[1]],
+                    |r| r.get::<_, i32>(0),
+                )
+                .optional()?;
+            let point = [q[0], q[1], existing.unwrap_or(q[2])];
+            s.insert(13, point, false)?;
+            return Ok(point);
+        }
+    }
+    let id = nearest_fine(s, z, xy)?.with_context(|| {
+        format!(
+            "z{z} 区画 {}/{} の修復に使える細かいレベルの点がありません",
+            input.x, input.y
+        )
+    })?;
+    quant(s.point(id)?)
+}
+
 fn prune(
     s: &Store,
     z: i64,
@@ -2009,7 +2242,7 @@ fn prune_serial(
         let gx = (q[0] / STEP - 0.5).round() as i32;
         let gy = (q[1] / STEP - 0.5).round() as i32;
         if let Some(input) = source.get(&(gx.div_euclid(256), gy.div_euclid(256)))
-            && input.detail.is_none()
+            && !input.native_detail()
         {
             let h = dem.read(input)?[(gy.rem_euclid(256) * 256 + gx.rem_euclid(256)) as usize];
             if h.is_finite() {
@@ -2077,8 +2310,7 @@ fn prune_serial(
             params![cursor_key, cursor.to_string()],
         )?;
     }
-    let (ok, max, valid) = audit_all(s, z, error, inputs, dem, root, true)?;
-    ensure!(ok, "粗品質の元DEM監査に失敗");
+    let (max, valid) = audit_pruned(s, z, error, inputs, dem, root)?;
     done(
         s,
         &name,
@@ -2398,7 +2630,7 @@ fn certify(s: &Store, z: i64, inputs: &[Input], dem: &mut Dem, root: &Path) -> R
                         let qp = quant(vertex)?;
                         let id =
                             s.db.query_row(
-                                "SELECT id FROM points WHERE x=? AND y=? AND guard=0 AND NOT EXISTS(SELECT 1 FROM angle_banned b WHERE b.z=? AND b.id=points.id)",
+                                "SELECT id FROM points WHERE x=? AND y=? AND guard=0 AND NOT EXISTS(SELECT 1 FROM angle_banned b WHERE b.z=? AND b.id=points.id) AND NOT EXISTS(SELECT 1 FROM active a WHERE a.z=12 AND a.id=points.id)",
                                 params![qp[0], qp[1], z],
                                 |r| r.get::<_, i64>(0),
                             )
@@ -3334,6 +3566,7 @@ pub fn pack_completed(source: &Path, output: &Path, zooms: &[i64]) -> Result<()>
     let inputs = q
         .query_map([], |r| {
             Ok(Input {
+                grid_only: false,
                 detail: None,
                 x: r.get(0)?,
                 y: r.get(1)?,
@@ -3560,7 +3793,7 @@ fn audit_saved_levels(
             let blocks = (0..16)
                 .into_par_iter()
                 .map(|block| -> Result<(f64, f64, u64)> {
-                    if z == 13 && i.detail.is_some() {
+                    if z == 13 && i.native_detail() {
                         let mut w = Work::default();
                         let a = detail::audit(i, &raster, [0, block * 16, 256, (block + 1) * 16], f64::INFINITY, |q| {
                             model.evaluate([q[0] - key.1 as f64 * side, q[1] - key.2 as f64 * side], &mut w)
@@ -3792,6 +4025,7 @@ pub fn benchmark_shape(
     let inputs = stmt
         .query_map([], |r| {
             Ok(Input {
+                grid_only: false,
                 detail: None,
                 x: r.get(0)?,
                 y: r.get(1)?,
@@ -3846,8 +4080,11 @@ pub fn benchmark_prune(root: &Path, z: i64, limit: usize) -> Result<()> {
         .num_threads(configured_threads(12))
         .build_global();
     let (s, job, mut inputs) = initialize_internal(root, limit, &[], true)?;
-    if z == 13 {
-        detail::attach(&job, &mut inputs)?;
+    if z == 13 || job["source_smoothing"]["coarseReference"] == "merged-grid-v1" {
+        detail::attach(&job, &mut inputs, None)?;
+        for input in &mut inputs {
+            input.grid_only = z != 13;
+        }
     }
     let mut dem = Dem {
         root: job["identity"]["cache"]
@@ -3953,7 +4190,7 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
         if mode == "finalize-saved" {
             return finalize_saved_checkpoint(&s, &job, &inputs, root, &window);
         }
-        detail::attach(&job, &mut inputs)?;
+        detail::attach(&job, &mut inputs, (!window.is_empty()).then_some(root))?;
         if mode == "init" {
             progress(
                 root,
@@ -4003,7 +4240,7 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
             && state(&s, "seed-global-v1")?.is_none()
             && state(&s, "fit-13")?.is_none();
         if seeding {
-            if fixed_job(&job) {
+            if fixed_job(&job) && job["settings"]["generation"]["seed_mode"] != "merged-dem-v1" {
                 timed(root, "seed-fixed-reference", || {
                     seed_reference(&s, &job, &inputs, &mut dem, root, &window)
                 })?;
@@ -4052,13 +4289,11 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
         timed(root, "fixed-shape-13", || {
             fixed_shape::certify(&s, 13, &inputs, &mut dem, root)
         })?;
-        // 粗いレベルは従来の平滑化標高を基準にして、z13 の点から削減する。
-        for input in &mut inputs {
-            input.detail = None;
-        }
+        use_coarse_reference(&job, &mut inputs, &mut dem);
         for pair in LEVELS.windows(2) {
             let (fine, _) = pair[0];
             let (z, e) = pair[1];
+            let finer_epoch = s.epoch(fine)?;
             timed(root, &format!("prune-{z}"), || {
                 prune(
                     &s,
@@ -4074,6 +4309,15 @@ pub fn execute(root: &Path, limit: usize, mode: &str, window: Vec<u32>) -> Resul
                     root,
                 )
             })?;
+            if z == 12 && s.epoch(13)? != finer_epoch {
+                // 共通点を追加した場合は z13 の誤差、角度、形状を元の基準で再確認する。
+                let mut native = inputs.clone();
+                for input in &mut native {
+                    input.grid_only = false;
+                }
+                certify(&s, 13, &native, &mut dem, root)?;
+                fixed_shape::certify(&s, 13, &native, &mut dem, root)?;
+            }
             timed(root, &format!("certify-{z}"), || {
                 certify(&s, z, &inputs, &mut dem, root)
             })?;
@@ -4518,6 +4762,7 @@ mod tests {
             dem.insert_cached((x, 0), Arc::new(vec![x as f64]), 3);
         }
         let input = |x| Input {
+            grid_only: false,
             detail: None,
             x,
             y: 0,
@@ -4779,7 +5024,7 @@ mod tests {
             "INSERT INTO meta VALUES('fit-cursor-v1',?)",
             [cursor.to_string()],
         )?;
-        fit_finest_workers(&s, &inputs, &mut dem, &root, 2)?;
+        fit_finest(&s, &inputs, &mut dem, &root)?;
         assert_eq!(
             state(&s, "fit-13")?.unwrap()["resumed_completed_inputs"].as_u64(),
             Some(2)
@@ -5151,6 +5396,118 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn prune_repairs_a_missing_peak_before_accepting_the_level() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fixture(root)?;
+        let (s, job, mut inputs) = initialize(root, 4096, &[14500, 6400, 14501, 6401])?;
+        let mut dem = Dem {
+            root: PathBuf::from(job["identity"]["cache"].as_str().unwrap()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        // 最西列の有効画素に対応する制御点が削減された状態を再現する。
+        let mut pixels = [128u8, 0, 0].repeat(65536);
+        pixels[0..3].copy_from_slice(&[0, 7, 208]);
+        let mut raw = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut raw, 256, 256);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&pixels)?;
+        }
+        fs::write(dem.root.join("14/14500/6400.png"), &raw)?;
+        inputs[0].sha = natural_inventory::hash(&raw);
+        let b = rect(&inputs[0]);
+        let point = quant([b[0] + STEP / 2., b[1] + STEP / 2., 20.])?;
+        s.insert(13, point, false)?;
+        done(&s, "fit-13", json!({"epoch":s.epoch(13)?}))?;
+        let id: i64 = s.db.query_row("SELECT id FROM points WHERE guard=0", [], |r| r.get(0))?;
+        s.delete_batch(13, &[id])?;
+        let failed = audit_all(&s, 13, FINEST_ERROR, &inputs, &mut dem, root, true)?;
+        assert!(!failed.0 && failed.1 > FINEST_ERROR);
+        let (max, count) = audit_pruned(&s, 13, FINEST_ERROR, &inputs, &mut dem, root)?;
+        assert!(max <= FINEST_ERROR);
+        assert_eq!(count, 1);
+        assert_eq!(state(&s, "prune-repair-13")?.unwrap()["added"], 1);
+        let epoch = s.epoch(13)?;
+        assert_eq!(
+            audit_pruned(&s, 13, FINEST_ERROR, &inputs, &mut dem, root)?,
+            (max, count)
+        );
+        assert_eq!(s.epoch(13)?, epoch);
+        Ok(())
+    }
+    #[test]
+    fn coarse_prune_restores_only_existing_finer_points_at_every_level() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fixture(root)?;
+        let (s, job, mut inputs) = initialize(root, 4096, &[14500, 6400, 14501, 6401])?;
+        let mut dem = Dem {
+            root: PathBuf::from(job["identity"]["cache"].as_str().unwrap()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        let mut pixels = [128u8, 0, 0].repeat(65536);
+        pixels[..3].copy_from_slice(&[0, 117, 48]);
+        let mut raw = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut raw, 256, 256);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header()?.write_image_data(&pixels)?;
+        }
+        fs::write(dem.root.join("14/14500/6400.png"), &raw)?;
+        inputs[0].sha = natural_inventory::hash(&raw);
+        let b = rect(&inputs[0]);
+        let point = quant([b[0] + STEP / 2., b[1] + STEP / 2., 300.])?;
+        s.insert(13, point, false)?;
+        let id: i64 =
+            s.db.query_row("SELECT id FROM points WHERE guard=0", [], |r| r.get(0))?;
+        for &(z, nominal) in &LEVELS[1..] {
+            let error = crate::natural_lod_policy::prune_target(z, nominal);
+            s.copy_level(z + 1, z)?;
+            s.delete_batch(z, &[id])?;
+            let finer_epoch = s.epoch(z + 1)?;
+            let (max, count) = audit_pruned(&s, z, error, &inputs, &mut dem, root)?;
+            assert!(max <= error);
+            assert_eq!(count, 1);
+            assert_eq!(s.epoch(z + 1)?, finer_epoch);
+            assert!(nearest_fine(&s, z, [b[0], b[1]])?.is_none());
+            let info = state(&s, &format!("prune-repair-{z}"))?.unwrap();
+            assert_eq!(info["added"], 1);
+            let epoch = s.epoch(z)?;
+            audit_pruned(&s, z, error, &inputs, &mut dem, root)?;
+            assert_eq!(s.epoch(z)?, epoch);
+        }
+        Ok(())
+    }
+    #[test]
+    fn coarse_grid_violation_on_the_finest_surface_adds_one_shared_point() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fixture(root)?;
+        let (s, _, mut inputs) = initialize(root, 4096, &[14500, 6400, 14501, 6401])?;
+        inputs[0].grid_only = true;
+        s.copy_level(13, 12)?;
+        let b = rect(&inputs[0]);
+        let q = quant([b[0] + STEP / 2., b[1] + STEP / 2., 48.])?;
+        let epoch = s.epoch(13)?;
+        let point = coarse_repair_point(&s, 12, &inputs[0], q, 37.5)?;
+        assert_eq!(point, q);
+        assert_eq!(s.epoch(13)?, epoch + 1);
+        assert!(s.insert(12, point, false)?);
+        let count: i64 = s.db.query_row(
+            "SELECT count(*) FROM active a JOIN active b USING(id)
+             JOIN points p USING(id) WHERE a.z=12 AND b.z=13 AND p.guard=0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+    #[test]
     fn repair_fit_marker_is_retained_on_failure_and_cleared_after_verified_success() -> Result<()> {
         let root = temporary();
         fixture(&root)?;
@@ -5202,6 +5559,7 @@ mod tests {
         s.insert(13, [0, 0, 0], true)?;
         let inputs = (12000..12600)
             .map(|x| Input {
+                grid_only: false,
                 detail: None,
                 x,
                 y: 6400,
@@ -5288,6 +5646,7 @@ mod tests {
         }
         assert!(outside > 1000);
         let remote = Input {
+            grid_only: false,
             detail: None,
             x: 15000,
             y: 6400,

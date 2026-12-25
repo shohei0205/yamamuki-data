@@ -67,7 +67,7 @@ pub(super) fn evaluate(mut j: BlockJob, error: f64, root: &Path) -> Result<Block
     let source = j
         .rasters
         .iter()
-        .filter(|(i, _)| i.detail.is_none())
+        .filter(|(i, _)| !i.native_detail())
         .map(|(i, a)| ((i.x, i.y), a))
         .collect::<HashMap<_, _>>();
     let started = Instant::now();
@@ -75,7 +75,14 @@ pub(super) fn evaluate(mut j: BlockJob, error: f64, root: &Path) -> Result<Block
         std::env::var("TERRAIN_PRUNE_BLOCK_MILLISECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(50)
+            // 高精度 DEM では一候補が従来の 50 ms を超え、レーン間の待ち時間が増える。
+            .unwrap_or_else(|| {
+                if j.rasters.iter().any(|(i, _)| i.native_detail()) {
+                    400
+                } else {
+                    50
+                }
+            })
             .clamp(50, 5000),
     );
     let direct = std::env::var_os("TERRAIN_SKIP_DIRECT_PRUNE").is_none();
@@ -150,6 +157,14 @@ pub(super) fn evaluate(mut j: BlockJob, error: f64, root: &Path) -> Result<Block
             {
                 failure = Some(at);
                 break;
+            }
+        }
+        if failure.is_none() {
+            for (input, raster) in &j.rasters {
+                failure = nearby_violation(&j.patch, q, input, raster, &cs, error)?;
+                if failure.is_some() {
+                    break;
+                }
             }
         }
         // 変更可能域が証明領域を越えるときは、元の一候補ずつの全域証明へ戻す。
@@ -308,6 +323,7 @@ mod tests {
                 rows,
                 rasters: vec![(
                     Input {
+                        grid_only: false,
                         detail: None,
                         x: 0,
                         y: 0,
@@ -385,6 +401,7 @@ mod tests {
         ));
         fs::create_dir(&root)?;
         let input = Input {
+            grid_only: false,
             detail: None,
             x: 0,
             y: 0,

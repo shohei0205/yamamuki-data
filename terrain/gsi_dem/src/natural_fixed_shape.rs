@@ -479,6 +479,7 @@ mod tests {
             let inputs = (-1..=1)
                 .flat_map(|y| {
                     (-1..=1).map(move |x| Input {
+                        grid_only: false,
                         detail: None,
                         x,
                         y,
@@ -540,6 +541,7 @@ mod tests {
         let inputs = (-1..=1)
             .flat_map(|y| {
                 (-1..=1).map(move |x| Input {
+                    grid_only: false,
                     detail: None,
                     x,
                     y,

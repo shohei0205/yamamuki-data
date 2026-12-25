@@ -18,13 +18,28 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// 周囲まで取得済みの z14 区画を先に合成する。
+    PrepareSeedTiles {
+        #[arg(long)]
+        detail_root: PathBuf,
+        #[arg(long)]
+        smoothed: PathBuf,
+        /// z14 の [x,y] の配列を記録した JSON。
+        #[arg(long)]
+        tiles: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// 完成した全国平滑化キャッシュから固定係数1の生成設定を作る。
     PrepareFixedTerrain {
         /// DEM1A/17 と DEM5A/15 を置くルート。省略時は DEM10B と同じ親を探す。
         #[arg(long)]
         detail_root: Option<PathBuf>,
         #[arg(long)]
-        seed_database: PathBuf,
+        seed_database: Option<PathBuf>,
+        /// 先行して合成した区画の保存先。
+        #[arg(long, conflicts_with = "seed_database")]
+        seed_cache: Option<PathBuf>,
         #[arg(long)]
         prepared: PathBuf,
         #[arg(long)]
@@ -253,16 +268,24 @@ fn qualify(prepared: &Path, pilots: &[PathBuf]) -> Result<()> {
 }
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::PrepareSeedTiles {
+            detail_root,
+            smoothed,
+            tiles,
+            output,
+        } => natural_shared_pipeline::prepare_seed_tiles(&detail_root, &smoothed, &tiles, &output),
         Command::PrepareFixedTerrain {
+            seed_cache,
             detail_root,
             seed_database,
             prepared,
             smoothed,
             output,
-        } => terrain_gsi_dem::national_smoothing::prepare_fixed_with_detail(
+        } => terrain_gsi_dem::national_smoothing::prepare_generation(
             &prepared,
             &smoothed,
-            &seed_database,
+            seed_database.as_deref(),
+            seed_cache.as_deref(),
             &output,
             detail_root.as_deref(),
         ),

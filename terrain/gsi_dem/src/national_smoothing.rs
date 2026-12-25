@@ -192,22 +192,47 @@ pub fn prepare_fixed_with_detail(
     output: &Path,
     detail_root: Option<&Path>,
 ) -> Result<()> {
+    prepare_generation(
+        prepared,
+        smoothed,
+        Some(seed_database),
+        None,
+        output,
+        detail_root,
+    )
+}
+
+/// 初期点用の完成 SQLite を省略した場合は、合成した DEM から直接生成する。
+pub fn prepare_generation(
+    prepared: &Path,
+    smoothed: &Path,
+    seed_database: Option<&Path>,
+    seed_cache: Option<&Path>,
+    output: &Path,
+    detail_root: Option<&Path>,
+) -> Result<()> {
     ensure!(
         !output.exists(),
         "固定曲面の準備先は新規ディレクトリを指定してください"
     );
-    let original: Value = serde_json::from_slice(&std::fs::read(prepared.join("job.json"))?)?;
-    let seed_database = seed_database.canonicalize()?;
-    let seed = yamamuki_terrain::sqlite::Database::open(&seed_database)?;
-    let seed_meta: Value = serde_json::from_str(&seed.connection.query_row(
-        "SELECT metadata_json FROM datasets WHERE dataset_key=?1",
-        [seed.dataset],
-        |r| r.get::<_, String>(0),
-    )?)?;
     ensure!(
-        seed_meta["generation"]["id"] == original["generation_id"],
-        "初期点用のSQLiteが原DEMと異なる世代です"
+        seed_database.is_none() || seed_cache.is_none(),
+        "初期点の方式を一つ選んでください"
     );
+    let original: Value = serde_json::from_slice(&std::fs::read(prepared.join("job.json"))?)?;
+    let seed_database = seed_database.map(Path::canonicalize).transpose()?;
+    if let Some(seed_database) = &seed_database {
+        let seed = yamamuki_terrain::sqlite::Database::open(&seed_database)?;
+        let seed_meta: Value = serde_json::from_str(&seed.connection.query_row(
+            "SELECT metadata_json FROM datasets WHERE dataset_key=?1",
+            [seed.dataset],
+            |r| r.get::<_, String>(0),
+        )?)?;
+        ensure!(
+            seed_meta["generation"]["id"] == original["generation_id"],
+            "初期点用のSQLiteが原DEMと異なる世代です"
+        );
+    }
     let cache = smoothed.canonicalize()?;
     let c = Connection::open_with_flags(&cache, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ensure!(
@@ -266,21 +291,41 @@ pub fn prepare_fixed_with_detail(
     job["settings"]["generation"]["source_smoothing"] = identity["config"].clone();
     job["source_smoothing"] = json!({"mode":"ridge-preserving-gaussian-v2","config":identity["config"],"chunkTiles":8,"haloTiles":1,"sourceGenerationId":original["generation_id"],"rawInputManifestSha256":original["input_manifest_sha256"],"targetTileInventorySha256":target_hash,"targetQuantizationMetres":0.01,"tiles":count});
     // 標準配置なら DEM10B と並ぶ高精度 DEM を自動検出する。
-    let raw = Path::new(original["identity"]["cache"].as_str().context("原DEMキャッシュなし")?);
+    let raw = Path::new(
+        original["identity"]["cache"]
+            .as_str()
+            .context("原DEMキャッシュなし")?,
+    );
     let sibling = raw.parent().filter(|_| raw.ends_with("DEM10B"));
     let detected = match sibling {
         Some(p) if p.join("DEM1A/17").try_exists()? || p.join("DEM5A/15").try_exists()? => Some(p),
         _ => None,
     };
+    let mut detail_index = None;
     if let Some(root) = detail_root.or(detected) {
         let root = root.canonicalize()?;
-        let (_, info) = crate::natural_shared_pipeline::detail::Sources::scan(&root)?;
+        let (sources, info) = crate::natural_shared_pipeline::detail::Sources::scan(&root)?;
+        let data = sources.tile_index(&input)?;
+        job["identity"]["detail_index_sha256"] = json!(natural_inventory::hash(&data));
+        detail_index = Some(data);
         job["identity"]["detail_root"] = json!(root);
         job["source_smoothing"]["detail"] = info.clone();
         job["settings"]["generation"]["z13_detail"] = info;
     }
-    job["identity"]["seed_database"] = json!(seed_database.to_string_lossy());
-    job["identity"]["seed_database_sha256"] = json!(natural_inventory::hash_file(&seed_database)?);
+    if let Some(seed) = seed_database {
+        job["identity"]["seed_database"] = json!(seed.to_string_lossy());
+        job["identity"]["seed_database_sha256"] = json!(natural_inventory::hash_file(&seed)?);
+    } else {
+        let default_cache = output.join("merged-seeds");
+        let seeds = seed_cache.unwrap_or(&default_cache);
+        std::fs::create_dir_all(seeds)?;
+        job["identity"]["seed_cache"] = json!(seeds.canonicalize()?);
+        job["settings"]["generation"]["seed_mode"] = json!("merged-dem-v1");
+        if job["source_smoothing"]["detail"].is_object() {
+            job["source_smoothing"]["coarseReference"] = json!("merged-grid-v1");
+            job["settings"]["generation"]["coarse_reference"] = json!("merged-grid-v1");
+        }
+    }
     job["identity"]["raw_cache"] = original["identity"]["cache"].clone();
     job["identity"]["cache"] = json!(cache.to_string_lossy());
     job["identity"]["settings_sha256"] = json!(natural_inventory::hash(&serde_json::to_vec(
@@ -302,6 +347,13 @@ pub fn prepare_fixed_with_detail(
         std::time::Duration::ZERO,
         None,
     )?;
+    if let Some(data) = detail_index {
+        dest.execute(
+            "CREATE TABLE detail_index(id INTEGER PRIMARY KEY,data BLOB NOT NULL)",
+            [],
+        )?;
+        dest.execute("INSERT INTO detail_index VALUES(1,?)", [data])?;
+    }
     std::fs::write(output.join("job.json"), serde_json::to_vec_pretty(&job)?)?;
     Ok(())
 }

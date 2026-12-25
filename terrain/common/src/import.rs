@@ -130,6 +130,9 @@ pub fn import_shared(destination: &mut Connection, path: &Path, identifier: &str
         if fixed_generation.is_some() {
             settings["slopeMode"] = json!("local-hermite-v1");
             settings["errorReference"] = json!("smoothed-dem");
+            if z < 13 && metadata["generation"]["sourceSmoothing"]["coarseReference"] == "merged-grid-v1" {
+                settings["errorReference"] = json!("merged-grid-v1");
+            }
             if z == 13 && metadata["generation"]["sourceSmoothing"]["detail"].is_object() {
                 settings["errorReference"] = json!("multi-resolution-dem");
                 settings["horizontalToleranceMetres"] =
@@ -212,7 +215,9 @@ fn smoothed_changes(smoothing: &serde_json::Value) -> Result<String> {
         limit.is_finite() && limit > 0.,
         "平滑化の最大標高変化量が不正です"
     );
-    let detail = if smoothing["detail"].is_object() {
+    let detail = if smoothing["coarseReference"] == "merged-grid-v1" {
+        "。DEM1A、DEM5A、平滑化した DEM10B の順で合成し、z13 は水平 5 m 以内の標高範囲、z6〜z12 は合成した z14 格子の標高を基準に判定"
+    } else if smoothing["detail"].is_object() {
         "。z13 は DEM1A、DEM5A の順に優先し、水平 5 m 以内の標高範囲からの誤差で判定"
     } else {
         ""
