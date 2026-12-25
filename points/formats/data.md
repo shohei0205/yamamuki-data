@@ -18,7 +18,7 @@ Release のタグ・ファイル名・置き場所など、データごとの配
 
 | 形式の版 | 機械検証用スキーマ | 規格 |
 |---|---|---|
-| 6 | [data-v6.schema.json](../schemas/data-v6.schema.json) | JSON Schema Draft 2020-12 |
+| 6 | [data-v6.schema.json](../schemas/data-v6.schema.json)（ランドマークは追加で [landmarks-v6.schema.json](../schemas/landmarks-v6.schema.json)） | JSON Schema Draft 2020-12 |
 | 5 | [data-v5.schema.json](../schemas/data-v5.schema.json) | JSON Schema Draft 2020-12 |
 | 1〜4 | スキーマなし。変更履歴を参照 | — |
 
@@ -54,6 +54,9 @@ gzip で圧縮した UTF-8（BOM なし）の JSON object。`points` に 1 地�
 | `latitude` | number | 必須 | WGS 84 の緯度（度）。−90 以上 90 以下 | [版1] 追加 |
 | `longitude` | number | 必須 | WGS 84 の経度（度）。−180 以上 180 以下 | [版1] 追加 |
 | `elevationM` | number または null | 任意 | 地点そのものの標高（m）。建物の高さなどは入れない。負の値もありうる | [版1] 追加<br>[版5] 任意化 |
+| `heightM` | number | 任意 | 建造物の地上高（m）。正の値 | [版6.1] 追加 |
+| `baseDiameterM` | number | 任意 | 円錐台で近似したときの下側の直径（m）。正の値 | [版6.1] 追加 |
+| `topDiameterM` | number | 任意 | 円錐台で近似したときの上側の直径（m）。0 以上 | [版6.1] 追加 |
 | `aliases` | object の配列 または null | 任意 | 別名と読み（「別名のよみがな」を参照）。空の名前・表示名と同じ名前・名前の重複は含めない | [版2] 文字列配列を追加<br>[版5] 任意化<br>[版6] object 配列に変更 |
 | `wikipediaUrl` | string または null | 任意 | Wikipedia 記事の HTTPS URL。記事の本文は入れない | [版2] 追加<br>[版5] 任意化 |
 | `wikidataUrl` | string または null | 任意 | Wikidata 項目の HTTPS URL | [版2] 追加<br>[版5] 任意化 |
@@ -155,7 +158,15 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 
 地点名と別名の `nameReading` は、1つの読みを文字列、複数の読みを文字列配列で記録できる。例えば白馬岳は `"nameReading": ["しろうまだけ", "はくばだけ"]` とする。読みの空配列・重複・空文字・前後の空白は認めない。`metadata.tags` の `nameReading` も同じく文字列または文字列配列を使う。
 
+### ランドマークの寸法
+
+[landmarks](../landmarks/README.md) では `type` を `landmark` に固定し、地盤標高 `elevationM` と `heightM`・`baseDiameterM`・`topDiameterM`を必須とする。頂部の標高は `elevationM + heightM`。上下の直径が同じなら円柱、上側が 0 なら円錐になる。アイコンはアプリで決めるため、`icon` と `graphic` を含めない。これらの制約は他のデータセットには適用しない。
+
 ## JSON の例
+
+### 版6.1
+
+[ランドマークの地点 JSON](../landmarks/landmarks.json) を参照。
 
 ### 版6
 
@@ -380,6 +391,10 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 ```
 
 ## 変更履歴
+
+### 版6.1（2026-12-25）
+
+- [Issue #141](https://github.com/shohei0205/yamamuki-data/issues/141) のランドマーク用に地上高と上下の直径を追加した。版 6 で許可されている任意項目のため、共通スキーマと `schemaVersion` は変更せず、専用スキーマで制約を検証する。
 
 ### 版6（2026-10-14）
 

@@ -1,0 +1,46 @@
+{
+  "schemaFormat": "yamamuki-points",
+  "schemaVersion": 6,
+  "metadata": {
+    "sources": [
+      {
+        "name": "国土地理院（標準地図・標高タイル）",
+        "source": "https://maps.gsi.go.jp/development/ichiran.html",
+        "license": "PDL-1.0 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
+        "attribution": "出典：国土地理院（標準地図・標高タイル）を加工して作成",
+        "changes": "塔の中心位置と地盤標高を読み取り、横浜ランドマークタワーの下側直径を推定した。"
+      },
+      {
+        "name": "東京スカイツリー（高さ・足元の寸法）",
+        "source": "https://www.tokyo-skytree.jp/about/outline/"
+      },
+      {
+        "name": "大林組（ゲイン塔の寸法）",
+        "source": "https://www.obayashi.co.jp/solution_technology/detail/skytree23.html"
+      },
+      {
+        "name": "あべのハルカス（高さ）",
+        "source": "https://www.abenoharukas-300.jp/about/outline.html"
+      },
+      {
+        "name": "300m 建物の耐風設計－あべのハルカス－（断面図・建築面積）",
+        "source": "https://www.jstage.jst.go.jp/article/jawe/38/3/38_280/_pdf/-char/ja"
+      },
+      {
+        "name": "横浜ランドマークタワー（高さ）",
+        "source": "https://yokohama-landmark.jp/about/"
+      },
+      {
+        "name": "横浜ランドマーク・タワーの耐震設計（平面図・外観写真）",
+        "source": "https://www.adep.jp/public/img/17.pdf#page=50"
+      }
+    ],
+    "pointCount": 3,
+    "language": "ja"
+  },
+  "points": [
+    {"id":"landmarks:tokyo-skytree","type":"landmark","name":"東京スカイツリー","latitude":35.710045,"longitude":139.810714,"elevationM":1.9,"heightM":634,"baseDiameterM":65,"topDiameterM":6},
+    {"id":"landmarks:abeno-harukas","type":"landmark","name":"あべのハルカス","latitude":34.646007,"longitude":135.513504,"elevationM":16.2,"heightM":300,"baseDiameterM":88,"topDiameterM":48},
+    {"id":"landmarks:yokohama-landmark-tower","type":"landmark","name":"横浜ランドマークタワー","latitude":35.454601,"longitude":139.631467,"elevationM":4.4,"heightM":296,"baseDiameterM":78,"topDiameterM":48}
+  ]
+}

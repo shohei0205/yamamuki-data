@@ -8,9 +8,11 @@
 |---|---|---|
 | OpenStreetMap の山頂 | 全国 JSON を下書きに保存し、確認後に正式版を Release で配布 | [osm-peaks](osm-peaks/README.md) |
 | 国土地理院の山頂 | コミット済み JSON から下書きを作り、確認後に正式版を Release で配布 | [gsi-peaks](gsi-peaks/README.md) |
-| ランドマークなど | 将来追加予定・未実装 | — |
+| ランドマーク | 3 施設を手作業で収録した独立の JSON | [landmarks](landmarks/README.md) |
 
 ## データを取得して利用する
+
+ランドマークは [landmarks.json](landmarks/landmarks.json) を直接開く。以下は Release で配布する山頂データの取得手順。
 
 [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=peaks)で「山頂」を選び、データセットと公開状態で絞り込む。利用する版の添付ファイルから `manifest.json` を取得する。
 
@@ -37,9 +39,10 @@ points/
   schemas/          地点データ・カタログ・補足の版ごとのスキーマ
   osm-peaks/        OpenStreetMap の山頂データ
   gsi-peaks/        国土地理院の山頂データ
+  landmarks/        ランドマークの地点 JSON と算出根拠
 ```
 
-フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md) と [GSI 山頂](gsi-peaks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
+フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md)・[GSI 山頂](gsi-peaks/README.md)・[ランドマーク](landmarks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
 
 ## 地点データの manifest
 
@@ -65,6 +68,7 @@ manifest の項目と検証ルールは [manifest フォーマット](../formats
 - [共通の確認](../README.md#変更の確かめ方)
 - [OSM 山頂のテスト](osm-peaks/README.md#テスト)
 - [国土地理院山頂のテスト](gsi-peaks/README.md#テスト)
+- [ランドマークのテスト](landmarks/README.md#テスト)
 
 ### 共通ビューアのテスト
 
