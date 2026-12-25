@@ -2805,8 +2805,9 @@ impl TerrainView {
         });
         receive
     }
-    pub fn set_landmarks(&mut self, landmarks: Vec<Landmark>) {
+    pub fn set_landmarks(&mut self, landmarks: Vec<Landmark>, focus: Option<usize>) {
         self.app.renderer.landmarks = landmarks;
+        self.app.renderer.focused_landmark = focus;
     }
 
     pub fn point_projection(
@@ -2818,7 +2819,8 @@ impl TerrainView {
         self.marker_projection(ctx, &queries)
     }
 
-    /// XY、頂部標高、頂部を使うフラグ。通常の地点は描画中の地形に載せる。
+    /// XY、標高、種別。0 は地形に載せ、1 は指定標高を使う。
+    /// 注目地点は地形なら -1、指定標高なら 2 とし、隠れたときに結果の第 4 成分で -1 を返す。
     pub fn marker_projection(
         &self,
         ctx: &egui::Context,

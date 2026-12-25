@@ -1780,6 +1780,16 @@ impl Viewer {
         }
         (failed, water_ready)
     }
+    fn scenery_target(&self) -> Option<usize> {
+        let observer = self.observer.as_ref()?;
+        self.selected.filter(|&index| {
+            self.photo_overlay.is_none()
+                && Some(index) != observer.point_index
+                && self.list.matches(index)
+                && self.points.as_ref().is_some_and(|p| p.file(index).enabled)
+        })
+    }
+
     fn terrain_base(
         &mut self,
         ui: &egui::Ui,
@@ -1792,12 +1802,22 @@ impl Viewer {
         };
         let show = self.photo_overlay.as_ref().filter(|_| self.observer.is_some())
             .map_or(self.show_point_markers, |photo| photo.names);
-        let landmarks = self.points.iter().filter(|_| show).flat_map(|points| {
-            points.landmark_indices.iter().copied()
-                .filter(|&index| points.file(index).enabled && self.list.matches(index))
-                .filter_map(|index| points.point(index).landmark())
-        }).collect();
-        self.active_terrain_mut().unwrap().set_landmarks(landmarks);
+        let target = self.scenery_target();
+        let mut landmarks = Vec::new();
+        let mut focus = None;
+        if let Some(points) = self.points.as_ref().filter(|_| show) {
+            for &index in &points.landmark_indices {
+                if points.file(index).enabled && self.list.matches(index)
+                    && let Some(building) = points.point(index).landmark()
+                {
+                    if Some(index) == target {
+                        focus = Some(landmarks.len());
+                    }
+                    landmarks.push(building);
+                }
+            }
+        }
+        self.active_terrain_mut().unwrap().set_landmarks(landmarks, focus);
         let haze = if self.haze.enabled {
             self.haze.strength
         } else {
@@ -2025,6 +2045,8 @@ impl Viewer {
             self.marks = markers::displayed(marks, points.len(), self.selected, &points.landmark_indices);
             self.mark_view = Some(current);
         }
+        let target = self.scenery_target();
+        let mut hidden_target = None;
         let mut visible_marks = self.marks.clone();
         let mut projected = std::collections::HashMap::new();
         if self.show_terrain {
@@ -2034,6 +2056,10 @@ impl Viewer {
                     .iter()
                     .map(|mark| {
                         let [x, y] = mark.world;
+                        if Some(mark.index) == target {
+                            return point_list::list_elevation(points.point(mark.index))
+                                .map_or([x, y, 0., -1.], |z| [x, y, z, 2.]);
+                        }
                         match points.point(mark.index).landmark() {
                             Some(b) => [x, y, b.summit(), 1.],
                             None => [x, y, 0., 0.],
@@ -2046,14 +2072,17 @@ impl Viewer {
                         .iter()
                         .zip(result)
                         .filter_map(|(mark, value)| {
-                            if value[3] < 0.5 {
-                                return None;
-                            }
                             let position = egui::pos2(
                                 rect.left() + value[0] * rect.width(),
                                 rect.top() + value[1] * rect.height(),
                             );
                             if !position.is_finite() || !rect.contains(position) {
+                                return None;
+                            }
+                            if value[3] < 0.5 {
+                                if value[3] < 0. && Some(mark.index) == target {
+                                    hidden_target = Some((position, mark.index));
+                                }
                                 return None;
                             }
                             projected.insert(mark.index, position);
@@ -2105,8 +2134,13 @@ impl Viewer {
             }
         }
 
+        let mut occupied = Vec::<Rect>::new();
+        if let Some((position, index)) = hidden_target {
+            occupied.push(Self::paint_hidden_target(
+                painter, rect, position, &points.point(index).name, self.view.zoom, count,
+            ));
+        }
         if photo.is_some() || self.show_point_names {
-            let mut occupied = Vec::<Rect>::new();
             for mark in markers::in_paint_order(marks, self.selected).rev() {
                 if occupied.len() >= 400 {
                     break;
@@ -2235,6 +2269,27 @@ impl Viewer {
             );
         }
         clicked && hovered.is_some()
+    }
+
+    fn paint_hidden_target(
+        painter: &egui::Painter, rect: Rect, position: Pos2, name: &str, zoom: f64, count: usize,
+    ) -> Rect {
+        let (radius, fill, mut stroke) = markers::style(zoom, true, count, true);
+        stroke.color = stroke.color.gamma_multiply(0.42);
+        painter.circle(position, radius, fill.gamma_multiply(0.22), stroke);
+        let ink = appearance::INK.gamma_multiply(0.55);
+        let galley = painter.layout_no_wrap(name.to_owned(), egui::FontId::proportional(13.), ink);
+        let gap = radius + 5.;
+        let x = if position.x + gap + galley.size().x <= rect.right() {
+            position.x + gap
+        } else {
+            position.x - gap - galley.size().x
+        };
+        let origin = egui::pos2(x, position.y - galley.size().y / 2.);
+        let label = Rect::from_min_size(origin, galley.size()).expand(2.);
+        painter.rect_filled(label, 2., Color32::from_white_alpha(110));
+        painter.galley(origin, galley, ink);
+        label
     }
 
     fn paint_marker_label(
@@ -4848,7 +4903,12 @@ mod tests {
         camera.yaw = -3.;
         camera.eye_offset = 2.;
         camera.fov = 0.12;
+        assert_eq!(viewer.scenery_target(), None);
         viewer.focus_point(&ctx, target);
+        assert_eq!(viewer.scenery_target(), Some(target));
+        viewer.points.as_mut().unwrap().files[1].enabled = false;
+        assert_eq!(viewer.scenery_target(), None);
+        viewer.points.as_mut().unwrap().files[1].enabled = true;
         let start = viewer.observer.as_ref().unwrap().turn.unwrap().start;
         viewer.update_observer_turn(&ctx, start + 0.175);
         let halfway = viewer.observer.as_ref().unwrap().yaw;
@@ -5398,6 +5458,23 @@ mod tests {
         assert!(!output.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label)
         }));
+    }
+
+    #[test]
+    fn hidden_target_draws_translucent_marker_and_name() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+            let label = Viewer::paint_hidden_target(
+                &painter, rect, rect.center(), "東京スカイツリー", 12., 3,
+            );
+            assert!(label.left() > rect.center().x);
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Circle(c) if (1..128).contains(&c.fill.a()) && c.stroke.color.a() < 128)));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == "東京スカイツリー" && (1..180).contains(&t.fallback_color.a()))));
     }
 
     #[test]

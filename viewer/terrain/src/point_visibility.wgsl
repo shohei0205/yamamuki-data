@@ -67,6 +67,8 @@ fn meshHeight(q:vec2<f32>,owner:u32)->vec2<f32>{
   let terrainClip=photoClip(earthLocal(terrain.xy,abs(terrain.w)-10000.));
   if clip.w<=terrainClip.w+max(.75,clip.w*.00001){visible=true;}
  }}
- result[id]=vec4(view.crop.xy+uv*view.crop.zw,height,select(0.,1.,visible));
+ // 注目地点だけ、地形の裏 (-1) と画面外 (0) を区別して返す。
+ let hidden=select(0.,-1.,q.w==2.||q.w<0.);
+ result[id]=vec4(view.crop.xy+uv*view.crop.zw,height,select(hidden,1.,visible));
 }
 fn earthLocal(q:vec2<f32>,h:f32)->vec3<f32>{return earthPosition(q,h,view.earth,view.offset.z);}
