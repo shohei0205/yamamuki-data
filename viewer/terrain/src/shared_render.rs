@@ -1168,6 +1168,9 @@ impl Renderer {
                     });
                     let mut building = descriptor.clone();
                     building.label = Some("ランドマーク");
+                    // 円錐台の側面と上下のふたは外から見て時計回り。内側からは景色を遮らない。
+                    building.primitive.front_face = wgpu::FrontFace::Cw;
+                    building.primitive.cull_mode = Some(wgpu::Face::Back);
                     building.vertex.entry_point = Some("landmark_vs");
                     let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3];
                     let buffers = [wgpu::VertexBufferLayout {
@@ -5132,6 +5135,17 @@ mod upload_roundtrip_tests {
                 });
             }
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64., 64.));
+            if haze_case {
+                // 地上 2 m の視点をスカイツリーと同じ寸法の塔で囲む。
+                let [x, y, height] = camera.eye();
+                renderer.landmarks.push(crate::Landmark {
+                    world: [x / WORLD, y / WORLD],
+                    ground: height - 2.,
+                    height: 634.,
+                    base_diameter: 65.,
+                    top_diameter: 6.,
+                });
+            }
             let mut clear_blue = None;
             // 同じ視点、同じ塔で霞の有無による青成分の変化も確認する。
             let cases = [(false, 0.), (true, 0.)].into_iter()
@@ -5241,7 +5255,7 @@ mod upload_roundtrip_tests {
                                     rows_per_image: None,
                                 },
                             },
-                            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                            wgpu::Extent3d { width: 17, height: 1, depth_or_array_layers: 1 },
                         );
                     }
                 }
@@ -5260,6 +5274,11 @@ mod upload_roundtrip_tests {
                 let pixel = bytemuck::cast_slice::<u8, f32>(&range);
                 if !renderer.landmarks.is_empty() {
                     let tower = |rgb: &[u8]| rgb[0] > rgb[1] && u16::from(rgb[1]) > 2 * u16::from(rgb[2]);
+                    if haze_case {
+                        // 中央には 1 km 先の塔、その右 16 画素には空が見える。
+                        let sky = &range[576..579];
+                        assert!(sky[2] > sky[0], "視点を囲む塔の内壁で空が隠れた: {sky:?}");
+                    }
                     if haze == 0. {
                         assert!(tower(&range[512..515]), "塔の色がない {:?}", &range[512..515]);
                         if !tin {
