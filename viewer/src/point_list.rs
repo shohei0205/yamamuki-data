@@ -398,7 +398,7 @@ impl PointList {
                             let index = self.rows[number];
                             row.set_selected(next.or(selected) == Some(index));
                             row.col(|ui| {
-                                ui.label((number + 1).to_string());
+                                ui.add(egui::Label::new((number + 1).to_string()).selectable(false));
                             });
                             point_cells(&mut row, points.point(index), self.location_label(index));
                             if row.response().clicked() {
@@ -493,9 +493,10 @@ pub fn point_cells(row: &mut egui_extras::TableRow<'_, '_>, point: &Point, locat
             String::new()
         },
     ];
+    // 文字の選択がクリックを受け取ると、地点名の上で行を選べなくなる。
     for text in values {
         row.col(|ui| {
-            ui.add(egui::Label::new(text).truncate());
+            ui.add(egui::Label::new(text).truncate().selectable(false));
         });
     }
     row.col(|ui| {
@@ -505,7 +506,7 @@ pub fn point_cells(row: &mut egui_extras::TableRow<'_, '_>, point: &Point, locat
                 format!("https://www.openstreetmap.org/node/{osm}"),
             );
         } else {
-            ui.add(egui::Label::new(&point.id).truncate());
+            ui.add(egui::Label::new(&point.id).truncate().selectable(false));
         }
     });
 }
@@ -549,6 +550,59 @@ mod tests {
             .map(|&i| points.point(i).id.as_str())
             .collect();
         assert_eq!(ids, ["gsi:1", "gsi:2", "gsi:3"]);
+    }
+
+    #[test]
+    fn clicking_landmark_names_selects_rows_with_or_without_peaks() {
+        let input = include_bytes!("../../points/landmarks/landmarks.json");
+        for mixed in [false, true] {
+            let mut points = Points::read(&input[..]).unwrap();
+            if mixed {
+                points.append(Points::read(DATA.as_bytes()).unwrap());
+            }
+            let ctx = egui::Context::default();
+            crate::install_japanese_font(&ctx);
+            let mut list = PointList::default();
+            list.reset(&points);
+            let mut selected = None;
+            let mut frame = |events| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO, egui::vec2(510., 720.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let (next, _) = list.show(ui, &points, selected);
+                            selected = next.or(selected);
+                        });
+                    },
+                );
+                (output, selected)
+            };
+            frame(Vec::new());
+            for name in ["東京スカイツリー", "あべのハルカス", "横浜ランドマークタワー"] {
+                let (output, _) = frame(Vec::new());
+                let pos = output.shapes.iter().find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else { return None };
+                    (text.galley.text() == name)
+                        .then(|| text.visual_bounding_rect().intersect(shape.clip_rect).center())
+                }).expect("地点名の表示位置");
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(vec![button(true)]);
+                let (_, index) = frame(vec![button(false)]);
+                assert_eq!(index.map(|i| points.point(i).name.as_str()), Some(name), "混在={mixed}");
+            }
+        }
     }
 
     #[test]

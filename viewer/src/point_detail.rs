@@ -246,7 +246,7 @@ impl Detail {
                             body.rows(24., nearby.len(), |mut row| {
                                 let (target, distance) = nearby[row.index()];
                                 row.col(|ui| {
-                                    ui.label(format!("{distance:.3}"));
+                                    ui.add(egui::Label::new(format!("{distance:.3}")).selectable(false));
                                 });
                                 point_list::point_cells(
                                     &mut row,
