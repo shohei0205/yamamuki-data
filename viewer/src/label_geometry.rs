@@ -122,69 +122,72 @@ impl Geometry {
 }
 
 impl Samples {
+    pub fn is_lake(&self) -> bool {
+        !self.cells.is_empty()
+    }
+
     pub fn visible(&self, hits: &[Hit], aspect: f32) -> Option<Hit> {
-        if self.cells.is_empty() {
-            // 画面上で最も長い連続区間の中点に近い候補を使う。
-            let dist = |a: Hit, b: Hit| ((a[0] - b[0]) * aspect).hypot(a[1] - b[1]);
-            let mut longest = -1.;
-            let mut best = None;
-            for run in hits.split(|p| p[3] < 0.5).filter(|run| !run.is_empty()) {
-                let length = run.windows(2).map(|s| dist(s[0], s[1])).sum::<f32>();
-                if length > longest {
-                    longest = length;
-                    let mut d = 0.;
-                    best = Some(run[0]);
-                    for s in run.windows(2) {
-                        let next = d + dist(s[0], s[1]);
-                        if next + d > length {
-                            break;
+        let mut sum = [0.; 2];
+        let mut total = 0.;
+        let mut add = |point: Hit, weight: f32| {
+            sum[0] += point[0] * weight;
+            sum[1] += point[1] * weight;
+            total += weight;
+        };
+        if self.is_lake() {
+            // 投影後の隣接する格子点で三角形を作り、画面上の面積で重み付けする。
+            // 島や見えないマスをまたぐ三角形は作らない。
+            for row in 0..GRID - 1 {
+                for col in 0..GRID - 1 {
+                    let i = row * GRID + col;
+                    let mut vertices = [[0.; 4]; 4];
+                    let mut n = 0;
+                    for j in [i, i + 1, i + GRID + 1, i + GRID] {
+                        if let Some(k) = self.cells[j]
+                            && hits[k][3] >= 0.5
+                        {
+                            vertices[n] = hits[k];
+                            n += 1;
                         }
-                        best = Some(s[1]);
-                        d = next;
+                    }
+                    let a = vertices[0];
+                    for k in 2..n {
+                        let b = vertices[k - 1];
+                        let c = vertices[k];
+                        let area =
+                            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+                        for p in [a, b, c] {
+                            add(p, area);
+                        }
                     }
                 }
             }
-            return best;
-        }
-        let mut cells = self.cells.clone();
-        let mut largest = Vec::new();
-        for start in 0..cells.len() {
-            if cells[start].is_none() {
-                continue;
-            }
-            let mut pending = vec![start];
-            let mut group = Vec::new();
-            while let Some(i) = pending.pop() {
-                let Some(k) = cells[i].take() else { continue };
-                if hits[k][3] < 0.5 {
-                    continue;
-                }
-                group.push(hits[k]);
-                if i % GRID > 0 {
-                    pending.push(i - 1);
-                }
-                if i % GRID + 1 < GRID {
-                    pending.push(i + 1);
-                }
-                if i >= GRID {
-                    pending.push(i - GRID);
-                }
-                if i + GRID < cells.len() {
-                    pending.push(i + GRID);
+        } else {
+            // 隠れた区間を除き、各線分の中点を画面上の長さで重み付けする。
+            for pair in hits.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a[3] >= 0.5 && b[3] >= 0.5 {
+                    let length = ((a[0] - b[0]) * aspect).hypot(a[1] - b[1]);
+                    add(a, length);
+                    add(b, length);
                 }
             }
-            if group.len() > largest.len() {
-                largest = group;
+        }
+        let visible = hits.iter().copied().filter(|p| p[3] >= 0.5);
+        // 格子が一列しか見えない場合などは、候補点の平均を使う。
+        if total == 0. {
+            for p in visible.clone() {
+                sum[0] += p[0];
+                sum[1] += p[1];
+                total += 1.;
+            }
+            if total == 0. {
+                return None;
             }
         }
-        // 重心自体は陸地の場合があるため、必ず実際に見えた水面から選ぶ。
-        let mean = |i: usize| largest.iter().map(|p| p[i]).sum::<f32>() / largest.len() as f32;
-        if largest.is_empty() {
-            return None;
-        }
-        let (x, y) = (mean(0), mean(1));
-        let d = |p: &Hit| ((p[0] - x) * aspect).hypot(p[1] - y);
-        largest.into_iter().min_by(|a, b| d(a).total_cmp(&d(b)))
+        // 重心が陸地や地形の裏にあっても、丸印は必ず見えている候補点に置く。
+        let distance = |p: &Hit| ((p[0] - sum[0] / total) * aspect).hypot(p[1] - sum[1] / total);
+        visible.min_by(|a, b| distance(a).total_cmp(&distance(b)))
     }
 }
 
@@ -193,7 +196,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dam_uses_longest_visible_section() {
+    fn dam_centroid_includes_both_visible_sections() {
         let line = Geometry::LineString(vec![[138., 36.], [138.1, 36.]])
             .samples()
             .unwrap();
@@ -203,7 +206,23 @@ mod tests {
         for i in [1, 2, 40, 41, 42, 43, 44] {
             hits[i] = [i as f32 / 64., 0., 200., 1.];
         }
-        assert_eq!(line.visible(&hits, 1.), Some(hits[42]));
+        assert_eq!(line.visible(&hits, 1.), Some(hits[40]));
+    }
+
+    #[test]
+    fn lake_centroid_weights_projected_area() {
+        let lake = Geometry::Polygon(vec![vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.], [0., 0.]]])
+            .samples()
+            .unwrap();
+        let hits: Vec<_> = (0..GRID * GRID)
+            .map(|i| {
+                let x = (i % GRID) as f32 / (GRID - 1) as f32;
+                [x * x, (i / GRID) as f32 / (GRID - 1) as f32, 10., 1.]
+            })
+            .collect();
+        let hit = lake.visible(&hits, 1.).unwrap();
+        assert!((hit[0] - 0.5).abs() < 0.02);
+        assert!((hit[1] - 0.5).abs() < 0.02);
     }
 
     #[test]

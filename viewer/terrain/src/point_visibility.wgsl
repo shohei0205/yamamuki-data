@@ -59,16 +59,18 @@ fn meshHeight(q:vec2<f32>,owner:u32)->vec2<f32>{
  let uv=vec2(clip.x/clip.w*.5+.5,.5-clip.y/clip.w*.5);
  if any(uv<vec2(0.))||any(uv>=vec2(1.)){result[id]=vec4(uv,height,0.);return;}
  let size=vec2<i32>(textureDimensions(positions));let center=vec2<i32>(uv*vec2<f32>(size));
+ // 3 は湖面、4 は注目中の湖面。山やダムの遮蔽判定には影響させない。
+ let allowance=select(max(.75,clip.w*.00001),lakeAllowance(clip.w),q.w>=3.);
  var visible=false;
  // 稜線のピクセル境界で山頂自身を誤って隠さないよう、隣接ピクセルも確認する。
  for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){
   let pixel=clamp(center+vec2(x,y),vec2(0),size-vec2(1));let terrain=textureLoad(positions,pixel,0);
   if terrain.w==0.{visible=true;continue;}
   let terrainClip=photoClip(earthLocal(terrain.xy,abs(terrain.w)-10000.));
-  if clip.w<=terrainClip.w+max(.75,clip.w*.00001){visible=true;}
+  if clip.w<=terrainClip.w+allowance{visible=true;}
  }}
  // 注目地点だけ、地形の裏 (-1) と画面外 (0) を区別して返す。
- let hidden=select(0.,-1.,q.w==2.||q.w<0.);
+ let hidden=select(0.,-1.,q.w==2.||q.w==4.||q.w<0.);
  result[id]=vec4(view.crop.xy+uv*view.crop.zw,height,select(hidden,1.,visible));
 }
 fn earthLocal(q:vec2<f32>,h:f32)->vec3<f32>{return earthPosition(q,h,view.earth,view.offset.z);}

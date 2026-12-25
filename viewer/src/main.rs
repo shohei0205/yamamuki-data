@@ -130,6 +130,10 @@ fn lod_settings(ui: &mut egui::Ui, lod: &mut map::Lod, slider_max: u32) {
     }
 }
 
+fn shape_elevation(elevation: f64, terrain: bool) -> f64 {
+    if terrain { elevation } else { 0. }
+}
+
 fn observer_height(point: f64, terrain: Option<f64>, from_pin: bool, offset: f64) -> f64 {
     let terrain = terrain.unwrap_or(0.);
     let ground = if from_pin {
@@ -1633,7 +1637,7 @@ impl Viewer {
         if observer.terrain_elevation.is_none() {
             return;
         }
-        let Some([yaw, pitch]) = observer.target_angles(points.point(index)) else {
+        let Some([yaw, pitch]) = observer.target_angles(points.point(index), self.show_terrain && self.terrain.is_some()) else {
             observer.turn = None;
             return;
         };
@@ -1824,7 +1828,7 @@ impl Viewer {
                 {
                     shapes.push(yamamuki_terrain_view::ShapeLayer {
                         shape: Arc::clone(&samples.shape),
-                        elevation,
+                        elevation: shape_elevation(elevation, self.show_terrain && self.terrain.is_some()),
                         selected: self.selected == Some(index),
                     });
                 }
@@ -2016,6 +2020,7 @@ impl Viewer {
 
     fn paint_markers(
         &mut self,
+        ui: &egui::Ui,
         painter: &egui::Painter,
         rect: Rect,
         pointer: Option<Pos2>,
@@ -2037,6 +2042,9 @@ impl Viewer {
                     let point = points.point(mark.index);
                     let height = if let Some(b) = point.landmark() {
                         Some(b.summit())
+                    } else if point.label_samples.is_some() {
+                        // 起伏のある地形のときは下の GPU 照会で投影する。
+                        Some(0.)
                     } else if photo.is_some() {
                         point.elevation_m.filter(|v| v.is_finite())
                     } else {
@@ -2077,11 +2085,16 @@ impl Viewer {
                     .iter()
                     .map(|mark| {
                         let [x, y] = mark.world;
+                        let point = points.point(mark.index);
+                        if point.label_samples.as_ref().is_some_and(|s| s.is_lake())
+                            && let Some(z) = point.elevation_m
+                        {
+                            return [x, y, z, if Some(mark.index) == target { 4. } else { 3. }];
+                        }
                         if Some(mark.index) == target {
-                            return point_list::list_elevation(points.point(mark.index))
+                            return point_list::list_elevation(point)
                                 .map_or([x, y, 0., -1.], |z| [x, y, z, 2.]);
                         }
-                        let point = points.point(mark.index);
                         if point.label_samples.is_some() && let Some(z) = point.elevation_m {
                             return [x, y, z, 1.];
                         }
@@ -2093,12 +2106,13 @@ impl Viewer {
                     .collect::<Vec<_>>();
                 // 代表点と表示候補を一度に照会し、表示位置だけを置き換える。
                 let mut ranges = Vec::new();
-                if self.observer.is_some() && photo.is_none() {
+                if photo.is_none() {
                     for (i, mark) in self.marks.iter().enumerate().filter(|(_, m)| m.matched) {
                         let point = points.point(mark.index);
                         if let (Some(samples), Some(z)) = (&point.label_samples, point.elevation_m) {
                             let start = queries.len();
-                            queries.extend(samples.positions.iter().map(|&[x, y]| [x, y, z, 1.]));
+                            let kind = if samples.is_lake() { 3. } else { 1. };
+                            queries.extend(samples.positions.iter().map(|&[x, y]| [x, y, z, kind]));
                             ranges.push((i, samples, start..queries.len()));
                         }
                     }
@@ -2259,8 +2273,12 @@ impl Viewer {
                 .copied()
                 .unwrap_or_else(|| view.screen(rect, world));
             if rect.contains(position) {
-                let elevation = point.elevation_label();
-                Self::paint_marker_label(
+                let mut elevation = point.elevation_label();
+                if let Some(label) = point.lake_label.as_deref() {
+                    elevation.push('\n');
+                    elevation.push_str(label);
+                }
+                if Self::paint_marker_label(
                     painter,
                     rect,
                     position,
@@ -2281,9 +2299,12 @@ impl Viewer {
                         elevation,
                         point.id
                     ),
-                    true,
+                    Some(ui),
                     None,
-                );
+                ) {
+                    self.marker_popup = false;
+                    return true;
+                }
             }
         }
         if let Some(mark) = hovered.filter(|m| !self.marker_popup || Some(m.index) != self.selected)
@@ -2306,7 +2327,7 @@ impl Viewer {
                         },
                     )
                 },
-                false,
+                None,
                 None,
             );
         }
@@ -2339,13 +2360,14 @@ impl Viewer {
         rect: Rect,
         position: Pos2,
         text: String,
-        popup: bool,
-        pin_controls: Option<(&egui::Ui, [f64; 2])>,
+        popup_ui: Option<&egui::Ui>,
+        coordinates: Option<[f64; 2]>,
     ) -> bool {
         const CLOSE_WIDTH: f32 = 24.;
         const COPY_WIDTH: f32 = 46.;
-        let controls_width = if pin_controls.is_some() {
-            CLOSE_WIDTH + COPY_WIDTH
+        let popup = popup_ui.is_some();
+        let controls_width = if popup {
+            CLOSE_WIDTH + if coordinates.is_some() { COPY_WIDTH } else { 0. }
         } else {
             0.
         };
@@ -2367,7 +2389,7 @@ impl Viewer {
             y.max(rect.top() + 5.),
         );
         let card = Rect::from_min_size(box_pos, size).expand(4.);
-        let controls = if let Some((ui, [latitude, longitude])) = pin_controls {
+        let controls = if let Some(ui) = popup_ui {
             let button = |left, right, id, hint| {
                 let rect = Rect::from_min_max(
                     egui::pos2(left, card.top()),
@@ -2382,20 +2404,23 @@ impl Viewer {
                 response
             };
             let split = card.right() - CLOSE_WIDTH;
-            let close = button(split, card.right(), "map-pin-close", "座標を閉じる");
+            let (id, hint) = if coordinates.is_some() {
+                ("map-pin-close", "座標を閉じる")
+            } else {
+                ("map-point-close", "吹き出しを閉じる")
+            };
+            let close = button(split, card.right(), id, hint);
             if close.clicked() {
                 return true;
             }
-            let copy = button(
-                split - COPY_WIDTH,
-                split,
-                "map-pin-copy",
-                "緯度・経度をコピー",
-            );
-            if copy.clicked() {
-                ui.ctx().copy_text(format!("{latitude:.6}, {longitude:.6}"));
-            }
-            Some([(copy, "コピー", 12.), (close, "×", 16.)])
+            let copy = coordinates.map(|[latitude, longitude]| {
+                let copy = button(split - COPY_WIDTH, split, "map-pin-copy", "緯度・経度をコピー");
+                if copy.clicked() {
+                    ui.ctx().copy_text(format!("{latitude:.6}, {longitude:.6}"));
+                }
+                (copy, "コピー", 12.)
+            });
+            Some([copy, Some((close, "×", 16.))])
         } else {
             None
         };
@@ -2408,7 +2433,7 @@ impl Viewer {
         );
         painter.galley(box_pos, label, appearance::INK);
         if let Some(controls) = controls {
-            for (response, text, font_size) in controls {
+            for (response, text, font_size) in controls.into_iter().flatten() {
                 let color = if response.hovered() || response.has_focus() {
                     appearance::ACCENT
                 } else {
@@ -3067,7 +3092,7 @@ impl eframe::App for Viewer {
                         if let Some(index) = self.selected.filter(|i| Some(*i) != observer.point_index) {
                             let point = points.point(index);
                             ui.label(format!("注目　{}", point.name));
-                            if let Some([yaw, _]) = observer.target_angles(point) {
+                            if let Some([yaw, _]) = observer.target_angles(point, self.show_terrain && self.terrain.is_some()) {
                                 let bearing = (-yaw).to_degrees().round().rem_euclid(360.);
                                 let km = point_detail::coordinate_distance_km(
                                     coords, [point.latitude, point.longitude],
@@ -3712,7 +3737,7 @@ impl eframe::App for Viewer {
                 };
                 // 保存時は拡大範囲の外も含めて元写真全体の山名を配置する。
                 let marker_picked = self.paint_markers(
-                    &painter, image_rect, marker_pointer.filter(|_| !photo_picked),
+                    ui, &painter, image_rect, marker_pointer.filter(|_| !photo_picked),
                     click_position.is_some() && !photo_picked,
                 );
                 self.photo_export.finish_frame(ctx, rect);
@@ -3759,8 +3784,8 @@ impl eframe::App for Viewer {
                                 || coordinate_label(coordinates),
                                 |h| format!("{}　標高 {h:.1} m", coordinate_label(coordinates)),
                             ),
-                            true,
-                            Some((ui, coordinates)),
+                            Some(ui),
+                            Some(coordinates),
                         ) {
                             self.select_map_pin(ctx, None);
                         } else {
@@ -4310,12 +4335,16 @@ impl Observer {
         ctx.request_repaint();
     }
 
-    fn target_angles(&self, point: &points::Point) -> Option<[f64; 2]> {
+    fn target_angles(&self, point: &points::Point, terrain: bool) -> Option<[f64; 2]> {
         yamamuki_terrain_view::observer_target_angles(
             self.world,
             self.height(),
             points::project(point.latitude, point.longitude),
-            point_list::list_elevation(point).unwrap_or(0.),
+            if point.label_samples.is_some() {
+                shape_elevation(point.elevation_m.unwrap_or(0.), terrain)
+            } else {
+                point_list::list_elevation(point).unwrap_or(0.)
+            },
         )
     }
 
@@ -4437,7 +4466,7 @@ mod tests {
                         viewer.terrain_base(ui, Some(&state), rect, true);
                         material = start.elapsed().as_secs_f64() * 1000.;
                         let start = std::time::Instant::now();
-                        viewer.paint_markers(ui.painter(), rect, None, false);
+                        viewer.paint_markers(ui, ui.painter(), rect, None, false);
                         markers = start.elapsed().as_secs_f64() * 1000.;
                     });
                 },
@@ -4626,6 +4655,14 @@ mod tests {
             assert!(!output.shapes.iter().any(|shape|
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)),
                 "{label} が地表タブに残っている");
+        }
+    }
+
+    #[test]
+    fn water_shapes_follow_the_flat_map_without_terrain() {
+        for elevation in [1435., 1454.] {
+            assert_eq!(shape_elevation(elevation, false), 0.);
+            assert_eq!(shape_elevation(elevation, true), elevation);
         }
     }
 
@@ -5433,6 +5470,74 @@ mod tests {
     }
 
     #[test]
+    fn lake_popup_closes_without_moving_or_deselecting() {
+        use eframe::App as _;
+
+        let ctx = egui::Context::default();
+        let client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let mut viewer = Viewer::new(&ctx, client, None);
+        viewer.show_online_map = false;
+        let mut app_frame = eframe::Frame::_new_kittest();
+        let points = Points::read(r#"[
+            {"id":"lake","type":"lake","name":"菅平湖","latitude":36.2,"longitude":138.3,
+             "areaM2":123453,"boundingBoxWidthM":774.4,"boundingBoxDepthM":326.3}
+        ]"#.as_bytes()).unwrap();
+        viewer.list.reset(&points);
+        viewer.points = Some(points);
+        viewer.view.center = points::project(36.2, 138.3);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = 0.;
+        let mut frame = |viewer: &mut Viewer, events| {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| viewer.update(ctx, &mut app_frame),
+            )
+        };
+        for _ in 0..3 {
+            frame(&mut viewer, vec![]);
+        }
+        let center = viewer.view.center;
+        let pos = viewer.mark_view.unwrap().1.center();
+        let mut click = |viewer: &mut Viewer, pos| {
+            frame(viewer, vec![egui::Event::PointerMoved(pos)]);
+            frame(viewer, vec![button(pos, true)]);
+            frame(viewer, vec![button(pos, false)]);
+            // 選択後に地点詳細の表示で変わる地図の大きさを反映する。
+            frame(viewer, vec![]);
+            frame(viewer, vec![])
+        };
+        let output = click(&mut viewer, pos);
+        assert!(viewer.marker_popup);
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.text().contains("湖面積 123,453 m²　幅 774.4 m　奥行き 326.3 m"))
+        }));
+        let close = ctx.read_response(egui::Id::new("map-point-close")).unwrap();
+        click(&mut viewer, close.interact_rect.center());
+        assert!(!viewer.marker_popup);
+        assert_eq!(viewer.selected, Some(0));
+        assert_eq!(viewer.view.center, center);
+        assert!(viewer.map_pin.is_none());
+        let pos = viewer.mark_view.unwrap().1.center();
+        click(&mut viewer, pos);
+        assert!(viewer.marker_popup);
+    }
+
+    #[test]
     fn map_coordinates_can_be_copied_and_cleared_without_a_points_file() {
         use eframe::App as _;
 
@@ -5547,8 +5652,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let painter = ctx.layer_painter(egui::LayerId::background());
-                    viewer.paint_markers(&painter, rect, None, false);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        viewer.paint_markers(ui, ui.painter(), rect, None, false);
+                    });
                 },
             );
             delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;

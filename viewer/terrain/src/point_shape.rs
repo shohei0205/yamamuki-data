@@ -113,6 +113,90 @@ impl PointShape {
     }
 }
 
+// 湖ごとに、同じ緯度帯を通る辺だけを調べる。座標は地形と同じ地図中心からの差。
+pub(crate) fn lake_edges(layers: &[ShapeLayer], center: XY) -> Vec<[f32; 4]> {
+    let mut data = vec![[0.; 4]];
+    let xy = |p: XY| {
+        [
+            (p[0] * WORLD - center[0]) as f32,
+            (p[1] * WORLD - center[1]) as f32,
+        ]
+    };
+    let mut lakes = Vec::new();
+    for layer in layers {
+        if layer.shape.fill.is_empty() {
+            continue;
+        }
+        let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for &(a, _) in &layer.shape.lines {
+            let [x, y] = xy(a);
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x);
+            bounds[3] = bounds[3].max(y);
+        }
+        if bounds[3] > bounds[1] && bounds[2] > bounds[0] {
+            lakes.push((bounds, layer));
+        }
+    }
+    if !lakes.is_empty() {
+        write_lakes(&mut lakes, &xy, &mut data);
+    }
+    data[0][0] = data.len() as f32;
+    data
+}
+
+// 湖を範囲の長辺方向で二分する。親の直後に子を並べ、範囲外なら子孫をまとめて飛ばす。
+fn write_lakes(
+    lakes: &mut [([f32; 4], &ShapeLayer)],
+    xy: &impl Fn(XY) -> [f32; 2],
+    data: &mut Vec<[f32; 4]>,
+) {
+    let (mut bounds, layer) = lakes[0];
+    if lakes.len() > 1 {
+        for &(b, _) in &lakes[1..] {
+            for i in 0..2 {
+                bounds[i] = bounds[i].min(b[i]);
+                bounds[i + 2] = bounds[i + 2].max(b[i + 2]);
+            }
+        }
+        let axis = usize::from(bounds[3] - bounds[1] > bounds[2] - bounds[0]);
+        let mid = lakes.len() / 2;
+        let key = |b: [f32; 4]| b[axis] + b[axis + 2];
+        lakes.select_nth_unstable_by(mid, |a, b| key(a.0).total_cmp(&key(b.0)));
+        let start = data.len();
+        data.push(bounds);
+        data.push([0.; 4]);
+        let (left, right) = lakes.split_at_mut(mid);
+        write_lakes(left, xy, data);
+        write_lakes(right, xy, data);
+        data[start + 1][2] = data.len() as f32;
+        return;
+    }
+    let n = (layer.shape.lines.len() / 8).clamp(1, 64);
+    let bin =
+        |y: f32| (((y - bounds[1]) / (bounds[3] - bounds[1]) * n as f32) as usize).min(n - 1);
+    let mut bands = vec![Vec::new(); n];
+    for &(a, b) in &layer.shape.lines {
+        let [x, y] = xy(a);
+        let [u, v] = xy(b);
+        if y != v {
+            for band in &mut bands[bin(y.min(v))..=bin(y.max(v))] {
+                band.push([x, y, u, v]);
+            }
+        }
+    }
+    let start = data.len();
+    data.push(bounds);
+    data.push([layer.elevation as f32, n as f32, 0., 0.]);
+    data.resize(start + 2 + n, [0.; 4]);
+    for (i, edges) in bands.into_iter().enumerate() {
+        data[start + 2 + i] = [data.len() as f32, edges.len() as f32, 0., 0.];
+        data.extend(edges);
+    }
+    data[start + 1][2] = data.len() as f32;
+}
+
 impl ShapeLayer {
     pub(crate) fn instances(&self, center: XY, out: &mut Vec<[f32; 12]>) {
         // 地図中心を引いてから単精度に変換し、拡大時の桁落ちを防ぐ。
@@ -135,6 +219,11 @@ impl ShapeLayer {
         for &(a, b) in &self.shape.lines {
             let [ax, ay] = xy(a);
             let [bx, by] = xy(b);
+            // 堤頂線だけだと、地形に堤体が含まれない場所で宙に浮く。
+            // 下端を標高 0 m に置き、地表より下は深度テストで隠す。
+            if kind == 2. && z > 0. {
+                out.push([ax, ay, bx, by, 0., 0., 0., 0., z, 3., focus, 0.]);
+            }
             out.push([ax, ay, bx, by, 0., 0., 0., 0., z, kind, focus, 0.]);
         }
     }
@@ -143,6 +232,43 @@ impl ShapeLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lake_index_skips_distant_groups() {
+        let layers: Vec<_> = (0..128).rev().map(|i| {
+            let x = i as f64 * STEP;
+            let [a, b, c] = [[x, 0.], [x + STEP / 2., 0.], [x, STEP]];
+            ShapeLayer {
+                shape: Arc::new(PointShape::new(&[(a, b), (b, c), (c, a)], true).unwrap()),
+                elevation: i as f64,
+                selected: false,
+            }
+        }).collect();
+        let data = lake_edges(&layers, [0., 0.]);
+        for k in 0..128 {
+            let x = k as f32 * 1000. + 125.;
+            let mut i = 1;
+            let mut visited = 0;
+            let mut hits = Vec::new();
+            while i < data.len() {
+                visited += 1;
+                let bounds = data[i];
+                let info = data[i + 1];
+                let next = info[2] as usize;
+                assert!(next > i && next <= data.len());
+                if x >= bounds[0] && x < bounds[2] {
+                    if info[1] == 0. {
+                        i += 2;
+                        continue;
+                    }
+                    hits.push(info[0] as usize);
+                }
+                i = next;
+            }
+            assert_eq!(hits, [k]);
+            assert!(visited <= 15);
+        }
+    }
+
     #[test]
     fn lake_keeps_hole_and_follows_curvature() {
         let mut edges = Vec::new();

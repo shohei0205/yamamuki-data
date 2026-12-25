@@ -1259,7 +1259,9 @@ mod tests {
                     assert_eq!(rect.center(), bounds.center());
                     assert_eq!(rect.size(), egui::vec2(800., 400.));
                     overlay.paint(&painter, rect);
-                    viewer.paint_markers(&painter, rect, None, false);
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        viewer.paint_markers(ui, &painter, rect, None, false);
+                    });
                 },
             );
             assert!(

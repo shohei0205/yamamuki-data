@@ -124,6 +124,9 @@ impl Detail {
                             point.longitude,
                             point.elevation_label()
                         ));
+                        if let Some(label) = point.lake_label.as_deref() {
+                            ui.label(label);
+                        }
                         if let Some(b) = point.landmark() {
                             ui.label(format!(
                                 "円錐台の直径　下側 {} m　上側 {} m",

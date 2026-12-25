@@ -430,7 +430,7 @@ struct SharedPipelines {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
-    shape_pipelines: [wgpu::RenderPipeline; 2],
+    shape_pipelines: [wgpu::RenderPipeline; 3],
     indices: Arc<std::collections::HashMap<u32, wgpu::Buffer>>,
     direct_renderer: Arc<crate::direct_material::Renderer>,
     point_renderer: Arc<crate::point_visibility::LazyRenderer>,
@@ -476,7 +476,7 @@ pub struct Renderer {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
-    shape_pipelines: [wgpu::RenderPipeline; 2],
+    shape_pipelines: [wgpu::RenderPipeline; 3],
     pub(crate) frozen_layout: Option<LayoutSnapshot>,
 }
 fn storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1083,6 +1083,19 @@ impl Renderer {
                             &bind_layout,
                             &landcover.layout,
                             &previous_mesh_layout,
+                            &d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                                label: Some("湖面標高"),
+                                entries: &[wgpu::BindGroupLayoutEntry {
+                                    binding: 0,
+                                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                    ty: wgpu::BindingType::Texture {
+                                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                        multisampled: false,
+                                    },
+                                    count: None,
+                                }],
+                            }),
                         ],
                         push_constant_ranges: &[],
                     });
@@ -1219,6 +1232,11 @@ impl Renderer {
                     }];
                     shape.vertex.entry_point = Some("shape_vs");
                     shape.vertex.buffers = &shape_buffers;
+                    let mut lake = shape.clone();
+                    lake.label = Some("地形の湖面");
+                    lake.vertex.entry_point = Some("lake_vs");
+                    lake.fragment.as_mut().unwrap().entry_point = Some("lake_fs");
+                    let lake_pipeline = d.create_render_pipeline(&lake);
                     let mut shape_targets = descriptor.fragment.as_ref().unwrap().targets[..1].to_vec();
                     shape_targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
                     let fragment = shape.fragment.as_mut().unwrap();
@@ -1228,7 +1246,7 @@ impl Renderer {
                     let visible = d.create_render_pipeline(&shape);
                     shape.depth_stencil.as_mut().unwrap().depth_compare = wgpu::CompareFunction::Less;
                     shape.fragment.as_mut().unwrap().entry_point = Some("hidden_shape_fs");
-                    let shape_pipelines = [visible, d.create_render_pipeline(&shape)];
+                    let shape_pipelines = [visible, d.create_render_pipeline(&shape), lake_pipeline];
                     let fallback = pipeline.clone();
                     let control_fallback = control.clone();
                     descriptor.vertex.entry_point = Some("globe_vs");
@@ -2299,7 +2317,7 @@ struct Frame {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
-    shape_pipelines: [wgpu::RenderPipeline; 2],
+    shape_pipelines: [wgpu::RenderPipeline; 3],
     frozen_layout: Option<LayoutSnapshot>,
 }
 impl CallbackTrait for Frame {
@@ -3464,6 +3482,54 @@ impl CallbackTrait for Frame {
             pass.set_bind_group(2, &cache.previous_mesh.write, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
+        let mut quads = Vec::new();
+        for layer in self.point_shapes.iter().filter(|s| !s.selected) {
+            layer.instances(camera.center, &mut quads);
+        }
+        let focused = quads.len() as u32;
+        for layer in self.point_shapes.iter().filter(|s| s.selected) {
+            layer.instances(camera.center, &mut quads);
+        }
+        let shape_buffer = (!quads.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("湖面・輪郭・堤頂線"),
+            contents: bytemuck::cast_slice(&quads),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+        let flat = all.len() == 1 && all[0].key == (0, 0, 0);
+        let layers = if flat { &[][..] } else { &self.point_shapes[..] };
+        let mut edges = crate::point_shape::lake_edges(layers, camera.center);
+        // テクスチャの添字は単精度で正確に表せる範囲に限る。
+        let limit = device.limits().max_texture_dimension_2d.min(4096) as usize;
+        if edges.len() > limit * limit {
+            edges = vec![[1., 0., 0., 0.]];
+        }
+        let has_lakes = edges.len() > 1;
+        let width = edges.len().min(limit);
+        let height = edges.len().div_ceil(width);
+        edges.resize(width * height, [0.; 4]);
+        let lake_texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("湖の輪郭と水面標高"),
+                size: wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&edges),
+        );
+        let lakes = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("地形に反映する湖面"),
+            layout: &self.pipeline.get_bind_group_layout(3),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&lake_texture.create_view(&Default::default())),
+            }],
+        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("全国地形"),
             color_attachments: &[
@@ -3503,10 +3569,17 @@ impl CallbackTrait for Frame {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.landcover_group, &[]);
         pass.set_bind_group(2, &cache.previous_mesh.read, &[]);
+        pass.set_bind_group(3, &lakes, &[]);
         if camera.globe && !cache.bindings.is_empty() {
             pass.set_pipeline(&self.globe_pipeline);
             pass.set_bind_group(0, &cache.bindings[0], &[]);
             pass.draw(0..3, 0..1);
+        }
+        if has_lakes && let (Some(buffer), Some(binding)) = (&shape_buffer, cache.bindings.first()) {
+            pass.set_pipeline(&self.shape_pipelines[2]);
+            pass.set_bind_group(0, binding, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..6, 0..quads.len() as u32);
         }
         for (i, plan) in cache.plans.iter().enumerate() {
             if !self.tin && self.wire < 3 && plan.patches.is_empty() {
@@ -3570,19 +3643,6 @@ impl CallbackTrait for Frame {
         // 地図を貼り終えた後に湖面・堤頂線と建物を描く。
         // 地点の遮蔽判定と地表のクリックに使う位置テクスチャは変更しない。
         if (!self.landmarks.is_empty() || !self.point_shapes.is_empty()) && !cache.bindings.is_empty() {
-            let mut quads = Vec::new();
-            for layer in self.point_shapes.iter().filter(|s| !s.selected) {
-                layer.instances(camera.center, &mut quads);
-            }
-            let focused = quads.len() as u32;
-            for layer in self.point_shapes.iter().filter(|s| s.selected) {
-                layer.instances(camera.center, &mut quads);
-            }
-            let shape_buffer = (!quads.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("湖面・輪郭・堤頂線"),
-                contents: bytemuck::cast_slice(&quads),
-                usage: wgpu::BufferUsages::VERTEX,
-            }));
             let instances: Vec<_> = self.landmarks.iter().map(|b| {
                 let latitude = (std::f64::consts::PI * (1. - 2. * b.world[1])).sinh().atan();
                 let scale = 0.5 / latitude.cos();
@@ -3619,6 +3679,7 @@ impl CallbackTrait for Frame {
             pass.set_bind_group(0, &cache.bindings[0], &[]);
             pass.set_bind_group(1, &self.landcover_group, &[]);
             pass.set_bind_group(2, &cache.previous_mesh.read, &[]);
+            pass.set_bind_group(3, &lakes, &[]);
             if let Some(buffer) = shape_buffer {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 let count = quads.len() as u32;
@@ -5095,6 +5156,8 @@ mod upload_roundtrip_tests {
     fn terrain_depth_preserves_sky_and_hides_the_view_through_terrain() -> anyhow::Result<()> {
         check_terrain_depth(false, [
             (false, None, true, 0., 50, 5),
+            (true, Some(1600.), false, 1.5, 50, 5),
+            (true, Some(1550.), false, 1.5, 50, 5),
             // 球面の霞は、塔と視点が同じ詳細タイル内にある状態で比較する。
             (true, Some(1502.), true, 0., 50, 5),
             (true, None, true, 0.6, 50, 5),
@@ -5249,6 +5312,42 @@ mod upload_roundtrip_tests {
             {
                 renderer.focused_landmark = focus.then_some(0);
                 renderer.point_shapes.clear();
+                let flat_lake = camera_height == Some(1550.);
+                if flat_lake {
+                    let [x, y, _] = camera.eye();
+                    let pos = |dx: f64, dy: f64| [
+                        (x + dx / camera.scale()) / WORLD,
+                        (y + dy / camera.scale()) / WORLD,
+                    ];
+                    let [a, b, c, d] = [pos(-200., -200.), pos(200., -200.),
+                        pos(200., 200.), pos(-200., 200.)];
+                    // 上の検査画素は小島、下の検査画素は水面に入る。
+                    let [e, f, g, h] = [pos(-8., -18.), pos(8., -18.), pos(8., -3.), pos(-8., -3.)];
+                    let edges = [(a, b), (b, c), (c, d), (d, a), (e, f), (f, g), (g, h), (h, e)];
+                    renderer.point_shapes.push(crate::ShapeLayer {
+                        shape: std::sync::Arc::new(crate::PointShape::new(&edges, true)?),
+                        selected: false,
+                        elevation: 1480.,
+                    });
+                }
+                let shore = camera_height == Some(1600.);
+                if shore {
+                    // 標高 1500 m の平面の下に、4 m 差と 20 m 差の湖面を並べる。
+                    let pos = |dx: f64, dy: f64| [
+                        (camera.center[0] + dx / camera.scale()) / WORLD,
+                        (camera.center[1] + dy / camera.scale()) / WORLD,
+                    ];
+                    for (left, right, elevation) in [(5., 16., 1496.), (24., 35., 1480.)] {
+                        let [a, b, c, d] = [pos(left, -60.), pos(right, -60.),
+                            pos(right, 60.), pos(left, 60.)];
+                        let edges = [(a, b), (b, c), (c, d), (d, a)];
+                        renderer.point_shapes.push(crate::ShapeLayer {
+                            shape: std::sync::Arc::new(crate::PointShape::new(&edges, true)?),
+                            selected: false,
+                            elevation,
+                        });
+                    }
+                }
                 if focus {
                     // 塔の右側に堤頂線と、地形の裏に隠れた湖を置く。
                     let pos = |dx: f64, dy: f64| [
@@ -5326,7 +5425,7 @@ mod upload_roundtrip_tests {
                 );
                 let buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
-                    size: 1024,
+                    size: 1280,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -5372,8 +5471,8 @@ mod upload_roundtrip_tests {
                         depth_or_array_layers: 1,
                     },
                 );
-                if !renderer.landmarks.is_empty() {
-                    for (y, offset) in [(16, 512), (48, 768)] {
+                if shore || !renderer.landmarks.is_empty() {
+                    for (y, offset) in [(16, 512), (48, 768), (24, 1024)] {
                         encoder.copy_texture_to_buffer(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &renderer.color,
@@ -5412,6 +5511,10 @@ mod upload_roundtrip_tests {
                 }
                 let range = buffer.slice(..).get_mapped_range();
                 let pixel = bytemuck::cast_slice::<u8, f32>(&range);
+                if shore {
+                    assert!(range[546] > range[514], "湖面がわずかな地形の隆起で隠れた");
+                    assert_eq!(&range[512..515], &range[576..579], "湖面が地形を透過した");
+                }
                 if !renderer.landmarks.is_empty() {
                     let tower = |rgb: &[u8]| rgb[0] > rgb[1] && u16::from(rgb[1]) > 2 * u16::from(rgb[2]);
                     if haze_case {
@@ -5428,6 +5531,8 @@ mod upload_roundtrip_tests {
                         assert!(range[514] > clear_blue.unwrap(), "塔に霞がかかっていない");
                     }
                     if focus {
+                        let wall = &range[1056..1059];
+                        assert!(wall[0] > wall[2], "堤頂線の下に壁がない {wall:?}");
                         let dam = &range[544..547];
                         assert!(dam[0] > dam[1] && dam[1] > dam[2], "堤頂線がない {dam:?}");
                         assert_ne!(&range[800..803], terrain_color.as_slice(), "地形裏の湖面が見えない");
@@ -5444,7 +5549,12 @@ mod upload_roundtrip_tests {
                     }
                 }
                 if let Some(height) = camera_height {
-                    if height < 1500. && (!observer || pitch < 0.) {
+                    if flat_lake {
+                        assert!((pixel[3] - 11500.).abs() < 0.1,
+                            "島の高さが変わった (TIN={tin}): {}", pixel[3] - 10000.);
+                        assert!((pixel[67] - 11480.).abs() < 0.1,
+                            "描画地形が湖面標高にならない (TIN={tin}): {}", pixel[67] - 10000.);
+                    } else if height < 1500. && (!observer || pitch < 0.) {
                         assert_eq!(
                             &pixel[64..68], &[0.; 4],
                             "地形の裏側に地図を貼っている (TIN={tin}, 景色モード={observer}, 傾き={pitch})"
