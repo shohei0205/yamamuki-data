@@ -33,7 +33,8 @@ LICENSES/          Release に添付するライセンスの本文
 
 ## データの配布
 
-- [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)（データの種類・公開状態で絞り込み）
+- [データセットごとの最新の正式版](https://shohei0205.github.io/yamamuki-data/releases/?group=latest)
+- [リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/)（種類・公開状態・名前やタグで絞り込み。絞り込み条件は URL に残る）
 - [正式版の Release 一覧](https://github.com/shohei0205/yamamuki-data/releases?q=draft%3Afalse+prerelease%3Afalse)
 - [下書き Release の一覧](https://github.com/shohei0205/yamamuki-data/releases?q=draft%3Atrue)（リポジトリへの書き込み権限が必要）
 
@@ -181,6 +182,9 @@ python -m pip install -r points/requirements-geometry.txt
 
 # データ種別共通の手動公開入口のテスト
 python -m unittest discover -s release_tools/tests -v
+
+# リリース一覧の表示と URL の復元（手元で Node.js、Playwright、Chromium を使う）
+node --test release_tools/tests/releases.test.cjs
 ```
 
 CI の「共通：文字形式の確認」はすべての PR で文字コード・改行を確認する。「共通：データ処理のテスト」（`.github/workflows/test.yml`）は push・PR・手動実行時に、共通の公開処理・地点の共通ビューア・データビューワ（Windows）・OSM 山頂・国土地理院山頂・地表SQLiteの公開手順・地形の形式とRust生成器を別のジョブで確認する。
