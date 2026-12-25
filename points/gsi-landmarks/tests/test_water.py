@@ -23,6 +23,23 @@ release = import_module("points.gsi-landmarks.scripts.release")
 
 
 class WaterTests(unittest.TestCase):
+    def test_display_omits_small_islands_and_preserves_large_island(self):
+        x, y = (v * gen.SIDE for v in gen.tile_xy(140, 36))
+        center = shp.Point(x, y)
+        water = center.buffer(6000, quad_segs=200)
+        large = shp.Point(x + 3000, y).buffer(600)
+        small = [shp.Point(x - 2000, y + i * 300).buffer(50) for i in range(-10, 11)]
+        lake = water.difference(shp.union_all([large, *small]))
+        display = gen.display_lake(lake, shp.transform(center, gen.lonlat).coords[0])
+        self.assertTrue(display.is_valid)
+        self.assertEqual(len(display.interiors), 1)
+        self.assertFalse(display.contains(shp.transform(large.centroid, gen.lonlat)))
+        self.assertTrue(all(display.contains(shp.transform(s.centroid, gen.lonlat)) for s in small))
+        self.assertLess(shp.get_num_coordinates(display), shp.get_num_coordinates(lake) / 10)
+        reference = shp.transform(water.difference(large), gen.lonlat)
+        self.assertLessEqual(abs(display.area / reference.area - 1), 0.01)
+        self.assertLessEqual(reference.symmetric_difference(display).area / reference.area, 0.05)
+
     def test_lake_with_island_and_river(self):
         water = shp.box(250, 250, 3000, 3500).difference(shp.box(800, 800, 1600, 1600))
         water = water.union(shp.box(3000, 1400, 4096, 1700))

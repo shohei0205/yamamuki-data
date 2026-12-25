@@ -182,13 +182,36 @@ def dam_line(dams, label, lake, max_turn=53):
     return max(lines, key=lambda line: line.length)
 
 
+def display_lake(geometry, center):
+    # 小島の省略は表示用だけに適用し、湖面標高や代表点の計算には使わない。
+    latitude = math.radians(center[1])
+    meters = 2 * math.pi * 6378137 * math.cos(latitude) / WORLD
+    islands = [ring for ring in geometry.interiors
+               if shp.Polygon(ring).area * meters**2 >= 50_000]
+    lake = shp.Polygon(geometry.exterior, islands)
+    reference = shp.transform(lake, lonlat)
+    # ズーム 14 のタイル座標。日本付近で最大約 200 m から試す。
+    for tolerance in (400, 300, 220, 160, 120, 90, 70, 50, 35, 24, 16, 12, 0):
+        outline = shp.transform(lake.simplify(tolerance, preserve_topology=True), lonlat)
+        for digits in (4, 5, 7):
+            candidate = shp.transform(outline, lambda xy: xy.round(digits))
+            if (candidate.is_valid and candidate.contains(shp.Point(center))
+                    and len(candidate.interiors) == len(islands)
+                    and abs(candidate.area - reference.area) <= reference.area * 0.01
+                    and reference.symmetric_difference(candidate).area <= reference.area * 0.05):
+                return shp.orient_polygons(shp.remove_repeated_points(candidate))
+    return None
+
+
 def point(key, name, kind, elevation, geometry):
     geom = shp.transform(geometry.simplify(12 if kind == "lake" else 5), lonlat)
     if geom.is_empty or not geom.is_valid or not geom.is_simple:
         raise ValueError(f"{name} の形状が不正です")
     if kind == "lake":
         geom = shp.orient_polygons(geom)
+        # 代表点は従来の精度で求め、表示用の簡略化で位置が動かないようにする。
         center = shp.maximum_inscribed_circle(geom, tolerance=0.0001).coords[0]
+        geom = display_lake(geometry, center) or geom
     else:
         center = geom.interpolate(0.5, normalized=True).coords[0]
     return {
