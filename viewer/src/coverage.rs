@@ -294,7 +294,7 @@ mod tests {
         compressed.write_all(&body).unwrap();
         for input in [body, compressed.finish().unwrap()] {
             let points = Points::read(input.as_slice()).unwrap();
-            assert_eq!(points.info.coverage.bounds(), expected);
+            assert_eq!(points.files[0].info.coverage.bounds(), expected);
         }
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("points.sqlite3");
@@ -311,7 +311,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            Points::open(&path).unwrap().info.coverage.bounds(),
+            Points::open(&path).unwrap().files[0].info.coverage.bounds(),
             expected
         );
     }

@@ -137,6 +137,9 @@ impl Detail {
                             }
                             ui.label(format!("{label}　{value}"));
                         }
+                        if points.files.len() > 1 {
+                            ui.label(format!("地点ファイル　{}", points.file(index).path.display()));
+                        }
                         ui.label(format!("ID　{}", point.id));
                         if let Some(osm) = point.osm_id.as_ref().and_then(|value| value.as_u64()) {
                             ui.hyperlink_to(
@@ -152,7 +155,9 @@ impl Detail {
                                 for id in ids {
                                     if ui.link(id).clicked() {
                                         if let Some(target) =
-                                            (0..points.len()).find(|&i| points.point(i).id == *id)
+                                            (0..points.len())
+                                                .filter(|&i| points.point(i).id == *id)
+                                                .min_by_key(|&i| points.file(i).path != points.file(index).path)
                                         {
                                             action = Some(Action::Select(target));
                                         } else if let Some(osm) = id

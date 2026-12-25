@@ -44,6 +44,13 @@ pub struct PointList {
 impl PointList {
     pub fn reset(&mut self, points: &Points) {
         *self = Self::default();
+        self.update_files(points);
+    }
+
+    pub fn update_files(&mut self, points: &Points) {
+        self.locations = None;
+        self.reveal = None;
+        self.provenance_counts = Default::default();
         let mut counts = BTreeMap::new();
         for index in 0..points.len() {
             let point = points.point(index);
@@ -58,6 +65,10 @@ impl PointList {
             for tag in point.tags.as_deref().unwrap_or_default() {
                 *counts.entry(tag.clone()).or_insert(0) += 1;
             }
+        }
+        self.tags.retain(|tag| counts.contains_key(tag));
+        for (filter, counts) in self.provenance_filters.iter_mut().zip(&self.provenance_counts) {
+            filter.retain(|code| counts.contains_key(code));
         }
         self.tag_counts = counts.into_iter().collect();
         self.rebuild(points);

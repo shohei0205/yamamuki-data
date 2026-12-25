@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const INDEX_DEPTH: u32 = 20;
@@ -170,6 +170,7 @@ fn morton([x, y]: [f64; 2]) -> u64 {
 }
 
 struct Entry {
+    file: usize,
     source_index: usize,
     key: u64,
     world: [f64; 2],
@@ -201,8 +202,15 @@ pub struct FileInfo {
     pub coverage: crate::coverage::Coverage,
 }
 
-pub struct Points {
+pub struct PointFile {
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub count: usize,
     pub info: FileInfo,
+}
+
+pub struct Points {
+    pub files: Vec<PointFile>,
     entries: Vec<Entry>,
     pub landmark_indices: Vec<usize>,
     pub bounds: [[f64; 2]; 2],
@@ -217,7 +225,8 @@ impl Points {
         let size_bytes = file.metadata().ok().map(|metadata| metadata.len());
         let mut points =
             Self::read(file).with_context(|| format!("地点ファイル {}", path.display()))?;
-        points.info.size_bytes = size_bytes;
+        points.files[0].path = path.to_owned();
+        points.files[0].info.size_bytes = size_bytes;
         Ok(points)
     }
 
@@ -246,7 +255,7 @@ impl Points {
             entries.push(point);
         }
         let metadata_json = Some(serde_json::to_string_pretty(&dataset.metadata)?);
-        Ok(Some(Self::from_points(
+        let mut points = Self::from_points(
             entries,
             FileInfo {
                 format: "SQLite コンテナ版1",
@@ -255,7 +264,9 @@ impl Points {
                 dataset: Some(dataset),
                 metadata_json,
             },
-        )?))
+        )?;
+        points.files[0].path = path.to_owned();
+        Ok(Some(points))
     }
 
     pub(crate) fn read(input: impl Read) -> Result<Self> {
@@ -347,31 +358,90 @@ impl Points {
 
     fn from_points(points: Vec<Point>, info: FileInfo) -> Result<Self> {
         ensure!(!points.is_empty(), "地点がありません");
-        let mut bounds = [[1., 1.], [0., 0.]];
         let mut entries = Vec::with_capacity(points.len());
         for (source_index, point) in points.into_iter().enumerate() {
             let world = project(point.latitude, point.longitude);
-            for (axis, value) in world.into_iter().enumerate() {
-                bounds[0][axis] = f64::min(bounds[0][axis], value);
-                bounds[1][axis] = f64::max(bounds[1][axis], value);
-            }
             entries.push(Entry {
+                file: 0,
                 source_index,
                 key: morton(world),
                 world,
                 point,
             });
         }
-        entries.sort_unstable_by_key(|entry| entry.key);
-        let landmark_indices = entries.iter().enumerate()
-            .filter_map(|(index, entry)| entry.point.landmark().map(|_| index))
-            .collect();
-        Ok(Self {
-            landmark_indices,
+        let mut result = Self {
+            files: vec![PointFile {
+                path: PathBuf::new(),
+                enabled: true,
+                count: entries.len(),
+                info,
+            }],
+            landmark_indices: Vec::new(),
             entries,
-            bounds,
-            info,
-        })
+            bounds: Default::default(),
+        };
+        result.reindex();
+        Ok(result)
+    }
+
+    pub fn file(&self, index: usize) -> &PointFile {
+        &self.files[self.entries[index].file]
+    }
+
+    pub fn contains_path(&self, path: &Path) -> bool {
+        let canonical = path.canonicalize().ok();
+        self.files.iter().any(|file| file.path == path
+            || canonical.as_ref().is_some_and(|p| file.path.canonicalize().ok().as_ref() == Some(p)))
+    }
+
+    // 地図の検索順とファイル内の順番を分け、ID が重なる地点も別々に扱う。
+    pub fn append(&mut self, mut other: Self) {
+        for entry in &mut other.entries {
+            entry.file += self.files.len();
+            entry.source_index += self.entries.len();
+        }
+        self.files.append(&mut other.files);
+        self.entries.append(&mut other.entries);
+        self.reindex();
+    }
+
+    pub fn remove_file(&mut self, file: usize) {
+        let count = self.files.remove(file).count;
+        self.entries.retain_mut(|entry| {
+            if entry.file == file {
+                return false;
+            }
+            if entry.file > file {
+                entry.file -= 1;
+                entry.source_index -= count;
+            }
+            true
+        });
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        if self.files.len() == 1 {
+            // 旧スナップショットの選択番号はこの並びを使う。
+            self.entries.sort_unstable_by_key(|entry| entry.key);
+        } else {
+            self.entries.sort_unstable_by_key(|entry| (entry.key, entry.source_index));
+        }
+        self.bounds = [[1., 1.], [0., 0.]];
+        self.landmark_indices.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            for (axis, value) in entry.world.into_iter().enumerate() {
+                self.bounds[0][axis] = self.bounds[0][axis].min(value);
+                self.bounds[1][axis] = self.bounds[1][axis].max(value);
+            }
+            if entry.point.landmark().is_some() {
+                self.landmark_indices.push(index);
+            }
+        }
+    }
+
+    pub fn index_of_source(&self, source: usize) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.source_index == source)
     }
 
     pub fn len(&self) -> usize {
@@ -425,6 +495,9 @@ impl Points {
         }
         if range.len() == 1 || side * scale <= 26. || depth == INDEX_DEPTH {
             for index in range {
+                if !self.file(index).enabled {
+                    continue;
+                }
                 let world = self.entries[index].world;
                 if (0..2).all(|axis| (area[0][axis]..=area[1][axis]).contains(&world[axis])) {
                     marks.push(Mark {
