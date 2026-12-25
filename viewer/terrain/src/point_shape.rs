@@ -12,6 +12,8 @@ const LIMIT: usize = 500_000;
 
 #[derive(Default)]
 pub struct PointShape {
+    // 代表点が画面外でも、湖岸や堤頂の一部が見える場合は残す。
+    bounds: [f64; 4],
     fill: Vec<[XY; 4]>,
     lines: Vec<Edge>,
 }
@@ -34,11 +36,18 @@ fn at((a, b): Edge, y: f64) -> XY {
 
 impl PointShape {
     pub fn new(edges: &[Edge], lake: bool) -> Result<Self> {
-        let mut mesh = Self::default();
+        let mut mesh = Self {
+            bounds: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            ..Self::default()
+        };
         let mut events = Vec::new();
         for (i, &(a, b)) in edges.iter().enumerate() {
             if a == b {
                 continue;
+            }
+            for axis in 0..2 {
+                mesh.bounds[axis] = mesh.bounds[axis].min(a[axis]).min(b[axis]);
+                mesh.bounds[axis + 2] = mesh.bounds[axis + 2].max(a[axis]).max(b[axis]);
             }
             let n = ((a[0] - b[0]).hypot(a[1] - b[1]) / STEP).ceil() as usize;
             ensure!(mesh.lines.len() + n <= LIMIT, "地点の輪郭が長すぎます");
@@ -86,6 +95,10 @@ impl PointShape {
             strips = current;
         }
         Ok(mesh)
+    }
+
+    pub(crate) fn in_view(&self, camera: &crate::selection::Camera) -> bool {
+        !self.lines.is_empty() && camera.may_be_visible(self.bounds.map(|v| v * WORLD))
     }
 
     fn strip(&mut self, left: Edge, right: Edge, top: f64, bottom: f64) -> Result<()> {
@@ -232,6 +245,24 @@ impl ShapeLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shape_visibility_uses_the_whole_outline() {
+        let mut camera = crate::selection::Camera::default();
+        camera.set_map_view([0.88, 0.4], 13., -0.18, 0.216, [2034., 1276.]);
+        let a = [0.878, 0.4];
+        let b = [0.882, 0.4];
+        let c = [0.88, 0.402];
+        let lake = PointShape::new(&[(a, b), (b, c), (c, a)], true).unwrap();
+        let dam = PointShape::new(&[(a, b)], false).unwrap();
+        let far = PointShape::new(&[([0.90, 0.4], [0.901, 0.4])], false).unwrap();
+        for globe in [false, true] {
+            camera.globe = globe;
+            assert!(lake.in_view(&camera));
+            assert!(dam.in_view(&camera));
+            assert!(!far.in_view(&camera));
+        }
+    }
+
     #[test]
     fn lake_index_skips_distant_groups() {
         let layers: Vec<_> = (0..128).rev().map(|i| {

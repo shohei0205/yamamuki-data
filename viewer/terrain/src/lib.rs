@@ -2136,6 +2136,10 @@ impl Projection {
         }
         Some(angles)
     }
+    pub fn shape_in_view(&self, shape: &PointShape) -> bool {
+        shape.in_view(&self.camera)
+    }
+
     /// 貼付画像の準備前に、地形の標高範囲を含む保守的な視野判定を行う。
     pub fn tile_visible(&self, bounds: [f64; 4]) -> bool {
         self.camera
