@@ -39,11 +39,11 @@ jobs:
         run: |
           python -m pip install -r points/landmarks/requirements.txt
           python -m unittest discover -s points/landmarks/tests -v
-      - name: 湖沼とダムの抽出・配布を検証
+      - name: 国土地理院の湖沼・ダムの抽出・配布を検証
         run: |
           python -m pip install -r points/gsi-landmarks/requirements.txt
           python -m unittest discover -s points/gsi-landmarks/tests -v
-      - name: 湖沼とダムの原本の差分を集計
+      - name: 国土地理院の湖沼・ダムの原本の差分を集計
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}

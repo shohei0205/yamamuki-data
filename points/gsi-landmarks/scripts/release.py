@@ -12,6 +12,7 @@ from .generate import ROOT, SOURCE
 from . import snapshot
 
 DATASET = "gsi-landmarks"
+NAME = "国土地理院の湖沼・ダム"
 DATA = ROOT / snapshot.FILENAME
 
 
@@ -55,7 +56,7 @@ def validate(body, areas):
 def prepare(version, directory):
     body = snapshot.verify(DATA.read_bytes(), json.loads((ROOT / "snapshot.json").read_bytes()),
                            (ROOT / "sites.json").read_bytes())
-    return landmark_release.prepare(version, directory, DATASET, "湖沼・ダム", body)
+    return landmark_release.prepare(version, directory, DATASET, NAME, body)
 
 
 if __name__ == "__main__":

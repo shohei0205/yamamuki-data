@@ -1,4 +1,4 @@
-﻿# 湖沼とダム（gsi-landmarks）
+﻿# 国土地理院の湖沼・ダム（gsi-landmarks）
 
 [地点データの一覧](../README.md)に戻る
 
@@ -70,7 +70,7 @@ GH_REPO=shohei0205/yamamuki-data python -m points.gsi-landmarks.scripts.release 
 
 ## 配布手順
 
-[湖沼・ダムの下書き生成 Action](../../.github/workflows/release-gsi-landmarks.yml) を手動実行する。コミットした原本と出典要約を検査し、作成者を加えて gzip、manifest、LICENSE を作る。地理院の元データや受け渡し用の下書きは不要。作業ブランチでは生成物を artifact に 7 日間保存する。`main` では下書き Release を作成する。[共通の公開手順](../../README.md#確認済みデータの公開)で試用公開し、確認後に正式公開する。正式版の参照先は `points/gsi-landmarks/manifest.json`。
+[国土地理院の湖沼・ダムの下書き生成 Action](../../.github/workflows/release-gsi-landmarks.yml) を手動実行する。コミットした原本と出典要約を検査し、作成者を加えて gzip、manifest、LICENSE を作る。地理院の元データや受け渡し用の下書きは不要。作業ブランチでは生成物を artifact に 7 日間保存する。`main` では下書き Release を作成する。[共通の公開手順](../../README.md#確認済みデータの公開)で試用公開し、確認後に正式公開する。正式版の参照先は `points/gsi-landmarks/manifest.json`。
 
 ## 出典とライセンス
 

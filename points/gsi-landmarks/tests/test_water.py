@@ -143,8 +143,9 @@ class WaterTests(unittest.TestCase):
             self.assertEqual([r["elevationM"] for r in body["points"]], [100, 115])
             release.validate(body, areas)
             tag, manifest = release.landmark_release.prepare(
-                "20261225T010203Z-1-1", directory, "gsi-landmarks", "湖沼・ダム", json.loads(json.dumps(body)))
+                "20261225T010203Z-1-1", directory, "gsi-landmarks", release.NAME, json.loads(json.dumps(body)))
             self.assertEqual(tag, "gsi-landmarks-20261225T010203Z-1-1")
+            self.assertEqual(manifest["name"], "国土地理院の湖沼・ダム")
             self.assertEqual(manifest["fileName"], "gsi-landmarks.json.gz")
             key = point_release.manifest_path("gsi-landmarks", "stable")
             self.assertEqual(release_data.points_catalog({key: manifest})["datasets"][0]["id"], "gsi-landmarks")

@@ -88,7 +88,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 | 共通：文字形式の確認 | 改行コードとBOM |
 | 共通：Draft-release を試用公開 | 下書きを Pre-release として公開 |
 | 地点 / ランドマーク：下書き Release 生成・検査 | [地点 JSON の圧縮と下書きの作成](points/landmarks/README.md#配布ファイルの生成と公開) |
-| 地点 / 湖沼・ダム：下書き Release 生成・検査 | [コミットした湖沼とダムの原本の検査と下書き作成](points/gsi-landmarks/README.md#配布手順) |
+| 地点 / 国土地理院の湖沼・ダム：下書き Release 生成・検査 | [原本の検査と下書き作成](points/gsi-landmarks/README.md#配布手順) |
 | 共通：Pre-release を正式公開 | 試用版を正式公開。地点データは配布カタログも更新 |
 | 地形：下書き Release 加工・検査 | [地形SQLiteの全復号・配布用Draft作成](terrain/README.md#地形データの公開) |
 | 地表：下書き Release 加工・検査 | [ローカル生成物を加工・検査し、配布用Draftを作成](surface/README.md#地表データの公開) |
@@ -111,7 +111,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 
 公開入口の `release_tools/publish_reviewed.py` がmanifestの形式から地点・地表の処理を選ぶ。地表は検査記録に従って `surface/scripts/publish_release.ps1` を呼び、SQLiteの全添付を照合する。地点の手動公開の検証は `release_tools/point_release.py`、Release の取得・Pages・公開履歴の共通処理は `release_tools/release_data.py` にまとめる。OSM の生成時の比較と下書き作成は `points/osm-peaks/scripts/release_data.py`、GSI の検証・snapshot・配布ファイルの生成は `points/gsi-peaks/scripts/release_snapshot.py` に置き、共通の公開処理を呼び出す。OSM・国土地理院の山頂は同じ処理を使い、manifest の形式・版・取得 URL、データ本体のサイズ・SHA-256、地点の ID・座標・出典・件数、添付されたオリジナルと補足から配布地点を再現できるかを確認する。生成時の出典固有の検査は、各データの生成処理で行う。旧形式の Release は従来の検証を使う。
 
-共通形式（manifest・地点 JSON とも版 6）の地点データは、`<データ ID>-<版>` と添付 manifest の `version` から対象を判定する。OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<version>`、ランドマークは `landmarks-<version>`、湖沼とダムは `gsi-landmarks-<version>` を使う。試用公開から正式公開まで添付ファイルは同じものを使う。正式公開が成功したあとに `points/<データ ID>/manifest.json` と正式版カタログを更新する。地表SQLiteも共通の試用公開・正式公開Actionを使い、manifestはReleaseのAssetsで提供する。地形データの検証は追加時に定める。
+共通形式（manifest・地点 JSON とも版 6）の地点データは、`<データ ID>-<版>` と添付 manifest の `version` から対象を判定する。OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<version>`、ランドマークは `landmarks-<version>`、国土地理院の湖沼・ダムは `gsi-landmarks-<version>` を使う。試用公開から正式公開まで添付ファイルは同じものを使う。正式公開が成功したあとに `points/<データ ID>/manifest.json` と正式版カタログを更新する。地表SQLiteも共通の試用公開・正式公開Actionを使い、manifestはReleaseのAssetsで提供する。地形データの検証は追加時に定める。
 
 生成 Action は Draft の本文に `<!-- yamamuki-data:temporary-draft:v1 -->` を付ける。作成から 7 日以上経ったマーカー付き Draft は、削除直前の状態を確認する週次の整理 Action の対象になる。試用公開時にはマーカーを外し、以後は一般公開した版として保持する。
 
@@ -213,7 +213,7 @@ CI の「共通：文字形式の確認」はすべての PR で文字コード�
 | OpenStreetMap 由来の地点データ | © OpenStreetMap contributors | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) | [OSM 山頂の出典とライセンス](points/osm-peaks/README.md#出典とライセンス)。補足適用前の原本と旧形式のデータも含む |
 | 国土地理院由来の地点データ・OSM版の地点照合と補正に用いた情報 | 出典：国土地理院。資料名と加工内容を記録する | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [GSI 山頂](points/gsi-peaks/README.md#出典とライセンス)・[OSM 山頂](points/osm-peaks/README.md#出典とライセンス) の出典とライセンス |
 | ランドマーク | 出典：国土地理院（標準地図・標高タイル）を加工して作成。高さと直径は各施設の公式資料や構造設計資料を参照 | 地図・標高は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。施設の資料は各提供元の条件に従う | [ランドマークの出典とライセンス](points/landmarks/README.md#出典とライセンス) |
-| 湖沼・ダム | 出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成。堤頂線の一部とダムの天端標高は標高タイルから推定 | 国土地理院は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) | [湖沼とダムの出典](points/gsi-landmarks/README.md#出典とライセンス) |
+| 国土地理院の湖沼・ダム | 出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成。堤頂線の一部とダムの天端標高は標高タイルから推定 | 国土地理院は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) | [国土地理院の湖沼・ダムの出典](points/gsi-landmarks/README.md#出典とライセンス) |
 | GSI 山頂データの概略提供範囲 | 出典：「日本の領海等概念図」（海上保安庁海洋情報部）を加工して作成 | [海洋情報部ホームページ利用ルール](https://www1.kaiho.mlit.go.jp/copyright.html)（政府標準利用規約第2.0版準拠） | [提供範囲の作成方法](points/gsi-peaks/README.md#提供範囲の更新)。公式概念図から陸域・領海・EEZ を含む概略ポリゴンを作成。加工した範囲を公式の境界として扱わない |
 | GSI の概略提供範囲の位置合わせに用いた情報 | 出典：地球地図日本 第2.1版（国土地理院）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [地球地図日本](https://www.gsi.go.jp/kankyochiri/gm_jpn.html)。6島の陸域重心を位置合わせに使用 |
 | ESA WorldCover 由来の地表データ（森林・水域） | © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | [ESA WorldCover の出典とライセンス](surface/esa_worldcover/README.md#出典とライセンス)。分類・穴埋め・ノイズ除去・縮小を行って作成 |

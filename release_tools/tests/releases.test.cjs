@@ -58,7 +58,7 @@ test("データセットごとの最新の正式版と一覧の絞り込み", as
   await page.selectOption("#state", "")
   await page.waitForURL(base + "?group=points")
   assert.equal(await page.locator("#release-group-landmarks").innerText(), "ランドマーク")
-  assert.equal(await page.locator("#release-group-gsi-landmarks").innerText(), "湖沼・ダム")
+  assert.equal(await page.locator("#release-group-gsi-landmarks").innerText(), "国土地理院の湖沼・ダム")
   assert.ok((await titles.allTextContents()).includes("peaks-1"))
   await page.goto(base + "?group=peaks&state=preview&q=landmarks")
   await page.waitForURL(base + "?group=points&state=preview&q=landmarks")

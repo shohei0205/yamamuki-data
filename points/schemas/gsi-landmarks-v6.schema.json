@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "湖沼とダム（地点データ版6）",
+  "title": "国土地理院の湖沼・ダム（地点データ版6）",
   "$ref": "data-v6.schema.json",
   "$defs": {
     "position": {

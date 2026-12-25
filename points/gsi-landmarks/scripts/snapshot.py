@@ -90,6 +90,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     before = json.loads(args.previous.read_bytes()) if args.previous.exists() else {"points": []}
     diff = changes(before, json.loads((ROOT / FILENAME).read_bytes()))
-    print("### 湖沼とダムの原本の差分\n")
+    print("### 国土地理院の湖沼・ダムの原本の差分\n")
     for name, count in diff.items():
         print(f"- {name} {count} 件")
