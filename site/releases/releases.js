@@ -105,19 +105,50 @@ function releaseSection(key, { label, directory }, matches) {
   return section
 }
 
+function selectCategory(key) {
+  selectedCategory = key
+  if (state.disabled) state.value = ""
+  state.disabled = key === "latest"
+  if (state.disabled) state.value = "stable"
+}
+
+function updateFilters() {
+  const url = new URL(window.location.href)
+  url.searchParams.set("group", selectedCategory)
+  for (const [key, value] of [["state", state.value], ["q", query.value]]) {
+    if (value) url.searchParams.set(key, value)
+    else url.searchParams.delete(key)
+  }
+  window.history.replaceState(window.history.state, "", url)
+  render()
+}
+
 function render() {
   const term = query.value.trim().toLowerCase()
-  const matches = releases.filter(item =>
-    item.category === selectedCategory &&
-    (!state.value || item.state === state.value) &&
+  const latest = selectedCategory === "latest"
+  const candidates = latest
+    // releases.json は公開日時の降順。検索の前に各データセットの正式版を 1 件に絞る。
+    ? [...datasets.keys()].map(key => releases.find(item =>
+        item.dataset === key && item.state === "stable"
+      )).filter(Boolean)
+    : releases.filter(item => item.category === selectedCategory && (!state.value || item.state === state.value))
+  const matches = candidates.filter(item =>
     `${item.name ?? ""} ${item.tag_name}`.toLowerCase().includes(term)
   )
   status.textContent = `${matches.length} 件`
   results.replaceChildren()
-  const group = categories.get(selectedCategory)
-  if (!group) return
 
   const sections = element("div", undefined, "release-groups")
+  if (latest) {
+    for (const item of matches) {
+      sections.append(releaseSection(item.dataset, datasets.get(item.dataset), [item]))
+    }
+    if (!matches.length) status.textContent = "該当する正式版がありません。"
+    results.append(sections)
+    return
+  }
+  const group = categories.get(selectedCategory)
+  if (!group) return
   const groupDatasets = [...datasets].filter(([, dataset]) => dataset.category === selectedCategory)
   for (const [key, dataset] of groupDatasets) {
     sections.append(releaseSection(key, dataset, matches.filter(item => item.dataset === key)))
@@ -131,22 +162,24 @@ function render() {
 
 function showCategories() {
   const available = new Set(releases.map(item => item.category))
-  const requested = new URLSearchParams(window.location.search).get("group")
-  selectedCategory = available.has(requested) ? requested : releases[0]?.category
+  available.add("latest")
+  const params = new URLSearchParams(window.location.search)
+  const requested = params.get("group")
+  query.value = params.get("q") ?? ""
+  state.value = params.get("state") ?? ""
+  if (state.selectedIndex < 0) state.value = ""
+  selectCategory(available.has(requested) ? requested : releases[0]?.category)
   categoryButtons.replaceChildren()
-  for (const [key, { label }] of categories) {
+  for (const [key, { label }] of [["latest", { label: "最新の正式版" }], ...categories]) {
     if (!available.has(key)) continue
     const button = element("button", label)
     button.type = "button"
     button.setAttribute("aria-pressed", String(key === selectedCategory))
     button.addEventListener("click", () => {
-      const url = new URL(window.location.href)
-      url.searchParams.set("group", key)
-      window.history.replaceState(window.history.state, "", url)
       categoryButtons.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false")
       button.setAttribute("aria-pressed", "true")
-      selectedCategory = key
-      render()
+      selectCategory(key)
+      updateFilters()
     })
     categoryButtons.append(button)
   }
@@ -166,7 +199,7 @@ async function load() {
   }
 }
 
-state.addEventListener("change", render)
-query.addEventListener("input", render)
+state.addEventListener("change", updateFilters)
+query.addEventListener("input", updateFilters)
 retry.addEventListener("click", load)
 load()
