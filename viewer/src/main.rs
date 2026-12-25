@@ -1297,11 +1297,8 @@ impl Viewer {
 
     fn refresh_points(&mut self, ctx: &egui::Context) {
         if let Some(observer) = self.observer.as_mut().filter(|o| !o.from_pin) {
-            if self.selected.is_some() {
-                observer.point_index = self.selected;
-            } else {
-                self.leave_observer();
-            }
+            // 視点の元になったファイルを閉じても、位置と標高は景色モードに残す。
+            observer.point_index = self.selected;
         }
         self.point_info = None;
         self.location_job = None;
@@ -1578,14 +1575,9 @@ impl Viewer {
         }
     }
     fn refresh_observer_point(&mut self) {
-        if self.observer.is_none() {
-            return;
-        }
-        if self
-            .observer
-            .as_ref()
-            .is_some_and(|observer| observer.from_pin)
-        {
+        let Some(observer) = &self.observer else { return };
+        // ファイルを閉じて地点との対応が切れた後は、次の地点が選ばれるまで動かさない。
+        if observer.from_pin || (observer.point_index.is_none() && self.selected.is_none()) {
             return;
         }
         let point = self
@@ -4765,6 +4757,50 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn closing_point_files_preserves_observer_until_explicit_exit() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../points/landmarks/landmarks.json");
+        let peaks = br#"[{"id":"p","name":"Peak","latitude":36,"longitude":139,"elevationM":2500}]"#;
+        viewer.add_points(&ctx, Points::read(&peaks[..])?);
+        viewer.add_points(&ctx, Points::open(&path)?);
+        let overview = viewer.view;
+        viewer.selected = viewer.points.as_ref().unwrap().index_of_source(0);
+        viewer.enter_observer();
+        let camera = viewer.observer.as_mut().unwrap();
+        camera.world = points::project(36.001, 139.002);
+        camera.yaw = 1.2;
+        camera.pitch = -0.1;
+        camera.fov = 0.4;
+        camera.eye_offset = 15.;
+        let before = camera.clone();
+        for _ in 0..2 {
+            viewer.close_point_file(&ctx, 0);
+            viewer.refresh_observer_point();
+            viewer.update_observer_height(&ctx);
+            let current = viewer.observer.as_ref().expect("景色モードを維持");
+            assert_eq!(current.point_index, None);
+            assert_eq!(current.world, before.world);
+            assert_eq!(current.height(), before.height());
+            assert_eq!((current.yaw, current.pitch, current.fov), (before.yaw, before.pitch, before.fov));
+        }
+        viewer.add_points(&ctx, Points::open(&path)?);
+        viewer.refresh_observer_point();
+        assert_eq!(viewer.observer.as_ref().unwrap().world, before.world);
+        viewer.selected = Some(0);
+        viewer.refresh_observer_point();
+        assert_eq!(viewer.observer.as_ref().unwrap().point_index, Some(0));
+        viewer.leave_observer();
+        assert!(viewer.view == overview);
+        viewer.view.zoom = 14.;
+        viewer.view.orientation.orbit(egui::vec2(30., -40.));
+        let map = viewer.view;
+        viewer.close_point_file(&ctx, 0);
+        assert!(viewer.view == map);
+        Ok(())
     }
 
     #[test]
