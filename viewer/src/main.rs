@@ -1778,6 +1778,12 @@ impl Viewer {
                 .filter_map(|index| points.point(index).landmark())
         }).collect();
         self.active_terrain_mut().unwrap().set_landmarks(landmarks);
+        let haze = if self.haze.enabled {
+            self.haze.strength
+        } else {
+            0.
+        };
+        self.active_terrain_mut().unwrap().set_haze_strength(haze);
         if self.active_terrain().unwrap().level_colors() {
             self.active_terrain_mut()
                 .unwrap()
@@ -1796,12 +1802,6 @@ impl Viewer {
                 .set_materials([None, None, None]);
             return false;
         }
-        let haze = if self.haze.enabled {
-            self.haze.strength
-        } else {
-            0.
-        };
-        self.active_terrain_mut().unwrap().set_haze_strength(haze);
         // これはタイル取得の座標系だけで、画像へのラスタライズは行わない。
         let size = rect.width().max(rect.height()).max(1.);
         let material_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size, size));

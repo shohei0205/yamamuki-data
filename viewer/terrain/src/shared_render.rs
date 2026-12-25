@@ -1169,9 +1169,9 @@ impl Renderer {
                     let mut building = descriptor.clone();
                     building.label = Some("ランドマーク");
                     building.vertex.entry_point = Some("landmark_vs");
-                    let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2];
+                    let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3];
                     let buffers = [wgpu::VertexBufferLayout {
-                        array_stride: 24,
+                        array_stride: 28,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &attributes,
                     }];
@@ -3515,6 +3515,7 @@ impl CallbackTrait for Frame {
                     b.summit() as f32,
                     (b.base_diameter * scale) as f32,
                     (b.top_diameter * scale) as f32,
+                    camera.haze_strength as f32,
                 ]
             }).collect();
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4999,6 +5000,8 @@ mod upload_roundtrip_tests {
     fn terrain_depth_preserves_sky_and_hides_the_view_through_terrain() -> anyhow::Result<()> {
         check_terrain_depth(false, [
             (false, None, true, 0., 50, 5),
+            // 球面の霞は、塔と視点が同じ詳細タイル内にある状態で比較する。
+            (true, Some(1502.), true, 0., 50, 5),
             (true, None, true, 0.6, 50, 5),
             (true, Some(1498.), true, -0.6, 50, 5),
             (true, Some(1498.), false, -0.6, 50, 5),
@@ -5118,7 +5121,8 @@ mod upload_roundtrip_tests {
             camera.mesh_pixels = 0.6;
             // 水平視点のケースでは、1 km 先に塔を置いて上半分と地中の色を調べる。
             renderer.landmarks.clear();
-            if !lower_background && camera_height.is_none() {
+            let haze_case = lower_background && pitch == 0. && camera_height == Some(1502.);
+            if haze_case || (!lower_background && camera_height.is_none()) {
                 renderer.landmarks.push(crate::Landmark {
                     world: camera.center.map(|v| v / WORLD),
                     ground: 1200.,
@@ -5128,7 +5132,15 @@ mod upload_roundtrip_tests {
                 });
             }
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64., 64.));
-            for tin in [false, true] {
+            let mut clear_blue = None;
+            // 同じ視点、同じ塔で霞の有無による青成分の変化も確認する。
+            let cases = [(false, 0.), (true, 0.)].into_iter()
+                .chain(haze_case.then_some((false, 2.)));
+            for (tin, haze) in cases {
+                if haze_case {
+                    camera.globe = true;
+                    camera.haze_strength = haze;
+                }
                 let callback = renderer.frame(
                     vec![fine.clone()],
                     vec![coarse.clone()],
@@ -5246,6 +5258,18 @@ mod upload_roundtrip_tests {
                 receive.recv()?.map_err(|e| anyhow::anyhow!(e))?;
                 let range = buffer.slice(..).get_mapped_range();
                 let pixel = bytemuck::cast_slice::<u8, f32>(&range);
+                if !renderer.landmarks.is_empty() {
+                    let tower = |rgb: &[u8]| rgb[0] > rgb[1] && u16::from(rgb[1]) > 2 * u16::from(rgb[2]);
+                    if haze == 0. {
+                        assert!(tower(&range[512..515]), "塔の色がない {:?}", &range[512..515]);
+                        if !tin {
+                            clear_blue = Some(range[514]);
+                        }
+                    } else {
+                        assert!(range[514] > clear_blue.unwrap(), "塔に霞がかかっていない");
+                    }
+                    assert!(!tower(&range[768..771]), "地面より下の塔が見える (TIN={tin}, 球面={})", camera.globe);
+                }
                 if let Some(height) = camera_height {
                     if height < 1500. && (!observer || pitch < 0.) {
                         assert_eq!(
@@ -5285,9 +5309,6 @@ mod upload_roundtrip_tests {
                         pixel[67]
                     );
                 } else {
-                    let tower = |rgb: &[u8]| rgb[0] > rgb[1] && u16::from(rgb[1]) > 2 * u16::from(rgb[2]);
-                    assert!(tower(&range[512..515]), "塔の色がない {:?}", &range[512..515]);
-                    assert!(!tower(&range[768..771]), "地面より下の塔が見える");
                     assert_eq!(pixel[3], 0., "粗い背景が上空に描画されている: {pixel:?}");
                     assert!(
                         (pixel[67] - 11500.).abs() < 0.1,

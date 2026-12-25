@@ -626,10 +626,12 @@ fn earthLocal(q:vec2<f32>,h:f32)->vec3<f32>{return earthPosition(q,h,view.earth,
 struct LandmarkVertex {
  @builtin(position) clip:vec4<f32>,
  @location(0) shade:f32,
- @location(1) direction:vec2<f32>,
+ @location(1) position:vec3<f32>,
+ @location(2) @interpolate(flat) haze:f32,
 }
 @vertex fn landmark_vs(@builtin(vertex_index) id:u32,
- @location(0) site:vec4<f32>, @location(1) radii:vec2<f32>)->LandmarkVertex {
+ @location(0) site:vec4<f32>, @location(1) radiiAndHaze:vec3<f32>)->LandmarkVertex {
+ let radii=radiiAndHaze.xy;
  let i=id%12u;
  let next=i==1u||i==4u||i==5u||i==7u||i==11u;
  let upper=i==2u||i==3u||i==5u||i>=9u;
@@ -643,12 +645,17 @@ struct LandmarkVertex {
  var shade=.46+.65*max(0.,dot(normal,light));
  if i>=6u {shade=select(.35,1.12,upper);}
  let position=earthLocal(q,h);
- return LandmarkVertex(photoClip(position),shade,position.xz-view.eye.xz);
+ return LandmarkVertex(photoClip(position),shade,position,radiiAndHaze.z);
 }
 @fragment fn landmark_fs(v:LandmarkVertex)->@location(0) vec4<f32>{
  if view.panorama.w>0. {
   let a=panoramaRay(v.clip.xy).x;
-  if dot(v.direction,vec2(sin(a),-cos(a)))<.99*length(v.direction){discard;}
+  let direction=v.position.xz-view.eye.xz;
+  if dot(direction,vec2(sin(a),-cos(a)))<.99*length(direction){discard;}
  }
- return vec4(linear(vec3(.97,.61,.24)*v.shade),1.);
+ var color=linear(vec3(.97,.61,.24)*v.shade);
+ if view.earth.w>0. && v.haze>0. {
+  color=airHaze(color,view.eye.xyz,v.position,view.earth.z,v.haze);
+ }
+ return vec4(color,1.);
 }
