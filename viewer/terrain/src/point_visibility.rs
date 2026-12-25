@@ -9,15 +9,18 @@ pub struct State {
     pending: Option<Pending>,
     result: Option<(u64, Vec<[f32; 4]>)>,
     result_points: u64,
+    result_base: u64,
 }
 struct Request {
     id: u64,
     points_id: u64,
+    base_id: u64,
     points: Vec<[f32; 4]>,
 }
 struct Pending {
     id: u64,
     points_id: u64,
+    base_id: u64,
     len: usize,
     buffer: wgpu::Buffer,
     receive: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
@@ -171,6 +174,7 @@ impl Renderer {
         state.pending = Some(Pending {
             id: request.id,
             points_id: request.points_id,
+            base_id: request.base_id,
             len: request.points.len(),
             buffer: read,
             receive: None,
@@ -182,17 +186,20 @@ pub fn query(
     ctx: &egui::Context,
     state: &Mutex<State>,
     camera: &Camera,
-    id: u64,
+    camera_id: u64,
     points: &[[f64; 4]],
+    base_count: usize,
 ) -> Option<Vec<[f32; 4]>> {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    for p in points {
-        for v in p {
-            v.to_bits().hash(&mut hash);
-        }
-    }
+    // 代表点の順序や座標が変わったときは、以前の判定を使わない。
+    let (base, candidates) = points.split_at(base_count);
+    hash.write(bytemuck::cast_slice(base));
+    let base_id = hash.finish();
+    hash.write(bytemuck::cast_slice(candidates));
     let points_id = hash.finish();
+    camera_id.hash(&mut hash);
+    let id = hash.finish();
     let mut state = state.lock().unwrap();
     if let Some(pending) = &mut state.pending {
         if pending.receive.is_none() {
@@ -223,6 +230,7 @@ pub fn query(
         };
         pending.buffer.unmap();
         state.result_points = pending.points_id;
+        state.result_base = pending.base_id;
         state.result = Some((pending.id, values));
     }
     if let Some((ready, result)) = &state.result {
@@ -238,6 +246,7 @@ pub fn query(
         state.request = Some(Request {
             id,
             points_id,
+            base_id,
             points: points
                 .iter()
                 .map(|p| {
@@ -254,8 +263,9 @@ pub fn query(
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
     // 更新待ちでも直前の遮蔽判定を保持し、位置は現在のカメラで投影し直す。
     // 地点集合が変わった場合は別の地点の結果を使わない。
-    if state.result_points == points_id {
+    if state.result_base == base_id {
         if let Some((_, values)) = &state.result {
+            let points = if state.result_points == points_id { points } else { base };
             let projection = crate::Projection {
                 camera: camera.clone(),
             };
@@ -338,20 +348,18 @@ mod tests {
         .unwrap();
         let _renderer = Renderer::new(&device);
         // 視点の更新結果を待っても、同じ地点の表示を消さない。
-        use std::hash::{Hash, Hasher};
         let camera = Camera::default();
         let points = [[camera.center[0] / WORLD, camera.center[1] / WORLD, 0., 0.]];
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        for p in &points {
-            for v in p {
-                v.to_bits().hash(&mut hash);
-            }
+        let state = Mutex::new(State::default());
+        let ctx = egui::Context::default();
+        let _ = query(&device, &ctx, &state, &camera, 1, &points, 1);
+        {
+            let mut state = state.lock().unwrap();
+            let request = state.request.take().unwrap();
+            state.result = Some((request.id, vec![[0.5, 0.5, 2., 1.]]));
+            state.result_points = request.points_id;
+            state.result_base = request.base_id;
         }
-        let state = Mutex::new(State {
-            result: Some((1, vec![[0.5, 0.5, 2., 1.]])),
-            result_points: hash.finish(),
-            ..Default::default()
-        });
         let value = query(
             &device,
             &egui::Context::default(),
@@ -359,11 +367,16 @@ mod tests {
             &camera,
             2,
             &points,
+            1,
         )
         .expect("直前の判定を保持");
         assert_eq!(value.len(), 1);
         assert_eq!(value[0][3], 1.);
-        assert_eq!(state.lock().unwrap().request.as_ref().unwrap().id, 2);
+        assert!(state.lock().unwrap().request.is_some());
+        let expanded = [points[0], [0.1, 0.2, 0., 1.]];
+        let fallback = query(&device, &ctx, &state, &camera, 1, &expanded, 1)
+            .expect("候補が増えても代表点を残す");
+        assert_eq!(fallback, value);
         assert!(
             query(
                 &device,
@@ -371,7 +384,8 @@ mod tests {
                 &state,
                 &camera,
                 3,
-                &[[0.1, 0.2, 0., 0.]]
+                &[[0.1, 0.2, 0., 0.]],
+                1,
             )
             .is_none()
         );

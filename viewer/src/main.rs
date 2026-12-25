@@ -15,6 +15,7 @@ mod lod_fade;
 mod map;
 mod map_zoom;
 mod markers;
+mod name_history;
 mod operation_recording;
 mod performance;
 mod photos;
@@ -294,6 +295,8 @@ struct Viewer {
     loading_surface: Option<mpsc::Receiver<Result<surface::Source>>>,
     error: Option<String>,
     marks: Vec<Mark>,
+    water_anchors: std::collections::HashMap<usize, [f64; 2]>,
+    name_history: name_history::History,
     marker_mesh: Option<Arc<egui::Mesh>>,
     marker_sprites: Option<markers::Sprites>,
     mark_view: Option<(map::View, Rect, Option<usize>)>,
@@ -572,6 +575,7 @@ impl Viewer {
                         }
                     }
                     SettingsSection::Points => {
+                        markers::legend(ui);
                         ui.checkbox(&mut self.show_point_shapes, "地点の形状を表示")
                             .on_hover_text("湖面と岸の輪郭、ダムの堤頂線を表示します。");
                         ui.checkbox(&mut self.show_point_names, "地点名を常時表示")
@@ -734,6 +738,8 @@ impl Viewer {
             loading_surface: None,
             error: None,
             marks: Vec::new(),
+            water_anchors: Default::default(),
+            name_history: Default::default(),
             marker_mesh: None,
             marker_sprites: None,
             mark_view: None,
@@ -1323,6 +1329,8 @@ impl Viewer {
         self.marker_popup = false;
         self.detail = point_detail::Detail::default();
         self.marks.clear();
+        self.water_anchors.clear();
+        self.name_history.labels.clear();
         self.marker_mesh = None;
         self.marker_sprites = None;
         self.mark_view = None;
@@ -1483,6 +1491,8 @@ impl Viewer {
     }
     fn enter_observer_at(&mut self, world: [f64; 2], elevation: f64, from_pin: bool, yaw: Option<f64>) {
         let terrain = self.terrain.as_ref().filter(|_| self.show_terrain);
+        self.water_anchors.clear();
+        self.name_history.labels.clear();
         self.observer = Some(Observer {
             turn: None,
             from_pin,
@@ -1532,6 +1542,8 @@ impl Viewer {
         self.close_photo_view();
         self.observer_height_job = None;
         if let Some(observer) = self.observer.take() {
+            self.water_anchors.clear();
+            self.name_history.labels.clear();
             self.view = observer.saved_view;
             if let Some(terrain) = self.terrain.as_mut() {
                 terrain.restore_camera_height(observer.saved_height);
@@ -2028,6 +2040,8 @@ impl Viewer {
     ) -> bool {
         let photo = self.photo_overlay.as_ref().filter(|_| self.observer.is_some());
         if !photo.map_or(self.show_point_markers, |p| p.names) {
+            self.water_anchors.clear();
+            self.name_history.labels.clear();
             return false;
         }
         let Some(points) = &self.points else {
@@ -2035,24 +2049,24 @@ impl Viewer {
         };
         let view = self.view;
         let projection = self.active_terrain().map(|t| t.projection());
+        let height = |index| {
+            let point = points.point(index);
+            if let Some(b) = point.landmark() {
+                Some(b.summit())
+            } else if point.label_samples.is_some() {
+                // 起伏のある地形のときは下の GPU 照会で投影する。
+                Some(0.)
+            } else if photo.is_some() {
+                point.elevation_m.filter(|v| v.is_finite())
+            } else {
+                Some(2.)
+            }
+        };
         let screen = |mark: points::Mark| {
             projection.as_ref().map_or_else(
                 || view.screen(rect, mark.world),
-                |p| {
-                    let point = points.point(mark.index);
-                    let height = if let Some(b) = point.landmark() {
-                        Some(b.summit())
-                    } else if point.label_samples.is_some() {
-                        // 起伏のある地形のときは下の GPU 照会で投影する。
-                        Some(0.)
-                    } else if photo.is_some() {
-                        point.elevation_m.filter(|v| v.is_finite())
-                    } else {
-                        Some(2.)
-                    };
-                    height.and_then(|h| p.screen(rect, mark.world, h))
-                        .unwrap_or(egui::pos2(f32::INFINITY, f32::INFINITY))
-                },
+                |p| height(mark.index).and_then(|h| p.screen(rect, mark.world, h))
+                    .unwrap_or(egui::pos2(f32::INFINITY, f32::INFINITY)),
             )
         };
         let current = (self.view, rect, self.selected);
@@ -2115,19 +2129,48 @@ impl Viewer {
                             if projection.as_ref().is_some_and(|p| !p.shape_in_view(&samples.shape)) {
                                 continue;
                             }
+                            // 俯瞰で小さく映る施設は、表示位置の照会だけ粗くする。
+                            let scale = if self.observer.is_none() && self.selected != Some(mark.index) {
+                                projection.as_ref().and_then(|p| {
+                                    p.screen_with_scale(rect, mark.world, z).map(|(_, scale)| scale)
+                                })
+                            } else {
+                                None
+                            };
                             let start = queries.len();
                             let kind = if samples.is_lake() { 3. } else { 1. };
+                            let samples = samples.candidates(scale);
                             queries.extend(samples.positions.iter().map(|&[x, y]| [x, y, z, kind]));
                             ranges.push((i, samples, start..queries.len()));
                         }
                     }
                 }
-                if let Some(mut result) = terrain.marker_projection(painter.ctx(), &queries) {
+                let mut anchors = std::collections::HashMap::new();
+                if let Some(mut result) = terrain.marker_projection_with_candidates(
+                    painter.ctx(), &queries, self.marks.len(),
+                ) {
                     for (i, samples, range) in ranges {
-                        if let Some(hit) = samples.visible(&result[range], rect.aspect_ratio()) {
+                        let index = self.marks[i].index;
+                        let previous = self.water_anchors.get(&index).copied();
+                        let anchor = samples.anchor(
+                            result.get(range),
+                            [rect.width(), rect.height()],
+                            previous,
+                            |world| {
+                                let z = queries[i][2];
+                                let pos = projection.as_ref()?.screen(rect, world, z)?;
+                                rect.contains(pos).then(|| {
+                                    let uv = (pos - rect.min) / rect.size();
+                                    [uv.x, uv.y, z as f32, 1.]
+                                })
+                            },
+                        );
+                        if let Some((world, hit)) = anchor {
+                            anchors.insert(index, world);
                             result[i] = hit;
                         }
                     }
+                    self.water_anchors = anchors;
                     visible_marks = self
                         .marks
                         .iter()
@@ -2146,7 +2189,8 @@ impl Viewer {
                                 }
                                 return None;
                             }
-                            projected.insert(mark.index, position);
+                            let world = self.water_anchors.get(&mark.index).copied().unwrap_or(mark.world);
+                            projected.insert(mark.index, (position, world, f64::from(value[2])));
                             Some(*mark)
                         })
                         .collect();
@@ -2160,7 +2204,7 @@ impl Viewer {
         let screen = |mark: points::Mark| {
             projected
                 .get(&mark.index)
-                .copied()
+                .map(|v| v.0)
                 .unwrap_or_else(|| screen(mark))
         };
         if let Some(photo) = photo {
@@ -2186,6 +2230,7 @@ impl Viewer {
                         position,
                         mark.matched,
                         self.selected == Some(mark.index),
+                        points.point(mark.index).kind(),
                     ))
                 });
                 self.marker_mesh = Some(Arc::new(sprites.mesh(positions, marks.len())));
@@ -2195,46 +2240,80 @@ impl Viewer {
             }
         }
 
-        let mut occupied = Vec::<Rect>::new();
-        if let Some((position, index)) = hidden_target {
-            occupied.push(Self::paint_hidden_target(
-                painter, rect, position, &points.point(index).name, self.view.zoom, count,
-            ));
-        }
+        let hidden = hidden_target.map(|(position, index)| {
+            Self::paint_hidden_target(
+                painter, rect, position, &points.point(index).name, points.point(index).kind(), self.view.zoom, count,
+            )
+        });
         if photo.is_some() || self.show_point_names {
-            for mark in markers::in_paint_order(marks, self.selected).rev() {
-                if occupied.len() >= 400 {
-                    break;
-                }
-                let position = screen(*mark);
-                if !rect.contains(position) {
-                    continue;
+            let clip = rect.intersect(painter.clip_rect());
+            let layout = |anchor: name_history::Anchor, position: Pos2| {
+                if !clip.contains(position) {
+                    return None;
                 }
                 let galley = painter.layout_no_wrap(
-                    points.point(mark.index).name.clone(),
+                    points.point(anchor.index).name.clone(),
                     egui::FontId::proportional(13.),
                     appearance::INK,
                 );
-                let origin = if photo.is_some() {
-                    position - egui::vec2(galley.size().x / 2., galley.size().y + 14.)
-                } else {
-                    position + egui::vec2(7., -galley.size().y / 2.)
-                };
-                let label = Rect::from_min_size(origin, galley.size()).expand(2.);
-                if !rect.intersects(label) || occupied.iter().any(|other| other.intersects(label)) {
+                let label = name_history::Label::new(anchor, position, galley, photo.is_some());
+                (rect.intersects(label.rect) && (photo.is_none() || rect.contains_rect(label.rect)))
+                    .then_some(label)
+            };
+            let mut current = Vec::new();
+            let mut occupied: Vec<_> = hidden.into_iter().collect();
+            for mark in markers::in_paint_order(marks, self.selected).rev() {
+                if occupied.len() >= name_history::LIMIT {
+                    break;
+                }
+                let position = screen(*mark);
+                if !clip.contains(position) {
                     continue;
                 }
-                if photo.is_some() {
-                    if !rect.contains_rect(label) {
-                        continue;
-                    }
-                    painter.line_segment([position, label.center_bottom()], (1.5, Color32::WHITE));
-                    self.photo_export.label(position, galley.text());
+                let index = mark.index;
+                let (world, height) = projected.get(&index)
+                    .map(|v| (v.1, v.2))
+                    .unwrap_or_else(|| (mark.world, height(index).unwrap_or(0.)));
+                let anchor = name_history::Anchor { index, world, height };
+                let Some(label) = layout(anchor, position) else { continue };
+                if !occupied.iter().any(|other| other.intersects(label.rect)) {
+                    occupied.push(label.rect);
+                    current.push(label);
                 }
-                occupied.push(label);
-                painter.rect_filled(label, 2., Color32::from_white_alpha(210));
-                painter.galley(origin, galley, appearance::INK);
             }
+            // 保存する写真には、直前の画面から一時的に残した名前を含めない。
+            let mut export = name_history::History::default();
+            let history = if self.photo_export.requested() {
+                &mut export
+            } else {
+                &mut self.name_history
+            };
+            let now = painter.ctx().input(|i| i.time);
+            let delay = history.update(now, current, self.selected, hidden, |mut anchor| {
+                let position = if let Some(&(pos, world, height)) = projected.get(&anchor.index) {
+                    anchor.world = world;
+                    anchor.height = height;
+                    pos
+                } else if let Some(p) = &projection {
+                    p.screen(rect, anchor.world, anchor.height)?
+                } else {
+                    view.screen(rect, anchor.world)
+                };
+                layout(anchor, position)
+            });
+            if let Some(delay) = delay {
+                painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
+            }
+            for label in &history.labels {
+                if photo.is_some() {
+                    painter.line_segment([label.position, label.rect.center_bottom()], (1.5, Color32::WHITE));
+                    self.photo_export.label(label.position, label.galley.text());
+                }
+                painter.rect_filled(label.rect, 2., Color32::from_white_alpha(210));
+                painter.galley(label.rect.shrink(2.).min, Arc::clone(&label.galley), appearance::INK);
+            }
+        } else {
+            self.name_history.labels.clear();
         }
         let hovered = pointer.and_then(|pointer| {
             markers::in_paint_order(marks, self.selected)
@@ -2246,6 +2325,7 @@ impl Viewer {
                         mark.matched,
                         count,
                         self.selected == Some(mark.index),
+                        points.point(mark.index).kind(),
                     );
                     pointer.distance_sq(position) <= (radius + stroke.width / 2.).powi(2)
                 })
@@ -2275,7 +2355,7 @@ impl Viewer {
             let world = points::project(point.latitude, point.longitude);
             let position = projected
                 .get(&index)
-                .copied()
+                .map(|v| v.0)
                 .unwrap_or_else(|| view.screen(rect, world));
             if rect.contains(position) {
                 let mut elevation = point.elevation_label();
@@ -2340,9 +2420,9 @@ impl Viewer {
     }
 
     fn paint_hidden_target(
-        painter: &egui::Painter, rect: Rect, position: Pos2, name: &str, zoom: f64, count: usize,
+        painter: &egui::Painter, rect: Rect, position: Pos2, name: &str, kind: points::PointKind, zoom: f64, count: usize,
     ) -> Rect {
-        let (radius, fill, mut stroke) = markers::style(zoom, true, count, true);
+        let (radius, fill, mut stroke) = markers::style(zoom, true, count, true, kind);
         stroke.color = stroke.color.gamma_multiply(0.42);
         painter.circle(position, radius, fill.gamma_multiply(0.22), stroke);
         let ink = appearance::INK.gamma_multiply(0.55);
@@ -2967,6 +3047,8 @@ impl eframe::App for Viewer {
                                         row.col(|ui| {
                                             if displayed {
                                                 if ui.checkbox(&mut self.show_terrain, "").changed() {
+                                                    self.water_anchors.clear();
+                                                    self.name_history.labels.clear();
                                                     if let Some(source) = source {
                                                         self.range_enabled.insert(source.key.clone(), self.show_terrain);
                                                     }
@@ -3044,6 +3126,8 @@ impl eframe::App for Viewer {
                 if let Some(file) = close_points {
                     self.close_point_file(ctx, file);
                 } else if point_visibility_changed {
+                    self.water_anchors.clear();
+                    self.name_history.labels.clear();
                     self.mark_view = None;
                     self.marker_mesh = None;
                 }
@@ -3110,6 +3194,8 @@ impl eframe::App for Viewer {
                     let (selected, changed) = self.list.show(ui, points, self.selected);
                     if changed {
                         self.mark_view = None;
+                        self.water_anchors.clear();
+                        self.name_history.labels.clear();
                     }
                     if let Some(index) = selected {
                         self.focus_point(ctx, index);
@@ -5624,7 +5710,7 @@ mod tests {
             let painter = ctx.layer_painter(egui::LayerId::background());
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
             let label = Viewer::paint_hidden_target(
-                &painter, rect, rect.center(), "東京スカイツリー", 12., 3,
+                &painter, rect, rect.center(), "東京スカイツリー", points::PointKind::Landmark, 12., 3,
             );
             assert!(label.left() > rect.center().x);
         });
@@ -5632,6 +5718,63 @@ mod tests {
             egui::Shape::Circle(c) if (1..128).contains(&c.fill.a()) && c.stroke.color.a() < 128)));
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == "東京スカイツリー" && (1..180).contains(&t.fallback_color.a()))));
+    }
+
+    #[test]
+    fn point_names_follow_the_view_during_grace_and_expire() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
+        let points = Points::read(
+            br#"[{"id":"a","name":"Peak","latitude":36.2,"longitude":138.3},
+                 {"id":"b","name":"Other","latitude":36.2,"longitude":138.3}]"#.as_slice(),
+        ).unwrap();
+        viewer.list.reset(&points);
+        viewer.points = Some(points);
+        viewer.show_point_names = true;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let world = points::project(36.2, 138.3);
+        let frame = |viewer: &mut Viewer, time: f64, offset: f64, indices: &[usize]| {
+            viewer.view.center = [world[0] - offset / viewer.view.scale(), world[1]];
+            // 指定時刻の可視判定を再現する。画面の位置は実際のカメラから求める。
+            viewer.mark_view = Some((viewer.view, rect, viewer.selected));
+            viewer.marks = indices.iter().map(|&index| Mark { index, world, matched: true }).collect();
+            viewer.marker_mesh = None;
+            let output = ctx.run(
+                egui::RawInput { screen_rect: Some(rect), time: Some(time), ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        viewer.paint_markers(ui, ui.painter(), rect, None, false);
+                    });
+                },
+            );
+            let names: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else { return None };
+                Some((t.galley.text().to_owned(), t.pos.x))
+            }).collect();
+            assert!(names.len() <= 1);
+            names.into_iter().next()
+        };
+        let first = frame(&mut viewer, 0., 0., &[0]).unwrap();
+        let held = frame(&mut viewer, 0.1, 30., &[]).unwrap();
+        assert_eq!(held.0, first.0);
+        assert!((held.1 - first.1 - 30.).abs() < 0.01);
+        assert!(frame(&mut viewer, 0.55, 30., &[0]).is_some());
+        assert!(frame(&mut viewer, 0.6, 30., &[]).is_some());
+        assert!(frame(&mut viewer, 1.09, 30., &[]).is_some());
+        assert!(frame(&mut viewer, 1.1, 30., &[]).is_none());
+        assert!(frame(&mut viewer, 1.2, 0., &[0]).is_some());
+        assert!(frame(&mut viewer, 1.21, 450., &[]).is_none());
+        assert!(frame(&mut viewer, 1.22, 0., &[]).is_none());
+        // 重なった新しい名前への切り替えを遅らせ、選択操作は直ちに反映する。
+        let old = frame(&mut viewer, 2., 0., &[0]).unwrap();
+        assert_eq!(frame(&mut viewer, 2.1, 0., &[0, 1]).unwrap(), old);
+        assert_ne!(frame(&mut viewer, 2.6, 0., &[0, 1]).unwrap().0, old.0);
+        viewer.selected = Some(0);
+        assert_eq!(frame(&mut viewer, 2.61, 0., &[0, 1]).unwrap(), old);
+        viewer.show_point_names = false;
+        assert!(frame(&mut viewer, 2.62, 0., &[0]).is_none());
+        viewer.show_point_names = true;
+        assert!(frame(&mut viewer, 2.63, 0., &[]).is_none());
     }
 
     #[test]

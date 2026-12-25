@@ -45,9 +45,10 @@ pub const PROVENANCE_FIELDS: [(&str, &str); 3] = [
     ("elevationSource", "標高の出典"),
 ];
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum PointKind {
+pub enum PointKind {
+    Peak,
     Dam,
     Lake,
     Landmark,
@@ -56,6 +57,10 @@ enum PointKind {
 }
 
 impl Point {
+    pub fn kind(&self) -> PointKind {
+        self.kind.unwrap_or(PointKind::Peak)
+    }
+
     pub fn landmark(&self) -> Option<yamamuki_terrain_view::Landmark> {
         if !matches!(self.kind, Some(PointKind::Landmark)) {
             return None;

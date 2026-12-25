@@ -1,4 +1,4 @@
-use crate::points::Mark;
+use crate::points::{Mark, PointKind};
 use eframe::egui::{self, Color32, Stroke};
 
 const LARGE_FILE: usize = 20_000;
@@ -62,11 +62,53 @@ pub fn in_paint_order(
         .chain(marks.iter().filter(move |m| selected == Some(m.index)))
 }
 
+// 1 種類につき、通常・絞り込み対象外とそれぞれの選択状態を並べる。
+const PALETTE: [(&str, Color32); 4] = [
+    ("山頂", Color32::from_rgb(23, 107, 82)),
+    ("ランドマーク", Color32::from_rgb(145, 62, 199)),
+    ("ダム", Color32::from_rgb(224, 100, 12)),
+    ("湖沼", Color32::from_rgb(21, 103, 222)),
+];
+const STATES: usize = 4;
+const SPRITES: usize = PALETTE.len() * STATES;
+
+fn category(kind: PointKind) -> usize {
+    match kind {
+        PointKind::Peak | PointKind::Other => 0,
+        PointKind::Landmark => 1,
+        PointKind::Dam => 2,
+        PointKind::Lake => 3,
+    }
+}
+
+pub fn legend(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        for (name, color) in PALETTE {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(12., 14.), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 5., color);
+                ui.label(name);
+            });
+        }
+    });
+}
+
 pub fn style(
     zoom: f64,
     matched: bool,
     visible_count: usize,
     active: bool,
+    kind: PointKind,
+) -> (f32, Color32, Stroke) {
+    marker_style(zoom, matched, visible_count, active, PALETTE[category(kind)].1)
+}
+
+fn marker_style(
+    zoom: f64,
+    matched: bool,
+    visible_count: usize,
+    active: bool,
+    color: Color32,
 ) -> (f32, Color32, Stroke) {
     let radius: f32 = if !matched {
         if zoom < 8. {
@@ -86,12 +128,12 @@ pub fn style(
     if active {
         return (
             (radius + 4.).max(10.),
-            Color32::from_rgb(255, 223, 239),
+            color,
             Stroke::new(4_f32, Color32::from_rgb(192, 37, 117)),
         );
     }
     let (r, g, b, a) = if matched {
-        (23, 107, 82, 217)
+        (color.r(), color.g(), color.b(), 217)
     } else {
         (133, 141, 150, 89)
     };
@@ -109,7 +151,7 @@ pub fn style(
 
 pub struct Sprites {
     texture: egui::TextureHandle,
-    styles: [(f32, Color32, Stroke); 4],
+    styles: [(f32, Color32, Stroke); SPRITES],
     pixels_per_point: f32,
     side: f32,
 }
@@ -122,12 +164,10 @@ impl Sprites {
         count: usize,
     ) -> &'a Self {
         let density = ctx.pixels_per_point();
-        let styles = [
-            style(zoom, false, count, false),
-            style(zoom, true, count, false),
-            style(zoom, false, count, true),
-            style(zoom, true, count, true),
-        ];
+        let styles = std::array::from_fn(|i| {
+            let state = i % STATES;
+            marker_style(zoom, state & 1 != 0, count, state & 2 != 0, PALETTE[i / STATES].1)
+        });
         if cache
             .as_ref()
             .is_none_or(|atlas| atlas.pixels_per_point != density || atlas.styles != styles)
@@ -139,7 +179,7 @@ impl Sprites {
                 .map(|(r, _, s)| r + s.width)
                 .fold(0_f32, f32::max);
             let side = 2 * ((radius * density).ceil() as u32 + 2);
-            let mut pixmap = skia::Pixmap::new(side * 4, side).expect("地点マーカーのテクスチャ");
+            let mut pixmap = skia::Pixmap::new(side * SPRITES as u32, side).expect("地点マーカーのテクスチャ");
             let center = side as f32 / 2.;
             let mut paint = skia::Paint {
                 anti_alias: true,
@@ -171,7 +211,7 @@ impl Sprites {
                 }
             }
             let image = egui::ColorImage::from_rgba_premultiplied(
-                [side as usize * 4, side as usize],
+                [side as usize * SPRITES, side as usize],
                 pixmap.data(),
             );
             *cache = Some(Self {
@@ -186,20 +226,22 @@ impl Sprites {
 
     pub fn mesh(
         &self,
-        positions: impl Iterator<Item = (egui::Pos2, bool, bool)>,
+        positions: impl Iterator<Item = (egui::Pos2, bool, bool, PointKind)>,
         count: usize,
     ) -> egui::Mesh {
         let mut mesh = egui::Mesh::with_texture(self.texture.id());
         mesh.vertices.reserve(count * 4);
         mesh.indices.reserve(count * 6);
-        for (position, matched, active) in positions {
+        for (position, matched, active, kind) in positions {
             if !position.is_finite() {
                 continue;
             }
-            let u = (usize::from(matched) + 2 * usize::from(active)) as f32 / 4.;
+            let state = usize::from(matched) + 2 * usize::from(active);
+            let width = 1. / SPRITES as f32;
+            let u = (category(kind) * STATES + state) as f32 * width;
             mesh.add_rect_with_uv(
                 egui::Rect::from_center_size(position, egui::Vec2::splat(self.side)),
-                egui::Rect::from_min_max(egui::pos2(u, 0.), egui::pos2(u + 0.25, 1.)),
+                egui::Rect::from_min_max(egui::pos2(u, 0.), egui::pos2(u + width, 1.)),
                 Color32::WHITE,
             );
         }
@@ -221,9 +263,9 @@ mod tests {
         let sprites = Sprites::update(&mut cache, &ctx, 12., 100);
         let mesh = sprites.mesh(
             [
-                (egui::pos2(20., 30.), true, false),
-                (egui::pos2(f32::INFINITY, f32::INFINITY), true, false),
-                (egui::pos2(f32::NAN, 0.), true, false),
+                (egui::pos2(20., 30.), true, false, PointKind::Peak),
+                (egui::pos2(f32::INFINITY, f32::INFINITY), true, false, PointKind::Peak),
+                (egui::pos2(f32::NAN, 0.), true, false, PointKind::Peak),
             ]
             .into_iter(),
             3,
@@ -232,6 +274,33 @@ mod tests {
         assert_eq!(mesh.indices.len(), 6);
         assert!(mesh.vertices.iter().all(|vertex| vertex.pos.is_finite()));
     }
+    #[test]
+    fn marker_colors_and_texture_regions_follow_point_type() {
+        let ctx = egui::Context::default();
+        let mut cache = None;
+        let sprites = Sprites::update(&mut cache, &ctx, 12., 100);
+        let mut colors = std::collections::HashSet::new();
+        for (i, name) in ["peak", "landmark", "dam", "lake"].iter().enumerate() {
+            let p: crate::points::Point = serde_json::from_value(serde_json::json!({
+                "id": name, "type": name, "latitude": 36., "longitude": 138., "name": name
+            })).unwrap();
+            let kind = p.kind();
+            assert!(colors.insert(style(12., true, 100, false, kind).1));
+            for active in [false, true] {
+                let mesh = sprites.mesh(std::iter::once((egui::Pos2::ZERO, true, active, kind)), 1);
+                let slot = (mesh.vertices[0].uv.x * SPRITES as f32) as usize;
+                assert_eq!(slot / STATES, i);
+                let expected = style(12., true, 100, active, kind);
+                assert_eq!(sprites.styles[slot], expected);
+                if active {
+                    assert_eq!(expected.1, PALETTE[i].1);
+                    assert_eq!(expected.2.color, Color32::from_rgb(192, 37, 117));
+                }
+            }
+            assert_eq!(style(12., false, 100, false, kind), sprites.styles[0]);
+        }
+    }
+
     #[test]
     fn html_marker_sizes() {
         for (zoom, matched, count, selected, radius) in [
@@ -245,7 +314,7 @@ mod tests {
             (5., false, 5, true, 10.),
             (5., true, 5, true, 11.),
         ] {
-            assert_eq!(style(zoom, matched, count, selected).0, radius);
+            assert_eq!(style(zoom, matched, count, selected, PointKind::Peak).0, radius);
         }
     }
     #[test]
