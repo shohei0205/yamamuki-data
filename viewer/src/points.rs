@@ -384,6 +384,10 @@ impl Points {
         Ok(result)
     }
 
+    pub fn file_index(&self, index: usize) -> usize {
+        self.entries[index].file
+    }
+
     pub fn file(&self, index: usize) -> &PointFile {
         &self.files[self.entries[index].file]
     }

@@ -1313,9 +1313,6 @@ impl Viewer {
             return;
         };
         self.list.update_files(points);
-        if let Some(index) = self.selected {
-            self.list.reveal(index);
-        }
         self.locations_pending = true;
         ctx.request_repaint();
     }
@@ -2132,7 +2129,10 @@ impl Viewer {
             self.marker_popup = hovered.is_some();
             if let Some(mark) = hovered {
                 self.selected = Some(mark.index);
-                self.list.reveal(mark.index);
+                if self.list.clear_filter_to_reveal(points, mark.index) {
+                    self.mark_view = None;
+                }
+                self.list.reveal(points, mark.index);
             }
             painter.ctx().request_repaint();
         }
@@ -3025,7 +3025,7 @@ impl eframe::App for Viewer {
                     if self.list.clear_filter_to_reveal(points, target) {
                         self.mark_view = None;
                     }
-                    self.list.reveal(target);
+                    self.list.reveal(points, target);
                     self.selected = Some(target);
                     let point = points.point(target);
                     self.view.center = points::project(point.latitude, point.longitude);

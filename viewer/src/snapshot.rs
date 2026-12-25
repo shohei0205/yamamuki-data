@@ -56,6 +56,8 @@ pub(crate) struct Snapshot {
     points: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     point_files: Vec<(PathBuf, bool)>,
+    #[serde(default)]
+    point_tab: usize,
     selected: Option<usize>,
     pin: Option<[f64; 2]>,
     pin_elevation: Option<([f64; 2], f64)>,
@@ -217,6 +219,7 @@ impl Viewer {
             show_names: self.show_point_names,
             show_markers: self.show_point_markers,
             points: self.points.as_ref().map(|p| p.files[0].path.canonicalize()).transpose()?,
+            point_tab: self.list.active_tab(),
             point_files: self.points.iter()
                 .flat_map(|p| &p.files)
                 .map(|file| Ok((file.path.canonicalize()?, file.enabled)))
@@ -415,6 +418,7 @@ impl Viewer {
         self.marks.clear();
         if let Some(points) = &self.points {
             self.list.reset(points);
+            self.list.select_tab(s.point_tab);
         }
         self.selected = s
             .selected
@@ -612,18 +616,21 @@ mod tests {
         v.add_points(&ctx, Points::open(&peaks)?);
         let mut old = serde_json::to_value(v.capture_snapshot()?)?;
         old.as_object_mut().unwrap().remove("point_files");
+        old.as_object_mut().unwrap().remove("point_tab");
         assert_eq!(prepare_value(serde_json::from_value(old)?)?.points.unwrap().len(), 1);
 
         v.selected = Some(0);
         let towers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../points/landmarks/landmarks.json");
         v.add_points(&ctx, Points::open(&towers)?);
         v.points.as_mut().unwrap().files[1].enabled = false;
+        v.list.select_tab(1);
         let path = dir.path().join("points.snapshot.json.gz");
         v.save_snapshot(&path)?;
         let mut replay = Viewer::new(&ctx, reqwest::blocking::Client::new(), None);
         replay.restore_snapshot(&ctx, None, prepare(&path)?)?;
         let points = replay.points.as_ref().unwrap();
         assert_eq!(points.files.len(), 2);
+        assert_eq!(replay.list.active_tab(), 1);
         assert_eq!(points.point(replay.selected.unwrap()).id, "p");
         assert_eq!(points.len(), 4);
         assert_eq!(points.marks(points.bounds, 1.).len(), 1);
