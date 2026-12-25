@@ -54,6 +54,10 @@ pub(crate) struct Snapshot {
     show_names: bool,
     show_markers: bool,
     points: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    point_files: Vec<(PathBuf, bool)>,
+    #[serde(default)]
+    point_tab: usize,
     selected: Option<usize>,
     pin: Option<[f64; 2]>,
     pin_elevation: Option<([f64; 2], f64)>,
@@ -119,14 +123,21 @@ pub(crate) fn prepare_value(mut snapshot: Snapshot) -> Result<Prepared> {
         "描画領域が不正です"
     );
     let terrain = snapshot.terrain.take().map(|s| s.prepare()).transpose()?;
-    let points = snapshot
-        .points
-        .as_ref()
-        .map(|p| match read_file(p.clone())? {
-            OpenedFile::Points(v) => Ok(v),
-            _ => Err(anyhow::anyhow!("地点データではありません")),
-        })
-        .transpose()?;
+    let mut points: Option<Points> = None;
+    let files = if snapshot.point_files.is_empty() {
+        snapshot.points.take().into_iter().map(|p| (p, true)).collect()
+    } else {
+        std::mem::take(&mut snapshot.point_files)
+    };
+    for (path, enabled) in files {
+        let mut next = Points::open(&path)?;
+        next.files[0].enabled = enabled;
+        if let Some(all) = &mut points {
+            all.append(next);
+        } else {
+            points = Some(next);
+        }
+    }
     let surfaces = snapshot
         .surfaces
         .iter()
@@ -207,7 +218,12 @@ impl Viewer {
             show_terrain: self.show_terrain,
             show_names: self.show_point_names,
             show_markers: self.show_point_markers,
-            points: self.source.as_ref().map(|p| p.canonicalize()).transpose()?,
+            points: self.points.as_ref().map(|p| p.files[0].path.canonicalize()).transpose()?,
+            point_tab: self.list.active_tab(),
+            point_files: self.points.iter()
+                .flat_map(|p| &p.files)
+                .map(|file| Ok((file.path.canonicalize()?, file.enabled)))
+                .collect::<Result<_>>()?,
             selected: self.selected,
             pin: self.map_pin,
             pin_elevation: self.map_pin_elevation,
@@ -393,16 +409,26 @@ impl Viewer {
             surface.restore_options(options)?;
             self.surfaces.push(surface);
         }
-        self.points = points.map(Arc::new);
-        self.source = s.points;
+        self.points = points;
+        self.point_info = None;
+        self.detail = point_detail::Detail::default();
+        self.list = point_list::PointList::default();
+        self.marker_popup = false;
+        self.marker_mesh = None;
+        self.marks.clear();
         if let Some(points) = &self.points {
             self.list.reset(points);
+            self.list.select_tab(s.point_tab);
         }
         self.selected = s
             .selected
             .filter(|i| self.points.as_ref().is_some_and(|p| *i < p.len()));
         self.view = s.view;
         self.observer = s.observer;
+        if let Some(observer) = &mut self.observer {
+            observer.point_index = observer.point_index
+                .filter(|i| self.points.as_ref().is_some_and(|p| *i < p.len()));
+        }
         self.map_source = s.map_source;
         self.map_levels = s.map_levels;
         self.haze = s.haze;
@@ -427,6 +453,7 @@ impl Viewer {
         self.map_hit_job = None;
         self.observer_height_job = None;
         self.location_job = None;
+        self.locations_pending = false;
         self.loading_surface = None;
         self.mark_view = None;
         self.snapshot_canvas = Some(s.canvas_size);
@@ -580,6 +607,37 @@ mod tests {
             restored.active_terrain().unwrap().label(),
             viewer.terrain.as_ref().unwrap().label(),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_keeps_all_point_files_visibility_and_selection() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(&ctx, reqwest::blocking::Client::new(), None);
+        let dir = tempfile::tempdir()?;
+        let peaks = dir.path().join("peaks.json");
+        std::fs::write(&peaks, r#"[{"id":"p","name":"山","latitude":36,"longitude":139}]"#)?;
+        v.add_points(&ctx, Points::open(&peaks)?);
+        let mut old = serde_json::to_value(v.capture_snapshot()?)?;
+        old.as_object_mut().unwrap().remove("point_files");
+        old.as_object_mut().unwrap().remove("point_tab");
+        assert_eq!(prepare_value(serde_json::from_value(old)?)?.points.unwrap().len(), 1);
+
+        v.selected = Some(0);
+        let towers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../points/landmarks/landmarks.json");
+        v.add_points(&ctx, Points::open(&towers)?);
+        v.points.as_mut().unwrap().files[1].enabled = false;
+        v.list.select_tab(1);
+        let path = dir.path().join("points.snapshot.json.gz");
+        v.save_snapshot(&path)?;
+        let mut replay = Viewer::new(&ctx, reqwest::blocking::Client::new(), None);
+        replay.restore_snapshot(&ctx, None, prepare(&path)?)?;
+        let points = replay.points.as_ref().unwrap();
+        assert_eq!(points.files.len(), 2);
+        assert_eq!(replay.list.active_tab(), 1);
+        assert_eq!(points.point(replay.selected.unwrap()).id, "p");
+        assert_eq!(points.len(), 4);
+        assert_eq!(points.marks(points.bounds, 1.).len(), 1);
         Ok(())
     }
 

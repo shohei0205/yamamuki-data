@@ -140,6 +140,8 @@ fn observer_height(point: f64, terrain: Option<f64>, from_pin: bool, offset: f64
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Observer {
+    #[serde(skip)]
+    turn: Option<ObserverTurn>,
     from_pin: bool,
     point_index: Option<usize>,
     terrain_elevation: Option<f64>,
@@ -243,7 +245,7 @@ struct Viewer {
     surface_palette: surface_palette::Palette,
     lod_renderer: Option<lod_fade::Renderer>,
     show_online_map: bool,
-    points: Option<Arc<Points>>,
+    points: Option<Points>,
     show_point_markers: bool,
     point_coverage_visibility: coverage::Visibility,
     observer_eye_offset: f64,
@@ -252,6 +254,7 @@ struct Viewer {
     client: reqwest::blocking::Client,
     boundaries: Arc<boundaries::BoundaryCache>,
     location_job: Option<mpsc::Receiver<Result<Vec<boundaries::Location>>>>,
+    locations_pending: bool,
     detail: point_detail::Detail,
     list: point_list::PointList,
     layer_list_height: Option<f32>,
@@ -276,8 +279,8 @@ struct Viewer {
     range_finished_at: Option<std::time::Instant>,
     range_bounds: Option<[[f64; 2]; 2]>,
     show_range_zones: bool,
-    show_point_file_info: bool,
-    source: Option<PathBuf>,
+    point_info: Option<usize>,
+    file_queue: std::collections::VecDeque<(PathBuf, bool)>,
     surfaces: Vec<surface::Surface>,
     elevation_preferences: surface::ElevationPreferences,
     elevation: Option<elevation::Layer>,
@@ -383,19 +386,11 @@ impl Viewer {
             }
             SettingsSection::Points => {
                 if let Some(points) = &self.points {
-                    let name = self
-                        .source
-                        .as_ref()
-                        .and_then(|path| path.file_name())
-                        .map(|name| name.to_string_lossy())
-                        .unwrap_or_else(|| "地点".into());
-                    if let Some(bounds) =
-                        points
-                            .info
-                            .coverage
-                            .menu(ui, &mut self.point_coverage_visibility, &name)
-                    {
-                        self.coverage_fit = Some(bounds);
+                    for file in &points.files {
+                        let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                        if let Some(bounds) = file.info.coverage.menu(ui, &mut self.point_coverage_visibility, &name) {
+                            self.coverage_fit = Some(bounds);
+                        }
                     }
                 } else {
                     self.point_coverage_visibility.controls(ui, true);
@@ -689,6 +684,7 @@ impl Viewer {
             client,
             boundaries: Arc::default(),
             location_job: None,
+            locations_pending: false,
             detail: point_detail::Detail::default(),
             points: None,
             show_point_markers: true,
@@ -719,8 +715,8 @@ impl Viewer {
             range_finished_at: None,
             range_bounds: None,
             show_range_zones: true,
-            show_point_file_info: false,
-            source: None,
+            point_info: None,
+            file_queue: Default::default(),
             surfaces: Vec::new(),
             elevation_preferences: surface::ElevationPreferences::default(),
             elevation: None,
@@ -799,6 +795,36 @@ impl Viewer {
             if let Some(rect) = outer_rect.filter(|rect| rect.min.is_finite()) {
                 self.normal_window_position = Some(rect.min);
             }
+        }
+    }
+
+    fn queue_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, dropped: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.file_queue.is_empty() && self.loading.is_none() {
+            self.error = None;
+        }
+        self.file_queue.extend(paths.into_iter().map(|path| (path, dropped)));
+        ctx.request_repaint();
+    }
+
+    fn open_next_file(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() || self.loading_surface.is_some() || self.coarse_download_prompt.is_some() {
+            return;
+        }
+        while let Some((path, dropped)) = self.file_queue.pop_front() {
+            if self.points.as_ref().is_some_and(|points| points.contains_path(&path)) {
+                continue;
+            }
+            let previous = self.error.take();
+            self.open(ctx, path);
+            self.loading_from_drop = dropped;
+            if self.error.is_none() {
+                self.error = previous;
+            }
+            ctx.request_repaint();
+            break;
         }
     }
 
@@ -1221,60 +1247,100 @@ impl Viewer {
                 }
             }
             Ok(OpenedFile::Points(points)) => {
-                self.source = Some(path);
-                self.show_point_markers = true;
-                self.show_point_file_info = false;
-                self.list.reset(&points);
-                let points = Arc::new(points);
-                self.points = Some(Arc::clone(&points));
-                self.detail = point_detail::Detail::default();
-                let (sender, receiver) = mpsc::channel();
-                self.location_job = Some(receiver);
-                let cache = Arc::clone(&self.boundaries);
-                let client = self.client.clone();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let coordinates: Vec<_> = (0..points.len())
-                        .map(|i| {
-                            let point = points.point(i);
-                            [point.longitude, point.latitude]
-                        })
-                        .collect();
-                    let _ = sender.send(cache.lookup(&client, &coordinates));
-                    ctx.request_repaint();
-                });
-                self.selected = None;
-                self.marker_popup = false;
-                self.map_pin = None;
-                self.mark_view = None;
+                self.add_points(ctx, points);
             }
             Err(error) => {
                 self.range_loading = None;
-                self.error = Some(format!("{error:#}"));
+                let message = format!("{} を開けません。{error:#}", path.display());
+                self.error = Some(match self.error.take() {
+                    Some(previous) => format!("{previous}\n{message}"),
+                    None => message,
+                });
             }
         }
     }
 
-    fn close_points(&mut self) {
-        if self
-            .observer
-            .as_ref()
-            .is_some_and(|observer| !observer.from_pin)
-        {
-            self.leave_observer();
+    fn add_points(&mut self, ctx: &egui::Context, incoming: Points) {
+        if let Some(points) = &mut self.points {
+            if points.contains_path(&incoming.files[0].path) {
+                return;
+            }
+            let mut indices = [self.selected, self.observer.as_ref().and_then(|o| o.point_index)]
+                .map(|index| index.map(|i| points.source_index(i)));
+            points.append(incoming);
+            indices = indices.map(|source| source.and_then(|s| points.index_of_source(s)));
+            self.selected = indices[0];
+            if let Some(observer) = &mut self.observer {
+                observer.point_index = indices[1];
+            }
+        } else {
+            self.points = Some(incoming);
+            self.show_point_markers = true;
+            self.map_pin = None;
         }
-        self.points = None;
-        self.source = None;
+        self.refresh_points(ctx);
+    }
+
+    fn close_point_file(&mut self, ctx: &egui::Context, file: usize) {
+        let Some(points) = &mut self.points else { return };
+        let first: usize = points.files[..file].iter().map(|f| f.count).sum();
+        let end = first + points.files[file].count;
+        let sources = [self.selected, self.observer.as_ref().and_then(|o| o.point_index)]
+            .map(|index| index.map(|i| points.source_index(i)));
+        if points.files.len() == 1 {
+            self.points = None;
+        } else {
+            points.remove_file(file);
+        }
+        let [selected, origin] = sources.map(|source| {
+            let source = source.filter(|s| !(first..end).contains(s))?;
+            self.points.as_ref()?.index_of_source(
+                if source < first { source } else { source - (end - first) },
+            )
+        });
+        self.selected = selected;
+        if let Some(observer) = &mut self.observer {
+            // 元のファイルを閉じても視点の位置と標高は残す。
+            observer.point_index = origin;
+        }
+        self.refresh_points(ctx);
+    }
+
+    fn refresh_points(&mut self, ctx: &egui::Context) {
+        self.point_info = None;
         self.location_job = None;
-        self.show_point_file_info = false;
-        self.selected = None;
         self.marker_popup = false;
         self.detail = point_detail::Detail::default();
-        self.list = point_list::PointList::default();
         self.marks.clear();
         self.marker_mesh = None;
         self.marker_sprites = None;
         self.mark_view = None;
+        let Some(points) = &self.points else {
+            self.list = point_list::PointList::default();
+            return;
+        };
+        self.list.update_files(points);
+        self.locations_pending = true;
+        ctx.request_repaint();
+    }
+
+    // 複数選択時は途中の地点集合ごとに行政区域を調べ直さない。
+    fn lookup_locations(&mut self, ctx: &egui::Context) {
+        self.locations_pending = false;
+        let Some(points) = &self.points else { return };
+        let coordinates: Vec<_> = (0..points.len()).map(|i| {
+            let point = points.point(i);
+            [point.longitude, point.latitude]
+        }).collect();
+        let (sender, receiver) = mpsc::channel();
+        self.location_job = Some(receiver);
+        let cache = Arc::clone(&self.boundaries);
+        let client = self.client.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(cache.lookup(&client, &coordinates));
+            ctx.request_repaint();
+        });
     }
 
     fn active_terrain(&self) -> Option<&yamamuki_terrain_view::TerrainView> {
@@ -1359,6 +1425,17 @@ impl Viewer {
             }
         }
     }
+    fn focus_point(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(points) = &self.points else { return };
+        self.selected = Some(index);
+        if let Some(observer) = &mut self.observer {
+            observer.start_turn(ctx);
+        } else {
+            let point = points.point(index);
+            self.view.center = points::project(point.latitude, point.longitude);
+        }
+    }
+
     fn enter_observer(&mut self) {
         let Some((world, elevation)) =
             self.selected
@@ -1373,11 +1450,30 @@ impl Viewer {
         else {
             return;
         };
-        self.enter_observer_at(world, elevation, false, None);
+        if let Some(observer) = &mut self.observer {
+            let previous = observer.point_index.zip(self.points.as_ref()).map(|(index, points)| {
+                let point = points.point(index);
+                points::project(point.latitude, point.longitude)
+            });
+            observer.world = observer_relocated_world(observer.world, previous, world);
+            observer.from_pin = false;
+            observer.point_index = self.selected;
+            observer.elevation = elevation;
+            observer.turn = None;
+            observer.terrain_elevation = None;
+            observer.camera_ground_elevation = None;
+            observer.height_revision = None;
+            self.observer_height_job = None;
+            self.marker_popup = false;
+            self.mark_view = None;
+        } else {
+            self.enter_observer_at(world, elevation, false, None);
+        }
     }
     fn enter_observer_at(&mut self, world: [f64; 2], elevation: f64, from_pin: bool, yaw: Option<f64>) {
         let terrain = self.terrain.as_ref().filter(|_| self.show_terrain);
         self.observer = Some(Observer {
+            turn: None,
             from_pin,
             point_index: if from_pin { None } else { self.selected },
             terrain_elevation: if terrain.is_none() {
@@ -1478,20 +1574,16 @@ impl Viewer {
             }
         }
     }
-    fn pan_observer_to_anchor(
+    fn observer_anchor_angles(
         &mut self,
         rect: Rect,
         pointer: Pos2,
         anchor: yamamuki_terrain_view::Hit,
-    ) {
-        let Some(observer) = self.observer.clone() else {
-            return;
-        };
+    ) -> Option<[f64; 2]> {
+        let observer = self.observer.clone()?;
         let height = observer.height();
         let roll = self.photo_overlay.as_ref().map_or(0., |p| f64::from(p.roll).to_radians());
-        let Some(terrain) = self.active_terrain_mut() else {
-            return;
-        };
+        let terrain = self.active_terrain_mut()?;
         terrain.set_rolled_observer_camera(
             observer.world,
             height,
@@ -1502,61 +1594,54 @@ impl Viewer {
             observer.panorama_aspect > 0.,
             rect,
         );
-        if let Some([yaw, pitch]) =
-            terrain
-                .projection()
-                .observer_grab_angles(rect, anchor.world, anchor.height, pointer)
-        {
-            let observer = self.observer.as_mut().unwrap();
+        terrain.projection().observer_grab_angles(rect, anchor.world, anchor.height, pointer)
+    }
+
+    fn pan_observer(&mut self, rect: Rect, pointer: Pos2, delta: egui::Vec2) {
+        // ドラッグ開始後に古い画面の読み戻しで視点が跳ねないよう、ここでつかむ位置を決める。
+        self.drag_hit_job = None;
+        let angles = self.drag_anchor.and_then(|hit| self.observer_anchor_angles(rect, pointer, hit));
+        let Some(observer) = self.observer.as_mut() else { return };
+        if let Some([yaw, pitch]) = angles {
             observer.yaw = yaw;
             observer.pitch = pitch;
+        } else {
+            // 地面の座標が取れないときも、空と同じ感度で見回せるようにする。
+            self.drag_anchor = None;
+            let radians_per_pixel = 2. * (observer.fov / 2.).tan() / f64::from(rect.height().max(1.));
+            observer.yaw += f64::from(delta.x) * radians_per_pixel;
+            observer.pitch = (observer.pitch - f64::from(delta.y) * radians_per_pixel).clamp(-1.5, 1.5);
         }
     }
-    fn refresh_observer_point(&mut self) {
-        if self.observer.is_none() {
+
+    fn update_observer_turn(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(observer) = &mut self.observer else { return };
+        let Some(turn) = observer.turn else { return };
+        let Some((index, points)) = self.selected.zip(self.points.as_ref())
+            .filter(|(i, _)| Some(*i) != observer.point_index && self.photo_overlay.is_none())
+        else {
+            observer.turn = None;
+            return;
+        };
+        if observer.terrain_elevation.is_none() {
             return;
         }
-        if self
-            .observer
-            .as_ref()
-            .is_some_and(|observer| observer.from_pin)
-        {
+        let Some([yaw, pitch]) = observer.target_angles(points.point(index)) else {
+            observer.turn = None;
             return;
+        };
+        let t = ((now - turn.start) / 0.35).clamp(0., 1.);
+        let fraction = t * t * (3. - 2. * t);
+        let delta = yaw - turn.yaw;
+        observer.yaw = turn.yaw + delta.sin().atan2(delta.cos()) * fraction;
+        observer.pitch = turn.pitch + (pitch - turn.pitch) * fraction;
+        if t >= 1. {
+            observer.turn = None;
+        } else {
+            ctx.request_repaint();
         }
-        let point = self
-            .selected
-            .zip(self.points.as_ref())
-            .and_then(|(index, points)| {
-                let point = points.point(index);
-                point
-                    .elevation_m
-                    .filter(|v| v.is_finite())
-                    .map(|z| (points::project(point.latitude, point.longitude), z))
-            });
-        if point.is_none() {
-            self.leave_observer();
-            return;
-        }
-        let (world, elevation) = point.unwrap();
-        let previous_origin = self.observer.as_ref().and_then(|observer| {
-            observer
-                .point_index
-                .zip(self.points.as_ref())
-                .map(|(index, points)| {
-                    let point = points.point(index);
-                    points::project(point.latitude, point.longitude)
-                })
-        });
-        let observer = self.observer.as_mut().unwrap();
-        if observer.point_index != self.selected {
-            observer.terrain_elevation = None;
-            observer.camera_ground_elevation = None;
-            observer.height_revision = None;
-            observer.world = observer_relocated_world(observer.world, previous_origin, world);
-        }
-        observer.point_index = self.selected;
-        observer.elevation = elevation;
     }
+
     fn update_observer_height(&mut self, ctx: &egui::Context) {
         if !self.show_terrain || self.terrain.is_none() {
             self.observer_height_job = None;
@@ -1695,6 +1780,16 @@ impl Viewer {
         }
         (failed, water_ready)
     }
+    fn scenery_target(&self) -> Option<usize> {
+        let observer = self.observer.as_ref()?;
+        self.selected.filter(|&index| {
+            self.photo_overlay.is_none()
+                && Some(index) != observer.point_index
+                && self.list.matches(index)
+                && self.points.as_ref().is_some_and(|p| p.file(index).enabled)
+        })
+    }
+
     fn terrain_base(
         &mut self,
         ui: &egui::Ui,
@@ -1705,6 +1800,30 @@ impl Viewer {
         let Some(state) = state else {
             return false;
         };
+        let show = self.photo_overlay.as_ref().filter(|_| self.observer.is_some())
+            .map_or(self.show_point_markers, |photo| photo.names);
+        let target = self.scenery_target();
+        let mut landmarks = Vec::new();
+        let mut focus = None;
+        if let Some(points) = self.points.as_ref().filter(|_| show) {
+            for &index in &points.landmark_indices {
+                if points.file(index).enabled && self.list.matches(index)
+                    && let Some(building) = points.point(index).landmark()
+                {
+                    if Some(index) == target {
+                        focus = Some(landmarks.len());
+                    }
+                    landmarks.push(building);
+                }
+            }
+        }
+        self.active_terrain_mut().unwrap().set_landmarks(landmarks, focus);
+        let haze = if self.haze.enabled {
+            self.haze.strength
+        } else {
+            0.
+        };
+        self.active_terrain_mut().unwrap().set_haze_strength(haze);
         if self.active_terrain().unwrap().level_colors() {
             self.active_terrain_mut()
                 .unwrap()
@@ -1723,12 +1842,6 @@ impl Viewer {
                 .set_materials([None, None, None]);
             return false;
         }
-        let haze = if self.haze.enabled {
-            self.haze.strength
-        } else {
-            0.
-        };
-        self.active_terrain_mut().unwrap().set_haze_strength(haze);
         // これはタイル取得の座標系だけで、画像へのラスタライズは行わない。
         let size = rect.width().max(rect.height()).max(1.);
         let material_rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size, size));
@@ -1900,8 +2013,11 @@ impl Viewer {
             projection.as_ref().map_or_else(
                 || view.screen(rect, mark.world),
                 |p| {
-                    let height = if photo.is_some() {
-                        points.point(mark.index).elevation_m.filter(|v| v.is_finite())
+                    let point = points.point(mark.index);
+                    let height = if let Some(b) = point.landmark() {
+                        Some(b.summit())
+                    } else if photo.is_some() {
+                        point.elevation_m.filter(|v| v.is_finite())
                     } else {
                         Some(2.)
                     };
@@ -1926,9 +2042,11 @@ impl Viewer {
             {
                 marks.retain(|mark| rect.contains(screen(*mark)));
             }
-            self.marks = markers::displayed(marks, points.len(), self.selected);
+            self.marks = markers::displayed(marks, points.len(), self.selected, &points.landmark_indices);
             self.mark_view = Some(current);
         }
+        let target = self.scenery_target();
+        let mut hidden_target = None;
         let mut visible_marks = self.marks.clone();
         let mut projected = std::collections::HashMap::new();
         if self.show_terrain {
@@ -1936,17 +2054,24 @@ impl Viewer {
                 let queries = self
                     .marks
                     .iter()
-                    .map(|mark| [mark.world[0], mark.world[1], 0.])
+                    .map(|mark| {
+                        let [x, y] = mark.world;
+                        if Some(mark.index) == target {
+                            return point_list::list_elevation(points.point(mark.index))
+                                .map_or([x, y, 0., -1.], |z| [x, y, z, 2.]);
+                        }
+                        match points.point(mark.index).landmark() {
+                            Some(b) => [x, y, b.summit(), 1.],
+                            None => [x, y, 0., 0.],
+                        }
+                    })
                     .collect::<Vec<_>>();
-                if let Some(result) = terrain.point_projection(painter.ctx(), &queries) {
+                if let Some(result) = terrain.marker_projection(painter.ctx(), &queries) {
                     visible_marks = self
                         .marks
                         .iter()
                         .zip(result)
                         .filter_map(|(mark, value)| {
-                            if value[3] < 0.5 {
-                                return None;
-                            }
                             let position = egui::pos2(
                                 rect.left() + value[0] * rect.width(),
                                 rect.top() + value[1] * rect.height(),
@@ -1954,11 +2079,17 @@ impl Viewer {
                             if !position.is_finite() || !rect.contains(position) {
                                 return None;
                             }
+                            if value[3] < 0.5 {
+                                if value[3] < 0. && Some(mark.index) == target {
+                                    hidden_target = Some((position, mark.index));
+                                }
+                                return None;
+                            }
                             projected.insert(mark.index, position);
                             Some(*mark)
                         })
                         .collect();
-                    visible_marks = markers::displayed(visible_marks, points.len(), self.selected);
+                    visible_marks = markers::displayed(visible_marks, points.len(), self.selected, &points.landmark_indices);
                 } else {
                     visible_marks.clear();
                 }
@@ -2003,8 +2134,13 @@ impl Viewer {
             }
         }
 
+        let mut occupied = Vec::<Rect>::new();
+        if let Some((position, index)) = hidden_target {
+            occupied.push(Self::paint_hidden_target(
+                painter, rect, position, &points.point(index).name, self.view.zoom, count,
+            ));
+        }
         if photo.is_some() || self.show_point_names {
-            let mut occupied = Vec::<Rect>::new();
             for mark in markers::in_paint_order(marks, self.selected).rev() {
                 if occupied.len() >= 400 {
                     break;
@@ -2058,7 +2194,13 @@ impl Viewer {
             self.marker_popup = hovered.is_some();
             if let Some(mark) = hovered {
                 self.selected = Some(mark.index);
-                self.list.reveal(mark.index);
+                if let Some(observer) = &mut self.observer {
+                    observer.start_turn(painter.ctx());
+                }
+                if self.list.clear_filter_to_reveal(points, mark.index) {
+                    self.mark_view = None;
+                }
+                self.list.reveal(points, mark.index);
             }
             painter.ctx().request_repaint();
         }
@@ -2075,15 +2217,13 @@ impl Viewer {
                 .copied()
                 .unwrap_or_else(|| view.screen(rect, world));
             if rect.contains(position) {
-                let elevation = point
-                    .elevation_m
-                    .map_or("不明".into(), |value| format!("{value} m"));
+                let elevation = point.elevation_label();
                 Self::paint_marker_label(
                     painter,
                     rect,
                     position,
                     format!(
-                        "{}\n{}\n標高 {}　ID {}",
+                        "{}\n{}\n{}　ID {}",
                         self.observer.as_ref().map_or_else(
                             || point.name.clone(),
                             |observer| {
@@ -2129,6 +2269,27 @@ impl Viewer {
             );
         }
         clicked && hovered.is_some()
+    }
+
+    fn paint_hidden_target(
+        painter: &egui::Painter, rect: Rect, position: Pos2, name: &str, zoom: f64, count: usize,
+    ) -> Rect {
+        let (radius, fill, mut stroke) = markers::style(zoom, true, count, true);
+        stroke.color = stroke.color.gamma_multiply(0.42);
+        painter.circle(position, radius, fill.gamma_multiply(0.22), stroke);
+        let ink = appearance::INK.gamma_multiply(0.55);
+        let galley = painter.layout_no_wrap(name.to_owned(), egui::FontId::proportional(13.), ink);
+        let gap = radius + 5.;
+        let x = if position.x + gap + galley.size().x <= rect.right() {
+            position.x + gap
+        } else {
+            position.x - gap - galley.size().x
+        };
+        let origin = egui::pos2(x, position.y - galley.size().y / 2.);
+        let label = Rect::from_min_size(origin, galley.size()).expand(2.);
+        painter.rect_filled(label, 2., Color32::from_white_alpha(110));
+        painter.galley(origin, galley, ink);
+        label
     }
 
     fn paint_marker_label(
@@ -2367,11 +2528,12 @@ impl eframe::App for Viewer {
         self.photos.receive(ctx);
         self.photos.poll_batch(&mut self.photo_history);
         self.photo_export.poll(ctx);
-        if self.loading.is_none() && self.loading_surface.is_none() && self.coarse_download_prompt.is_none()
-            && let Some(path) = data_paths.into_iter().next()
-        {
-            self.open(ctx, path);
-            self.loading_from_drop = true;
+        if !data_paths.is_empty() {
+            self.queue_files(ctx, data_paths, true);
+        }
+        self.open_next_file(ctx);
+        if self.locations_pending && self.loading.is_none() && self.file_queue.is_empty() {
+            self.lookup_locations(ctx);
         }
         self.receive_pin_elevation();
         if let Some(reply) = self.map_hit_job.as_ref().and_then(|r| r.try_recv().ok()) {
@@ -2457,11 +2619,11 @@ impl eframe::App for Viewer {
                         )
                         .clicked()
                     {
-                        if let Some(path) = rfd::FileDialog::new()
+                        if let Some(paths) = rfd::FileDialog::new()
                             .add_filter("地点データ", &["json", "gz", "sqlite3", "sqlite", "db"])
-                            .pick_file()
+                            .pick_files()
                         {
-                            self.open(ctx, path);
+                            self.queue_files(ctx, paths, false);
                         }
                     }
                     if self.loading.is_some() {
@@ -2641,7 +2803,8 @@ impl eframe::App for Viewer {
         } else {
             ("layers-list", 370.)
         };
-        let mut close_points = false;
+        let mut close_points = None;
+        let mut point_visibility_changed = false;
         let mut close_terrain = false;
         let mut close_range = None;
         // 左ペインを縮めたときも、操作列の隣にレイヤー名の幅を残す。
@@ -2675,15 +2838,13 @@ impl eframe::App for Viewer {
                 let layers = egui::CollapsingHeader::new("レイヤー一覧")
                     .default_open(true)
                     .show(ui, |ui| {
-                        let point_layer = self.source.as_deref().zip(self.points.as_deref()).map(
-                            |(path, points)| surface::PointLayer {
-                                path,
-                                count: points.len(),
-                                enabled: &mut self.show_point_markers,
-                                close: &mut close_points,
-                                show_info: &mut self.show_point_file_info,
-                            },
-                        );
+                        let point_layer = self.points.as_mut().map(|points| surface::PointLayer {
+                            files: &mut points.files,
+                            enabled: &mut self.show_point_markers,
+                            close: &mut close_points,
+                            show_info: &mut self.point_info,
+                            changed: &mut point_visibility_changed,
+                        });
                         let close_surface = surface::layer_list(
                             ui,
                             &mut self.surfaces,
@@ -2807,8 +2968,11 @@ impl eframe::App for Viewer {
                     }
                     ctx.request_repaint();
                 }
-                if close_points {
-                    self.close_points();
+                if let Some(file) = close_points {
+                    self.close_point_file(ctx, file);
+                } else if point_visibility_changed {
+                    self.mark_view = None;
+                    self.marker_mesh = None;
                 }
                 if let Some(key) = close_range.take() {
                     self.close_range_source(&key);
@@ -2850,14 +3014,32 @@ impl eframe::App for Viewer {
                     } else {
                         ui.separator();
                     }
+                    if let Some(observer) = self.observer.as_ref().filter(|_| self.photo_overlay.is_none()) {
+                        let coords = points::unproject(observer.world);
+                        let origin = observer.point_index.map_or_else(
+                            || format!("{:.5}, {:.5}", coords[0], coords[1]),
+                            |index| points.point(index).name.clone(),
+                        );
+                        ui.strong(format!("視点　{origin}"));
+                        if let Some(index) = self.selected.filter(|i| Some(*i) != observer.point_index) {
+                            let point = points.point(index);
+                            ui.label(format!("注目　{}", point.name));
+                            if let Some([yaw, _]) = observer.target_angles(point) {
+                                let bearing = (-yaw).to_degrees().round().rem_euclid(360.);
+                                let km = point_detail::coordinate_distance_km(
+                                    coords, [point.latitude, point.longitude],
+                                );
+                                ui.label(format!("方位　{bearing:.0}°　距離　{km:.1} km"));
+                            }
+                        }
+                        ui.separator();
+                    }
                     let (selected, changed) = self.list.show(ui, points, self.selected);
                     if changed {
                         self.mark_view = None;
                     }
                     if let Some(index) = selected {
-                        self.selected = Some(index);
-                        let point = points.point(index);
-                        self.view.center = points::project(point.latitude, point.longitude);
+                        self.focus_point(ctx, index);
                     }
                 }
             });
@@ -2905,12 +3087,12 @@ impl eframe::App for Viewer {
         for surface in &mut self.surfaces {
             surface.show_file_info(ctx);
         }
-        if self.show_point_file_info
-            && let (Some(points), Some(path)) = (&self.points, &self.source)
-        {
-            let info = &points.info;
+        if let Some(file) = self.point_info.and_then(|i| self.points.as_ref()?.files.get(i)) {
+            let info = &file.info;
+            let path = &file.path;
+            let mut open = true;
             egui::Window::new("地点ファイルの情報")
-                .open(&mut self.show_point_file_info)
+                .open(&mut open)
                 .default_size([550., 400.])
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2922,7 +3104,7 @@ impl eframe::App for Viewer {
                         }
                         ui.label(path.display().to_string());
                         ui.label(format!("形式 {}", info.format));
-                        ui.label(format!("収録地点数 {}", points.len()));
+                        ui.label(format!("収録地点数 {}", file.count));
                         if let Some(bytes) = info.size_bytes {
                             ui.label(format!("ファイルサイズ {bytes} B"));
                         }
@@ -2935,6 +3117,9 @@ impl eframe::App for Viewer {
                         }
                     });
                 });
+            if !open {
+                self.point_info = None;
+            }
         }
         if let (Some(index), Some(points)) = (self.selected, &self.points) {
             match self.detail.show(ctx, points, &self.list, index) {
@@ -2947,17 +3132,14 @@ impl eframe::App for Viewer {
                     if self.list.clear_filter_to_reveal(points, target) {
                         self.mark_view = None;
                     }
-                    self.list.reveal(target);
-                    self.selected = Some(target);
-                    let point = points.point(target);
-                    self.view.center = points::project(point.latitude, point.longitude);
+                    self.list.reveal(points, target);
+                    self.focus_point(ctx, target);
                     ctx.request_repaint();
                 }
                 None => {}
             }
         }
         if !self.snapshot_frozen {
-            self.refresh_observer_point();
             let haze = if self.haze.enabled {
                 self.haze.strength
             } else {
@@ -2970,6 +3152,7 @@ impl eframe::App for Viewer {
         }
         if !self.snapshot_frozen {
             self.update_observer_height(ctx);
+            self.update_observer_turn(ctx, ctx.input(|i| i.time));
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(appearance::CANVAS).inner_margin(8))
@@ -3129,8 +3312,13 @@ impl eframe::App for Viewer {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if self.observer.is_some() {
-                                            (false, false, false, ui.button("俯瞰視点に戻る").clicked())
+                                        if let Some(observer) = &self.observer {
+                                            let back = ui.button("俯瞰視点に戻る").clicked();
+                                            let point = point_available
+                                                && self.photo_overlay.is_none()
+                                                && observer.point_index != self.selected
+                                                && ui.button("選択地点から見る").clicked();
+                                            (point, false, false, back)
                                         } else {
                                             let point = point_available
                                                 && ui.button("選択地点から見る").clicked();
@@ -3162,6 +3350,7 @@ impl eframe::App for Viewer {
                     });
                 if compass.clicked() && !browsing {
                     if let Some(observer) = self.observer.as_mut() {
+                        observer.turn = None;
                         observer.yaw = 0.;
                         observer.pitch = 0.;
                     } else {
@@ -3230,6 +3419,7 @@ impl eframe::App for Viewer {
                             photo.roll = (photo.roll + d.x * 0.02 + 180.).rem_euclid(360.) - 180.;
                         }
                     } else if self.observer.is_some() {
+                        self.observer.as_mut().unwrap().turn = None;
                         let d = self.photo_overlay.as_ref().map_or(d, |p| {
                             egui::emath::Rot2::from_angle(-p.roll.to_radians()) * d
                         });
@@ -3240,19 +3430,8 @@ impl eframe::App for Viewer {
                             observer.pitch =
                                 (observer.pitch + f64::from(d.y) * sensitivity).clamp(-1.5, 1.5);
                         } else if response.dragged_by(egui::PointerButton::Primary) {
-                            if let Some(anchor) = self.drag_anchor {
-                                let pointer =
-                                    response.interact_pointer_pos().unwrap_or(rect.center());
-                                self.pan_observer_to_anchor(rect, pointer, anchor);
-                            } else if self.drag_started_in_sky {
-                                self.drag_hit_job = None;
-                                let observer = self.observer.as_mut().unwrap();
-                                let radians_per_pixel = 2. * (observer.fov / 2.).tan()
-                                    / f64::from(rect.height().max(1.));
-                                observer.yaw += f64::from(d.x) * radians_per_pixel;
-                                observer.pitch = (observer.pitch - f64::from(d.y) * radians_per_pixel)
-                                    .clamp(-1.5, 1.5);
-                            }
+                            let pointer = response.interact_pointer_pos().unwrap_or(rect.center());
+                            self.pan_observer(rect, pointer, d);
                         }
                     } else if rotating {
                         self.view.orientation.orbit(d);
@@ -3426,8 +3605,8 @@ impl eframe::App for Viewer {
                 for surface in &self.surfaces {
                     surface.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref());
                 }
-                if let Some(points) = &self.points {
-                    points.info.coverage.paint_on_map(
+                for file in self.points.iter().flat_map(|p| &p.files).filter(|file| file.enabled) {
+                    file.info.coverage.paint_on_map(
                         &painter,
                         rect,
                         &self.view,
@@ -3921,14 +4100,19 @@ fn run() -> Result<()> {
                 args.next()
                     .ok_or_else(|| anyhow::anyhow!("地点ファイルを指定してください"))?,
             );
-            ensure!(args.next().is_none(), "地点ファイルは1つ指定してください");
-            println!("{} 地点を読み込みました", Points::open(&path)?.len());
+            let mut points = Points::open(&path)?;
+            for path in args.map(PathBuf::from) {
+                if !points.contains_path(&path) {
+                    points.append(Points::open(&path)?);
+                }
+            }
+            println!("{} 地点を読み込みました", points.len());
             return Ok(());
         }
         Some(path) => Some(PathBuf::from(path)),
         None => None,
     };
-    ensure!(args.next().is_none(), "ファイルは1つ指定してください");
+    let more_files = args.map(PathBuf::from).collect::<Vec<_>>();
     let client = map::client()?;
     let vsync = graphics_settings::load();
     let options = eframe::NativeOptions {
@@ -3953,6 +4137,7 @@ fn run() -> Result<()> {
             #[cfg(windows)]
             window_move::install(cc);
             let mut viewer = Viewer::new(&cc.egui_ctx, client, file);
+            viewer.queue_files(&cc.egui_ctx, more_files, false);
             viewer.photo_blend = photo_view::BlendSettings::load(cc.storage);
             viewer.photo_history = cc.storage.and_then(|s| eframe::get_value(s, photo_view::KEY)).unwrap_or_default();
             viewer.photo_history.reviews = cc.storage.and_then(|s| eframe::get_value(s, photo_view::REVIEW_KEY)).unwrap_or_default();
@@ -4061,8 +4246,32 @@ fn main() -> Result<()> {
     result
 }
 
-// 地点を選び直しても、右ドラッグで加えた水平移動量を引き継ぐ。
+#[derive(Clone, Copy)]
+struct ObserverTurn {
+    start: f64,
+    yaw: f64,
+    pitch: f64,
+}
+
 impl Observer {
+    fn start_turn(&mut self, ctx: &egui::Context) {
+        self.turn = Some(ObserverTurn {
+            start: ctx.input(|i| i.time),
+            yaw: self.yaw,
+            pitch: self.pitch,
+        });
+        ctx.request_repaint();
+    }
+
+    fn target_angles(&self, point: &points::Point) -> Option<[f64; 2]> {
+        yamamuki_terrain_view::observer_target_angles(
+            self.world,
+            self.height(),
+            points::project(point.latitude, point.longitude),
+            point_list::list_elevation(point).unwrap_or(0.),
+        )
+    }
+
     fn height(&self) -> f64 {
         observer_height(
             self.elevation,
@@ -4676,6 +4885,149 @@ mod tests {
     }
 
     #[test]
+    fn focus_turns_from_tsukuba_to_skytree_until_explicit_viewpoint_change() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../points/landmarks/landmarks.json");
+        let peaks = br#"[{"id":"p","name":"Tsukuba","latitude":36.2254,"longitude":140.1068,"elevationM":877}]"#;
+        viewer.add_points(&ctx, Points::read(&peaks[..])?);
+        viewer.focus_point(&ctx, 0);
+        let overview = viewer.view;
+        assert_eq!(overview.center, points::project(36.2254, 140.1068));
+        viewer.enter_observer();
+        viewer.add_points(&ctx, Points::open(&path)?);
+        let points = viewer.points.as_ref().unwrap();
+        let origin = points.index_of_source(0);
+        let target = points.index_of_source(1).unwrap();
+        let camera = viewer.observer.as_mut().unwrap();
+        camera.yaw = -3.;
+        camera.eye_offset = 2.;
+        camera.fov = 0.12;
+        assert_eq!(viewer.scenery_target(), None);
+        viewer.focus_point(&ctx, target);
+        assert_eq!(viewer.scenery_target(), Some(target));
+        viewer.points.as_mut().unwrap().files[1].enabled = false;
+        assert_eq!(viewer.scenery_target(), None);
+        viewer.points.as_mut().unwrap().files[1].enabled = true;
+        let start = viewer.observer.as_ref().unwrap().turn.unwrap().start;
+        viewer.update_observer_turn(&ctx, start + 0.175);
+        let halfway = viewer.observer.as_ref().unwrap().yaw;
+        assert!((-3.4..-3.).contains(&halfway));
+        viewer.update_observer_turn(&ctx, start + 0.4);
+        let camera = viewer.observer.as_ref().unwrap();
+        assert_eq!(camera.point_index, origin);
+        assert_eq!(camera.world, overview.center);
+        assert_eq!(camera.height(), 879.);
+        assert_eq!(camera.fov, 0.12);
+        assert!((0.008..0.010).contains(&camera.pitch));
+        assert!((camera.yaw - (2. * halfway + 3.)).abs() < 1e-9);
+        assert!(camera.turn.is_none());
+        viewer.close_point_file(&ctx, 1);
+        assert_eq!(viewer.selected, None);
+        assert_eq!(viewer.observer.as_ref().unwrap().point_index, Some(0));
+        viewer.add_points(&ctx, Points::open(&path)?);
+        viewer.focus_point(&ctx, viewer.points.as_ref().unwrap().index_of_source(1).unwrap());
+        viewer.enter_observer();
+        let camera = viewer.observer.as_ref().unwrap();
+        assert_eq!(camera.point_index, viewer.selected);
+        assert_eq!(camera.elevation, 1.9);
+        assert_eq!(camera.fov, 0.12);
+        viewer.leave_observer();
+        assert!(viewer.view == overview);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_point_files_preserves_observer_until_explicit_exit() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../points/landmarks/landmarks.json");
+        let peaks = br#"[{"id":"p","name":"Peak","latitude":36,"longitude":139,"elevationM":2500}]"#;
+        viewer.add_points(&ctx, Points::read(&peaks[..])?);
+        viewer.add_points(&ctx, Points::open(&path)?);
+        let overview = viewer.view;
+        viewer.selected = viewer.points.as_ref().unwrap().index_of_source(0);
+        viewer.enter_observer();
+        let camera = viewer.observer.as_mut().unwrap();
+        camera.world = points::project(36.001, 139.002);
+        camera.yaw = 1.2;
+        camera.pitch = -0.1;
+        camera.fov = 0.4;
+        camera.eye_offset = 15.;
+        let before = camera.clone();
+        for _ in 0..2 {
+            viewer.close_point_file(&ctx, 0);
+            viewer.update_observer_turn(&ctx, 1.);
+            viewer.update_observer_height(&ctx);
+            let current = viewer.observer.as_ref().expect("景色モードを維持");
+            assert_eq!(current.point_index, None);
+            assert_eq!(current.world, before.world);
+            assert_eq!(current.height(), before.height());
+            assert_eq!((current.yaw, current.pitch, current.fov), (before.yaw, before.pitch, before.fov));
+        }
+        viewer.add_points(&ctx, Points::open(&path)?);
+        viewer.update_observer_turn(&ctx, 1.);
+        assert_eq!(viewer.observer.as_ref().unwrap().world, before.world);
+        viewer.focus_point(&ctx, 0);
+        viewer.update_observer_turn(&ctx, 1.);
+        assert_eq!(viewer.observer.as_ref().unwrap().world, before.world);
+        viewer.enter_observer();
+        assert_eq!(viewer.observer.as_ref().unwrap().point_index, Some(0));
+        viewer.leave_observer();
+        assert!(viewer.view == overview);
+        viewer.view.zoom = 14.;
+        viewer.view.orientation.orbit(egui::vec2(30., -40.));
+        let map = viewer.view;
+        viewer.close_point_file(&ctx, 0);
+        assert!(viewer.view == map);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_point_files_keep_selection_and_survive_a_bad_file() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        let broken = dir.path().join("broken.json");
+        let towers = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../points/landmarks/landmarks.json");
+        for (path, name) in [(&first, "山A"), (&second, "山B")] {
+            let entry = serde_json::json!([{"id":"same","name":name,"latitude":36.,"longitude":139.,"elevationM":123.}]);
+            std::fs::write(path, entry.to_string())?;
+        }
+        std::fs::write(&broken, "not json")?;
+        viewer.add_points(&ctx, Points::open(&first)?);
+        viewer.selected = Some(0);
+        viewer.queue_files(&ctx, vec![first, broken, second, towers], true);
+        let start = std::time::Instant::now();
+        while !viewer.file_queue.is_empty() || viewer.loading.is_some() {
+            viewer.open_next_file(&ctx);
+            viewer.poll_file(&ctx, None);
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(viewer.error.as_ref().unwrap().contains("broken.json"));
+        let all = viewer.points.as_mut().unwrap();
+        assert_eq!((all.files.len(), all.len(), viewer.list.visible_count()), (3, 5, 5));
+        assert_eq!(all.point(viewer.selected.unwrap()).name, "山A");
+        all.files[1].enabled = false;
+        assert_eq!(all.marks(all.bounds, 1.).len(), 4);
+        viewer.selected = all.index_of_source(1);
+        viewer.close_point_file(&ctx, 0);
+        let left = viewer.points.as_ref().unwrap();
+        assert_eq!(left.point(viewer.selected.unwrap()).name, "山B");
+        assert_eq!(left.landmark_indices.len(), 3);
+        assert_eq!(left.marks(left.bounds, 1.).len(), 3);
+        viewer.close_point_file(&ctx, 0);
+        assert!(viewer.selected.is_none());
+        assert_eq!(viewer.list.visible_count(), 3);
+        viewer.close_point_file(&ctx, 0);
+        assert!(viewer.points.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn point_layer_can_toggle_markers_show_info_and_close() {
         use eframe::App as _;
         use yamamuki_data_sqlite as sqlite;
@@ -4703,8 +5055,7 @@ mod tests {
         let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
         viewer.show_online_map = false;
         viewer.list.reset(&points);
-        viewer.points = Some(Arc::new(points));
-        viewer.source = Some(path);
+        viewer.points = Some(points);
         let mut app_frame = eframe::Frame::_new_kittest();
         let mut frame = |viewer: &mut Viewer, events| {
             ctx.run(
@@ -4776,9 +5127,9 @@ mod tests {
                 matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text().contains(expected))
             }), "{expected}");
         }
-        viewer.show_point_file_info = false;
+        viewer.point_info = None;
         click(&mut viewer, close_pos);
-        assert!(viewer.points.is_none() && viewer.source.is_none());
+        assert!(viewer.points.is_none() && viewer.point_info.is_none());
         assert!(viewer.marker_mesh.is_none());
     }
 
@@ -4798,8 +5149,7 @@ mod tests {
         .unwrap();
         let points = Points::open(&path).unwrap();
         viewer.list.reset(&points);
-        viewer.points = Some(Arc::new(points));
-        viewer.source = Some(path);
+        viewer.points = Some(points);
         let mut app_frame = eframe::Frame::_new_kittest();
         let mut frame = |events| {
             ctx.run(
@@ -4923,6 +5273,27 @@ mod tests {
         assert_eq!(turned.world, observer.world);
         assert_eq!(turned.eye_offset, observer.eye_offset);
         assert!(viewer.drag_hit_job.is_none());
+        let _ = frame(&mut viewer, vec![button(end, false)]);
+
+        // 地面を押して座標の読み戻しが間に合わない場合も、最初の移動を捨てない。
+        for pending in [false, true] {
+            let before = viewer.observer.clone().unwrap();
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(origin)]);
+            let _ = frame(&mut viewer, vec![button(origin, true)]);
+            let (send, receive) = mpsc::channel();
+            viewer.drag_hit_job = Some(receive);
+            if !pending {
+                send.send(Ok(None))?;
+            }
+            assert!(!viewer.drag_started_in_sky);
+            let _ = frame(&mut viewer, vec![egui::Event::PointerMoved(middle)]);
+            let after = viewer.observer.as_ref().unwrap();
+            assert!(after.yaw > before.yaw && after.pitch < before.pitch);
+            assert_eq!(after.world, before.world);
+            assert_eq!(after.height(), before.height());
+            assert!(viewer.drag_hit_job.is_none());
+            let _ = frame(&mut viewer, vec![button(middle, false)]);
+        }
         Ok(())
     }
 
@@ -5090,6 +5461,23 @@ mod tests {
     }
 
     #[test]
+    fn hidden_target_draws_translucent_marker_and_name() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+            let label = Viewer::paint_hidden_target(
+                &painter, rect, rect.center(), "東京スカイツリー", 12., 3,
+            );
+            assert!(label.left() > rect.center().x);
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Circle(c) if (1..128).contains(&c.fill.a()) && c.stroke.color.a() < 128)));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == "東京スカイツリー" && (1..180).contains(&t.fallback_color.a()))));
+    }
+
+    #[test]
     fn selected_marker_does_not_schedule_idle_frames() {
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx, map::client().unwrap(), None);
@@ -5098,7 +5486,7 @@ mod tests {
         )
         .unwrap();
         viewer.list.reset(&points);
-        viewer.points = Some(Arc::new(points));
+        viewer.points = Some(points);
         viewer.selected = Some(0);
         viewer.marker_popup = true;
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));

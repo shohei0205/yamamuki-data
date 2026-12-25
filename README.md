@@ -8,7 +8,7 @@
 
 | 種類 | 収録内容 |
 |---|---|
-| [地点データ](points/README.md) | 山頂などの地点の名称・座標・標高 |
+| [地点データ](points/README.md) | 山頂や[ランドマーク](points/landmarks/README.md)の名称・座標・標高、建造物の高さと近似直径 |
 | [地表データ](surface/README.md) | 森林・水域・陰影・写真の画像タイルと、標高を記録したタイル |
 | [地形データ](terrain/README.md) | 自由配置の制御点で山の起伏を再現する標高タイル |
 
@@ -41,13 +41,15 @@ LICENSES/          Release に添付するライセンスの本文
 
 生成したデータは [GitHub Releases](https://github.com/shohei0205/yamamuki-data/releases) に置く。元データとデータ本体は原則として git に含めない。国土地理院版は補足適用前の地点 JSON と出典要約 JSON をコミットし、Action で補足を適用して Release を作る。正式公開後の `manifest.json` は GitHub Pages に掲載する。
 
+[リリース一覧の「地点」](https://shohei0205.github.io/yamamuki-data/releases/?group=points)に山頂とランドマークをまとめて表示する。旧リンクの `group=peaks` でも「地点」が開く。
+
 リリース一覧には、GitHub Actions が認証なしで取得した正式版と試用版を載せる。ブラウザは GitHub Pages 上の静的ファイルを読み込む。GitHub 上でリリースを公開・編集・削除したときや、試用公開の Action が成功したときに一覧を更新する。正式公開の Action は、その実行内で一覧も更新する。下書きは GitHub の下書き Release 一覧で確認できる。
 
-OSM 山頂・国土地理院山頂の生成 Action は、タグを付けた下書きに配布ファイルを保存する。同じ Release を Pre-release として試用公開し、アプリで確認したあとに正式公開する。利用する側で Release の版を選び、その Release に添付された manifest の URL を固定して取得する。アプリが読んでいる版のデータが消えないよう、一般公開した Pre-release・正式版とその添付ファイルは保持する。生成 Action の Draft には整理用マーカーを付ける。マーカー付き Draft は、作成から 7 日以上経つと週 1 回の整理対象になる。
+OSM 山頂・国土地理院山頂・ランドマークの生成 Action は、タグを付けた下書きに配布ファイルを保存する。同じ Release を Pre-release として試用公開し、アプリで確認したあとに正式公開する。利用する側で Release の版を選び、その Release に添付された manifest の URL を固定して取得する。アプリが読んでいる版のデータが消えないよう、一般公開した Pre-release・正式版とその添付ファイルは保持する。生成 Action の Draft には整理用マーカーを付ける。マーカー付き Draft は、作成から 7 日以上経つと週 1 回の整理対象になる。
 
 データの種類ごとに公開時期と最新版の参照先を分ける。リポジトリ全体の `releases/latest` はアプリの参照先に使わない。具体的な URL とタグは各データの文書を参照する。
 
-山頂データの下書き作成・試用公開・正式公開は `main` で手動実行する。作業ブランチでは生成・検査を行い、配布ファイルを Actions の Artifacts に保存する。試用公開から正式公開まで、タグと配布ファイルの URL は同じ。
+地点データの下書き作成・試用公開・正式公開は `main` で手動実行する。作業ブランチでは生成・検査を行い、配布ファイルを Actions の Artifacts に保存する。試用公開から正式公開まで、タグと配布ファイルの URL は同じ。
 
 Actions とローカルのどちらで生成したデータも、配布ファイルは [Releases](https://github.com/shohei0205/yamamuki-data/releases) の **Assets** に添付する。データの種類と版は Release のタグで、試用公開と正式公開は Pre-release の設定で区別する。ローカル生成のデータは、添付するファイルと検証方法をデータごとの README に記載する。
 
@@ -66,7 +68,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 | Draft | `[draft] <データ名>-<UTC日時>-<Run ID>-<試行番号>` |
 | 試用公開（Pre-release）・正式公開 | `<データ名>-<UTC日時>-<Run ID>-<試行番号>` |
 
-データ名は `osm-peaks`・`gsi-peaks`・`esa-worldcover`・`gsi-photo`・`viewer`。UTC日時は `yyyyMMddTHHmmssZ`、Run IDと試行番号はGitHub Actionsの実行情報を使う。例：`[draft] osm-peaks-20261112T000032Z-43123965055-1`。試用公開時に先頭の `[draft] ` だけを外し、正式公開でも同じ名前を維持する。
+データ名は `osm-peaks`・`gsi-peaks`・`landmarks`・`esa-worldcover`・`gsi-photo`・`viewer`。UTC日時は `yyyyMMddTHHmmssZ`、Run IDと試行番号はGitHub Actionsの実行情報を使う。例：`[draft] osm-peaks-20261112T000032Z-43123965055-1`。試用公開時に先頭の `[draft] ` だけを外し、正式公開でも同じ名前を維持する。
 
 地表はローカルからDraftを添付する時点では `[draft] <配布ID>-<UTC日時>` の仮名（配布IDは `esa-worldcover`・`gsi-photo`・`gsi-elevation`）を使い、加工・検査Actionの実行時UTC日時・Run ID・試行番号から配布識別子を確定する。manifestの `version`・`datasets[].dataVersion`、SQLiteの `data_version`、Releaseの予定タグと表示名は同じ識別子を使う。加工の再実行では識別子と名前を維持する。
 
@@ -85,6 +87,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 | 共通：データ処理のテスト | 共通処理と各データのテスト |
 | 共通：文字形式の確認 | 改行コードとBOM |
 | 共通：Draft-release を試用公開 | 下書きを Pre-release として公開 |
+| 地点 / ランドマーク：下書き Release 生成・検査 | [地点 JSON の圧縮と下書きの作成](points/landmarks/README.md#配布ファイルの生成と公開) |
 | 共通：Pre-release を正式公開 | 試用版を正式公開。地点データは配布カタログも更新 |
 | 地形：下書き Release 加工・検査 | [地形SQLiteの全復号・配布用Draft作成](terrain/README.md#地形データの公開) |
 | 地表：下書き Release 加工・検査 | [ローカル生成物を加工・検査し、配布用Draftを作成](surface/README.md#地表データの公開) |
@@ -96,7 +99,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 
 データビューワも、生成した Draft を共通の試用公開・正式公開 Action で公開する。ビューワは ZIP と `SHA256SUMS.txt` を検証し、Pages やデータカタログは更新しない。操作と SHA-256 の指定方法は [ビューワの公開手順](viewer/README.md#配布版の公開) を参照する。
 
-山頂データの下書きの生成、試用公開、正式公開は別の Action として `main` で手動実行する。地表・地形データでは、上記の方針に沿ってローカルファイルのアップロードと Draft 内での加工・検査を先に行う。
+地点データの下書きの生成、試用公開、正式公開は別の Action として `main` で手動実行する。地表・地形データでは、上記の方針に沿ってローカルファイルのアップロードと Draft 内での加工・検査を先に行う。
 
 1. 生成 Action の Summary から下書き Release を開き、検査結果とデータの差分を確認する。
 2. 「共通：Draft-release を試用公開」で、`tag` に下書きの URL またはタグを指定する。Action が添付ファイルを再検証し、同じタグの Pre-release として一般公開する。
@@ -107,7 +110,7 @@ Actions とローカルのどちらで生成したデータも、配布ファイ
 
 公開入口の `release_tools/publish_reviewed.py` がmanifestの形式から地点・地表の処理を選ぶ。地表は検査記録に従って `surface/scripts/publish_release.ps1` を呼び、SQLiteの全添付を照合する。地点の手動公開の検証は `release_tools/point_release.py`、Release の取得・Pages・公開履歴の共通処理は `release_tools/release_data.py` にまとめる。OSM の生成時の比較と下書き作成は `points/osm-peaks/scripts/release_data.py`、GSI の検証・snapshot・配布ファイルの生成は `points/gsi-peaks/scripts/release_snapshot.py` に置き、共通の公開処理を呼び出す。OSM・国土地理院の山頂は同じ処理を使い、manifest の形式・版・取得 URL、データ本体のサイズ・SHA-256、地点の ID・座標・出典・件数、添付されたオリジナルと補足から配布地点を再現できるかを確認する。生成時の出典固有の検査は、各データの生成処理で行う。旧形式の Release は従来の検証を使う。
 
-共通形式（manifest・地点 JSON とも版 6）の地点データは、`<データ ID>-<版>` と添付 manifest の `version` から対象を判定する。OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<version>` を使う。試用公開から正式公開まで添付ファイルは同じものを使う。正式公開が成功したあとに `points/<データ ID>/manifest.json` と正式版カタログを更新する。地表SQLiteも共通の試用公開・正式公開Actionを使い、manifestはReleaseのAssetsで提供する。地形データの検証は追加時に定める。
+共通形式（manifest・地点 JSON とも版 6）の地点データは、`<データ ID>-<版>` と添付 manifest の `version` から対象を判定する。OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<version>`、ランドマークは `landmarks-<version>` を使う。試用公開から正式公開まで添付ファイルは同じものを使う。正式公開が成功したあとに `points/<データ ID>/manifest.json` と正式版カタログを更新する。地表SQLiteも共通の試用公開・正式公開Actionを使い、manifestはReleaseのAssetsで提供する。地形データの検証は追加時に定める。
 
 生成 Action は Draft の本文に `<!-- yamamuki-data:temporary-draft:v1 -->` を付ける。作成から 7 日以上経ったマーカー付き Draft は、削除直前の状態を確認する週次の整理 Action の対象になる。試用公開時にはマーカーを外し、以後は一般公開した版として保持する。
 
@@ -208,6 +211,7 @@ CI の「共通：文字形式の確認」はすべての PR で文字コード�
 |---|---|---|---|
 | OpenStreetMap 由来の地点データ | © OpenStreetMap contributors | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) | [OSM 山頂の出典とライセンス](points/osm-peaks/README.md#出典とライセンス)。補足適用前の原本と旧形式のデータも含む |
 | 国土地理院由来の地点データ・OSM版の地点照合と補正に用いた情報 | 出典：国土地理院。資料名と加工内容を記録する | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [GSI 山頂](points/gsi-peaks/README.md#出典とライセンス)・[OSM 山頂](points/osm-peaks/README.md#出典とライセンス) の出典とライセンス |
+| ランドマーク | 出典：国土地理院（標準地図・標高タイル）を加工して作成。高さと直径は各施設の公式資料や構造設計資料を参照 | 地図・標高は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。施設の資料は各提供元の条件に従う | [ランドマークの出典とライセンス](points/landmarks/README.md#出典とライセンス) |
 | GSI 山頂データの概略提供範囲 | 出典：「日本の領海等概念図」（海上保安庁海洋情報部）を加工して作成 | [海洋情報部ホームページ利用ルール](https://www1.kaiho.mlit.go.jp/copyright.html)（政府標準利用規約第2.0版準拠） | [提供範囲の作成方法](points/gsi-peaks/README.md#提供範囲の更新)。公式概念図から陸域・領海・EEZ を含む概略ポリゴンを作成。加工した範囲を公式の境界として扱わない |
 | GSI の概略提供範囲の位置合わせに用いた情報 | 出典：地球地図日本 第2.1版（国土地理院）を加工して作成 | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [地球地図日本](https://www.gsi.go.jp/kankyochiri/gm_jpn.html)。6島の陸域重心を位置合わせに使用 |
 | ESA WorldCover 由来の地表データ（森林・水域） | © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | [ESA WorldCover の出典とライセンス](surface/esa_worldcover/README.md#出典とライセンス)。分類・穴埋め・ノイズ除去・縮小を行って作成 |

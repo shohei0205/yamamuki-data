@@ -18,6 +18,14 @@ class LargeViewerTests(unittest.TestCase):
         parser=worker_dependencies+"\n"+validation+parser
         checks=r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),zlib=require('node:zlib');
+const tower={pointName:'塔',elevation:1.9,source:{type:'landmark',heightM:634,baseDiameterM:65,topDiameterM:6}};
+assert.deepEqual(pointProvenanceDetails({source:{type:'landmark',provenance:{dataSource:'gsi_std',elevationSource:'dem1a_png'}}}).map(row=>row.value),['[gsi_std] 国土地理院：標準地図','[dem1a_png] DEM1A']);
+assert.deepEqual(landmarkDetails(tower).map(row=>row.value),['1.9 m','634 m','635.9 m','65 m','6 m']);
+assert.equal(mapPointDescription(tower),'塔 / 地盤標高: 1.9 m / 地上高: 634 m / 頂部の標高: 635.9 m');
+assert.equal(mapPointDescription({...tower,elevation:null}),'塔 / 地上高: 634 m');
+assert.deepEqual(landmarkDetails({source:{type:'landmark',topDiameterM:0}}),[{label:'上側の直径（近似）',value:'0 m'}]);
+assert.deepEqual(landmarkDetails({source:{type:'peak'}}),[]);
+assert.equal(mapPointDescription({pointName:'山',elevation:100}),'山 / 標高: 100 m');
 let terminated=0;
 globalThis.Worker=class{
  constructor(url){this.url=url;}

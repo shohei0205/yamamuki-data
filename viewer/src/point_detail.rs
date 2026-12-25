@@ -45,6 +45,7 @@ impl Detail {
                     .map(|code| {
                         let label = match code {
                             "unknown" => return "出典情報なし".into(),
+                            "gsi_std" => "国土地理院：標準地図",
                             "mountainList" => "国土地理院：山岳一覧",
                             "vector" => "国土地理院：ベクトルタイル",
                             "natural" => "国土地理院：自然地名",
@@ -120,14 +121,24 @@ impl Detail {
                             list.location_label(index),
                             point.latitude,
                             point.longitude,
-                            point
-                                .elevation_m
-                                .map_or("標高不明".into(), |value| format!("{value} m"))
+                            point.elevation_label()
                         ));
+                        if let Some(b) = point.landmark() {
+                            ui.label(format!(
+                                "円錐台の直径　下側 {} m　上側 {} m",
+                                b.base_diameter, b.top_diameter
+                            ));
+                        }
                         for ((_, label), value) in
                             PROVENANCE_FIELDS.into_iter().zip(&self.provenance)
                         {
+                            if point.landmark().is_some() && value == "出典情報なし" {
+                                continue;
+                            }
                             ui.label(format!("{label}　{value}"));
+                        }
+                        if points.files.len() > 1 {
+                            ui.label(format!("地点ファイル　{}", points.file(index).path.display()));
                         }
                         ui.label(format!("ID　{}", point.id));
                         if let Some(osm) = point.osm_id.as_ref().and_then(|value| value.as_u64()) {
@@ -144,7 +155,9 @@ impl Detail {
                                 for id in ids {
                                     if ui.link(id).clicked() {
                                         if let Some(target) =
-                                            (0..points.len()).find(|&i| points.point(i).id == *id)
+                                            (0..points.len())
+                                                .filter(|&i| points.point(i).id == *id)
+                                                .min_by_key(|&i| points.file(i).path != points.file(index).path)
                                         {
                                             action = Some(Action::Select(target));
                                         } else if let Some(osm) = id
@@ -233,7 +246,7 @@ impl Detail {
                             body.rows(24., nearby.len(), |mut row| {
                                 let (target, distance) = nearby[row.index()];
                                 row.col(|ui| {
-                                    ui.label(format!("{distance:.3}"));
+                                    ui.add(egui::Label::new(format!("{distance:.3}")).selectable(false));
                                 });
                                 point_list::point_cells(
                                     &mut row,

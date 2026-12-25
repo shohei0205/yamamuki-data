@@ -2135,11 +2135,11 @@ impl Surface {
 }
 
 pub struct PointLayer<'a> {
-    pub path: &'a Path,
-    pub count: usize,
+    pub files: &'a mut [crate::points::PointFile],
     pub enabled: &'a mut bool,
-    pub close: &'a mut bool,
-    pub show_info: &'a mut bool,
+    pub close: &'a mut Option<usize>,
+    pub show_info: &'a mut Option<usize>,
+    pub changed: &'a mut bool,
 }
 
 pub(crate) const LAYER_TOGGLE_WIDTH: f32 = 26.;
@@ -2204,7 +2204,7 @@ pub fn layer_list(
 
     enum Row<'a> {
         PointsGroup,
-        Points,
+        Points(usize),
         Online,
         Provider(&'static str),
         Map(MapSource),
@@ -2219,8 +2219,9 @@ pub fn layer_list(
     }
 
     let mut rows = Vec::new();
-    if point_layer.is_some() {
-        rows.extend([Row::PointsGroup, Row::Points]);
+    if let Some(layer) = &point_layer {
+        rows.push(Row::PointsGroup);
+        rows.extend((0..layer.files.len()).map(Row::Points));
     }
     rows.push(Row::Online);
     for (name, maps) in [
@@ -2345,39 +2346,37 @@ pub fn layer_list(
                         );
                     });
                     row.col(|ui| {
-                        ui.label(format!("{} 地点", layer.count));
+                        ui.label(format!("{} 地点", layer.files.iter().map(|f| f.count).sum::<usize>()));
                     });
                     if row.response().clicked() && *layer.enabled == before {
                         *layer.enabled = !before;
                     }
                 }
-                Row::Points => {
+                Row::Points(index) => {
                     let layer = point_layer.as_mut().expect("地点ファイル");
-                    let name = layer.path.file_name().unwrap_or(layer.path.as_os_str());
-                    row.col(|_| {});
+                    let file = &mut layer.files[index];
+                    let name = file.path.file_name().unwrap_or(file.path.as_os_str());
                     row.col(|ui| {
-                        if !*layer.enabled {
+                        if ui.checkbox(&mut file.enabled, "").on_hover_text("このファイルの地点を地図に表示").changed() {
+                            *layer.changed = true;
+                        }
+                    });
+                    row.col(|ui| {
+                        if !*layer.enabled || !file.enabled {
                             ui.disable();
                         }
                         ui.add_space(LAYER_INDENT);
-                        ui.add(
-                            egui::Label::new(name.to_string_lossy())
-                                .truncate()
-                                .selectable(false),
-                        )
-                        .on_hover_text(layer.path.display().to_string());
+                        ui.add(egui::Label::new(name.to_string_lossy()).truncate().selectable(false))
+                            .on_hover_text(file.path.display().to_string());
                     });
                     row.col(|ui| {
                         if ui.button("i").on_hover_text("地点ファイルの情報").clicked() {
-                            *layer.show_info = true;
+                            *layer.show_info = Some(index);
                         }
-                        if ui
-                            .small_button("閉じる")
-                            .on_hover_text("地点ファイルを閉じる")
-                            .clicked()
-                        {
-                            *layer.close = true;
+                        if ui.small_button("閉じる").on_hover_text("地点ファイルを閉じる").clicked() {
+                            *layer.close = Some(index);
                         }
+                        ui.label(format!("{} 地点", file.count));
                     });
                 }
                 Row::Online => {

@@ -428,6 +428,8 @@ struct SharedPipelines {
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    landmark_pipeline: wgpu::RenderPipeline,
+    hidden_landmark_pipeline: wgpu::RenderPipeline,
     indices: Arc<std::collections::HashMap<u32, wgpu::Buffer>>,
     direct_renderer: Arc<crate::direct_material::Renderer>,
     point_renderer: Arc<crate::point_visibility::LazyRenderer>,
@@ -436,6 +438,8 @@ struct SharedPipelines {
 #[derive(Default)]
 struct PipelineCache(Arc<std::sync::OnceLock<SharedPipelines>>);
 pub struct Renderer {
+    pub(crate) landmarks: Vec<crate::Landmark>,
+    pub(crate) focused_landmark: Option<usize>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
     pub state: RenderState,
@@ -468,6 +472,8 @@ pub struct Renderer {
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    landmark_pipeline: wgpu::RenderPipeline,
+    hidden_landmark_pipeline: wgpu::RenderPipeline,
     pub(crate) frozen_layout: Option<LayoutSnapshot>,
 }
 fn storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1163,6 +1169,43 @@ impl Renderer {
                                 .expect("制御点表示プログラムの準備が停止しました"),
                         )
                     });
+                    let mut building = descriptor.clone();
+                    building.label = Some("ランドマーク");
+                    // 円錐台の側面と上下のふたは外から見て時計回り。内側からは景色を遮らない。
+                    building.primitive.front_face = wgpu::FrontFace::Cw;
+                    building.primitive.cull_mode = Some(wgpu::Face::Back);
+                    building.vertex.entry_point = Some("landmark_vs");
+                    let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3];
+                    let buffers = [wgpu::VertexBufferLayout {
+                        array_stride: 28,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &attributes,
+                    }];
+                    building.vertex.buffers = &buffers;
+                    let fragment = building.fragment.as_mut().unwrap();
+                    fragment.entry_point = Some("landmark_fs");
+                    fragment.targets = &descriptor.fragment.as_ref().unwrap().targets[..1];
+                    let landmark_pipeline = d.create_render_pipeline(&building);
+                    // 逆深度なので、地形より奥にある部分だけを薄く重ねる。地形の深度は残す。
+                    let depth = building.depth_stencil.as_mut().unwrap();
+                    depth.depth_compare = wgpu::CompareFunction::Less;
+                    depth.depth_write_enabled = false;
+                    let mut targets = descriptor.fragment.as_ref().unwrap().targets[..1].to_vec();
+                    targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Constant,
+                            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    });
+                    building.fragment.as_mut().unwrap().targets = &targets;
+                    building.label = Some("地形に隠れた注目ランドマーク");
+                    let hidden_landmark_pipeline = d.create_render_pipeline(&building);
                     let fallback = pipeline.clone();
                     let control_fallback = control.clone();
                     descriptor.vertex.entry_point = Some("globe_vs");
@@ -1217,6 +1260,8 @@ impl Renderer {
                         control,
                         control_fallback,
                         globe_pipeline,
+                        landmark_pipeline,
+                        hidden_landmark_pipeline,
                         indices,
                         direct_renderer: direct_job
                             .join()
@@ -1236,6 +1281,8 @@ impl Renderer {
             control,
             control_fallback,
             globe_pipeline,
+            landmark_pipeline,
+            hidden_landmark_pipeline,
             indices,
             direct_renderer,
             point_renderer,
@@ -1290,6 +1337,10 @@ impl Renderer {
             control,
             control_fallback,
             globe_pipeline,
+            landmark_pipeline,
+            hidden_landmark_pipeline,
+            focused_landmark: None,
+            landmarks: Vec::new(),
         }
     }
     pub fn set_external_materials(
@@ -2154,6 +2205,10 @@ impl Renderer {
                 control: self.control.clone(),
                 control_fallback: self.control_fallback.clone(),
                 globe_pipeline: self.globe_pipeline.clone(),
+                landmark_pipeline: self.landmark_pipeline.clone(),
+                hidden_landmark_pipeline: self.hidden_landmark_pipeline.clone(),
+                focused_landmark: self.focused_landmark,
+                landmarks: self.landmarks.clone(),
             },
         )
     }
@@ -2167,6 +2222,8 @@ fn crop_projection(projection: Mat4, [x, y, w, h]: [f32; 4]) -> Mat4 {
 }
 
 struct Frame {
+    focused_landmark: Option<usize>,
+    landmarks: Vec<crate::Landmark>,
     photo_crop: Option<[f32; 4]>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
@@ -2210,6 +2267,8 @@ struct Frame {
     control: wgpu::RenderPipeline,
     control_fallback: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
+    landmark_pipeline: wgpu::RenderPipeline,
+    hidden_landmark_pipeline: wgpu::RenderPipeline,
     frozen_layout: Option<LayoutSnapshot>,
 }
 impl CallbackTrait for Frame {
@@ -3476,6 +3535,54 @@ impl CallbackTrait for Frame {
                 self.size,
                 commands,
             );
+        }
+        // 地図を貼り終えた後、地形の深度は残したまま建物だけに色を付ける。
+        // 地点の遮蔽判定と地表のクリックに使う位置テクスチャは変更しない。
+        if !self.landmarks.is_empty() && !cache.bindings.is_empty() {
+            let instances: Vec<_> = self.landmarks.iter().map(|b| {
+                let latitude = (std::f64::consts::PI * (1. - 2. * b.world[1])).sinh().atan();
+                let scale = 0.5 / latitude.cos();
+                [
+                    (b.world[0] * WORLD - camera.center[0]) as f32,
+                    (b.world[1] * WORLD - camera.center[1]) as f32,
+                    b.ground as f32,
+                    b.summit() as f32,
+                    (b.base_diameter * scale) as f32,
+                    (b.top_diameter * scale) as f32,
+                    camera.haze_strength as f32,
+                ]
+            }).collect();
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ランドマークの位置と寸法"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ランドマーク"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &cache.bindings[0], &[]);
+            pass.set_bind_group(1, &self.landcover_group, &[]);
+            pass.set_bind_group(2, &cache.previous_mesh.read, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            if let Some(index) = self.focused_landmark.filter(|&i| i < instances.len()) {
+                pass.set_pipeline(&self.hidden_landmark_pipeline);
+                pass.set_blend_constant(wgpu::Color { r: 0.25, g: 0.25, b: 0.25, a: 1. });
+                pass.draw(0..32 * 12, index as u32..index as u32 + 1);
+            }
+            pass.set_pipeline(&self.landmark_pipeline);
+            pass.draw(0..32 * 12, 0..instances.len() as u32);
         }
         if let (Some(tile), Some(point_renderer)) = (all.first(), self.point_renderer.as_ref()) {
             // メッシュ描画後の位置情報と、同じ曲面・境界・モーフの補間を使う。
@@ -4932,6 +5039,8 @@ mod upload_roundtrip_tests {
     fn terrain_depth_preserves_sky_and_hides_the_view_through_terrain() -> anyhow::Result<()> {
         check_terrain_depth(false, [
             (false, None, true, 0., 50, 5),
+            // 球面の霞は、塔と視点が同じ詳細タイル内にある状態で比較する。
+            (true, Some(1502.), true, 0., 50, 5),
             (true, None, true, 0.6, 50, 5),
             (true, Some(1498.), true, -0.6, 50, 5),
             (true, Some(1498.), false, -0.6, 50, 5),
@@ -5049,8 +5158,61 @@ mod upload_roundtrip_tests {
             camera.foot_lowering_depth_m = lowering_depth;
             camera.globe = camera_height == Some(1498.) && pitch == 0.6;
             camera.mesh_pixels = 0.6;
+            // 水平視点のケースでは、1 km 先に塔を置いて上半分と地中の色を調べる。
+            renderer.landmarks.clear();
+            let haze_case = lower_background && pitch == 0. && camera_height == Some(1502.);
+            if haze_case || (!lower_background && camera_height.is_none()) {
+                renderer.landmarks.push(crate::Landmark {
+                    world: camera.center.map(|v| v / WORLD),
+                    ground: 1200.,
+                    height: 634.,
+                    base_diameter: 120.,
+                    top_diameter: 20.,
+                });
+            }
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64., 64.));
-            for tin in [false, true] {
+            if haze_case {
+                // 地上 2 m の視点をスカイツリーと同じ寸法の塔で囲む。
+                let [x, y, height] = camera.eye();
+                renderer.landmarks.push(crate::Landmark {
+                    world: [x / WORLD, y / WORLD],
+                    ground: height - 2.,
+                    height: 634.,
+                    base_diameter: 65.,
+                    top_diameter: 6.,
+                });
+            }
+            let mut clear_blue = None;
+            // 同じ視点、同じ塔で霞の有無による青成分の変化も確認する。
+            let cases = [(false, 0.), (true, 0.)].into_iter()
+                .chain(haze_case.then_some((false, 2.)));
+            let mut normal = None;
+            for (tin, haze, focus) in cases.map(|(tin, haze)| (tin, haze, false))
+                .chain(haze_case.then_some((false, 0., true)))
+            {
+                renderer.focused_landmark = focus.then_some(0);
+                if haze_case {
+                    camera.globe = true;
+                    camera.haze_strength = haze;
+                }
+                // 同じ地形の裏にある通常地点と注目地点、地上の注目地点を比較する。
+                let ctx = egui::Context::default();
+                let [x, y] = camera.center.map(|v| v / WORLD);
+                let point_state = renderer.point_state.clone();
+                let query = || crate::point_visibility::query(
+                    &state.device, &ctx, &point_state, &camera, 1,
+                    &[[x, y, 1300., 1.], [x, y, 1300., 2.], [x, y, 1700., 2.]],
+                );
+                if focus {
+                    let _ = query();
+                    let start = std::time::Instant::now();
+                    while renderer.point_renderer.ready_or_start(
+                        &state.device, &renderer.point_state, &ctx,
+                    ).is_none() {
+                        assert!(start.elapsed().as_secs() < 30);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
                 let callback = renderer.frame(
                     vec![fine.clone()],
                     vec![coarse.clone()],
@@ -5088,7 +5250,7 @@ mod upload_roundtrip_tests {
                 );
                 let buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
-                    size: 512,
+                    size: 1024,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -5134,6 +5296,27 @@ mod upload_roundtrip_tests {
                         depth_or_array_layers: 1,
                     },
                 );
+                if !renderer.landmarks.is_empty() {
+                    for (y, offset) in [(16, 512), (48, 768)] {
+                        encoder.copy_texture_to_buffer(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &renderer.color,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x: 32, y, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &buffer,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset,
+                                    bytes_per_row: Some(256),
+                                    rows_per_image: None,
+                                },
+                            },
+                            wgpu::Extent3d { width: 17, height: 1, depth_or_array_layers: 1 },
+                        );
+                    }
+                }
                 state.queue.submit(
                     commands
                         .into_iter()
@@ -5145,8 +5328,41 @@ mod upload_roundtrip_tests {
                     .map_async(wgpu::MapMode::Read, move |v| send.send(v).unwrap());
                 let _ = state.device.poll(wgpu::Maintain::Wait);
                 receive.recv()?.map_err(|e| anyhow::anyhow!(e))?;
+                if focus {
+                    let _ = query();
+                    let _ = state.device.poll(wgpu::Maintain::Wait);
+                    let points = query().expect("地点の投影結果");
+                    assert_eq!(points.iter().map(|p| p[3]).collect::<Vec<_>>(), [0., -1., 1.]);
+                }
                 let range = buffer.slice(..).get_mapped_range();
                 let pixel = bytemuck::cast_slice::<u8, f32>(&range);
+                if !renderer.landmarks.is_empty() {
+                    let tower = |rgb: &[u8]| rgb[0] > rgb[1] && u16::from(rgb[1]) > 2 * u16::from(rgb[2]);
+                    if haze_case {
+                        // 中央には 1 km 先の塔、その右 16 画素には空が見える。
+                        let sky = &range[576..579];
+                        assert!(sky[2] > sky[0], "視点を囲む塔の内壁で空が隠れた: {sky:?}");
+                    }
+                    if haze == 0. {
+                        assert!(tower(&range[512..515]), "塔の色がない {:?}", &range[512..515]);
+                        if !tin {
+                            clear_blue = Some(range[514]);
+                        }
+                    } else {
+                        assert!(range[514] > clear_blue.unwrap(), "塔に霞がかかっていない");
+                    }
+                    if focus {
+                        let (top, bottom): (Vec<u8>, Vec<u8>) = normal.take().unwrap();
+                        assert_eq!(&range[512..515], top.as_slice(), "地上部分の色が変わった");
+                        assert_ne!(&range[768..771], bottom.as_slice(), "隠れた部分が見えない");
+                        assert_ne!(&range[768..771], top.as_slice(), "地中部分が不透明");
+                    } else {
+                        assert!(!tower(&range[768..771]), "地面より下の塔が見える (TIN={tin}, 球面={})", camera.globe);
+                        if haze_case && !tin && haze == 0. {
+                            normal = Some((range[512..515].to_vec(), range[768..771].to_vec()));
+                        }
+                    }
+                }
                 if let Some(height) = camera_height {
                     if height < 1500. && (!observer || pitch < 0.) {
                         assert_eq!(

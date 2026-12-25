@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ランドマーク（地点データ版6）",
+  "$ref": "data-v6.schema.json",
+  "required": ["metadata"],
+  "properties": {
+    "metadata": {
+      "required": ["pointCount", "sources"],
+      "properties": {
+        "sources": { "minItems": 1 }
+      }
+    },
+    "points": {
+      "items": {
+        "required": ["type", "elevationM", "heightM", "baseDiameterM", "topDiameterM"],
+        "properties": {
+          "id": { "pattern": "^landmarks:[a-z0-9]+(-[a-z0-9]+)*$" },
+          "type": { "const": "landmark" },
+          "elevationM": { "type": "number" },
+          "heightM": { "type": "number", "exclusiveMinimum": 0 },
+          "baseDiameterM": { "type": "number", "exclusiveMinimum": 0 },
+          "topDiameterM": { "type": "number", "minimum": 0 },
+          "icon": false,
+          "graphic": false
+        }
+      }
+    }
+  }
+}

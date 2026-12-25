@@ -1234,7 +1234,7 @@ mod tests {
             br#"[{"id":"gsi:1","name":"Peak","latitude":36.2,"longitude":138.3}]"#.as_slice(),
         )?;
         viewer.list.reset(&points);
-        viewer.points = Some(std::sync::Arc::new(points));
+        viewer.points = Some(points);
         let world = crate::points::project(36.2, 138.3);
         viewer.view.center = world;
         viewer.enter_observer_at(world, 0., true, None);

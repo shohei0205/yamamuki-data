@@ -4,28 +4,40 @@ use eframe::egui::{self, Color32, Stroke};
 const LARGE_FILE: usize = 20_000;
 const LIMIT: usize = 10_000;
 
-pub fn displayed(candidates: Vec<Mark>, count: usize, selected: Option<usize>) -> Vec<Mark> {
+pub fn displayed(
+    candidates: Vec<Mark>,
+    count: usize,
+    selected: Option<usize>,
+    landmarks: &[usize],
+) -> Vec<Mark> {
     if count < LARGE_FILE || candidates.len() <= LIMIT {
         return candidates;
     }
-    let (matching, filtered): (Vec<_>, Vec<_>) =
-        candidates.into_iter().partition(|mark| mark.matched);
-    let active = selected
-        .and_then(|index| matching.iter().chain(&filtered).find(|m| m.index == index))
-        .copied();
-    let budget = LIMIT - usize::from(active.is_some());
-    let filtered_count = filtered.len() - usize::from(active.is_some_and(|mark| !mark.matched));
-    let filtered_reserve = filtered_count.min(LIMIT / 5);
+    // 山頂と重ねても建物だけが残らないよう、選択地点とランドマークの印を先に確保する。
+    let mut priority = Vec::new();
+    let (matching, filtered): (Vec<_>, Vec<_>) = candidates.into_iter().filter(|mark| {
+        if Some(mark.index) == selected
+            || (priority.len() < LIMIT - 1 && landmarks.binary_search(&mark.index).is_ok())
+        {
+            priority.push(*mark);
+            false
+        } else {
+            true
+        }
+    }).partition(|mark| mark.matched);
+    let budget = LIMIT - priority.len();
+    let filtered_count = filtered.len();
+    let filtered_reserve = filtered_count.min(LIMIT / 5).min(budget);
     let matching_count = matching.len().min(budget - filtered_reserve);
     let mut result = Vec::with_capacity(LIMIT);
-    for (marks, quota, matched) in [
-        (&filtered, budget - matching_count, false),
-        (&matching, matching_count, true),
+    for (marks, quota) in [
+        (&filtered, budget - matching_count),
+        (&matching, matching_count),
     ] {
-        let len = marks.len() - usize::from(active.is_some_and(|a| a.matched == matched));
+        let len = marks.len();
         let quota = quota.min(len);
         if quota != 0 {
-            let mut candidates = marks.iter().copied().filter(|m| Some(m.index) != selected);
+            let mut candidates = marks.iter().copied();
             let mut previous = 0;
             for i in 0..quota {
                 let index = i * len / quota;
@@ -34,7 +46,7 @@ pub fn displayed(candidates: Vec<Mark>, count: usize, selected: Option<usize>) -
             }
         }
     }
-    result.extend(active);
+    result.extend(priority);
     result
 }
 
@@ -237,6 +249,21 @@ mod tests {
         }
     }
     #[test]
+    fn large_file_sampling_keeps_landmarks_once_even_when_selected() {
+        let marks = (0..24_000).map(|index| Mark {
+            index,
+            world: [0.; 2],
+            matched: true,
+        }).collect();
+        let towers = [1, 3, 23_999];
+        let shown = displayed(marks, 24_000, Some(3), &towers);
+        assert_eq!(shown.len(), LIMIT);
+        for index in towers {
+            assert_eq!(shown.iter().filter(|m| m.index == index).count(), 1);
+        }
+    }
+
+    #[test]
     fn large_file_sampling_keeps_selection_and_both_groups() {
         let marks = (0..24_000)
             .map(|index| Mark {
@@ -245,7 +272,7 @@ mod tests {
                 matched: index < 12_000,
             })
             .collect();
-        let shown = displayed(marks, 24_000, Some(23_999));
+        let shown = displayed(marks, 24_000, Some(23_999), &[]);
         assert_eq!(shown.len(), LIMIT);
         assert_eq!(shown.iter().filter(|m| m.matched).count(), 7999);
         assert_eq!(shown.iter().filter(|m| m.index == 23_999).count(), 1);

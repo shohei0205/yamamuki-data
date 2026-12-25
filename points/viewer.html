@@ -68,7 +68,7 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px}he
 <section class="map-pane" aria-label="地点の地図">
 <div id="map" aria-label="地点の位置を確認する地図"></div><p class="map-legend"><span style="color:#176b52">● 表示対象</span>　<span style="color:#858d96">● 絞り込み対象外</span>　<span style="color:#b83e3e">● 配布対象外</span>　<span style="color:#c02575">○ 選択中</span></p>
 <div id="detail-divider" role="separator" aria-label="詳細パネルの高さ" aria-controls="json-panel" aria-orientation="horizontal" tabindex="0" hidden></div>
-<section id="json-panel" class="json-panel" aria-label="選択地点の詳細" hidden><div class="json-heading"><h2 id="json-title">地点の詳細</h2><button id="edit-supplement" type="button">補足を編集</button><button id="open-nearby" type="button">近くの山</button><button id="close-json" type="button">閉じる</button></div><dl id="point-provenance" aria-label="地点の出典情報"></dl><p id="applied-tags"></p><p id="point-exclusion-tags" hidden></p><p id="point-related-ids"></p><p id="point-aliases"></p><div id="point-graphic"></div><p id="supplement-origin" class="source-data-label"></p><p class="source-data-label">変更後の補足 JSON（この地点の補足。未保存の変更を含みます）</p><pre id="point-supplement-json" tabindex="0"></pre><p class="source-data-label">読み込んだ元データ（補足とタグの編集は反映されません）</p><pre id="point-json" tabindex="0"></pre><p class="source-data-label">補足マージ後の地点 JSON（未保存の変更を含みます。配布対象から除外した地点は空欄になります）</p><pre id="point-merged-json" tabindex="0"></pre><p id="point-excluded-message" class="source-data-label" hidden>配布対象から除外されます</p></section>
+<section id="json-panel" class="json-panel" aria-label="選択地点の詳細" hidden><div class="json-heading"><h2 id="json-title">地点の詳細</h2><button id="edit-supplement" type="button">補足を編集</button><button id="open-nearby" type="button">近くの山</button><button id="close-json" type="button">閉じる</button></div><dl id="point-provenance" aria-label="地点の寸法と出典情報"></dl><p id="applied-tags"></p><p id="point-exclusion-tags" hidden></p><p id="point-related-ids"></p><p id="point-aliases"></p><div id="point-graphic"></div><p id="supplement-origin" class="source-data-label"></p><p class="source-data-label">変更後の補足 JSON（この地点の補足。未保存の変更を含みます）</p><pre id="point-supplement-json" tabindex="0"></pre><p class="source-data-label">読み込んだ元データ（補足とタグの編集は反映されません）</p><pre id="point-json" tabindex="0"></pre><p class="source-data-label">補足マージ後の地点 JSON（未保存の変更を含みます。配布対象から除外した地点は空欄になります）</p><pre id="point-merged-json" tabindex="0"></pre><p id="point-excluded-message" class="source-data-label" hidden>配布対象から除外されます</p></section>
 <p id="message" role="status">地図を読み込んでいます。地図が表示されなくても一覧の OSM リンクは利用できます。</p>
 </section>
 </main>
@@ -424,7 +424,7 @@ const markers=new Map();let map;let selectedIndex=null;const selectedIndices=new
 document.getElementById('open-help').addEventListener('click',()=>document.getElementById('help-dialog').showModal());
 const tagFilter=document.getElementById('tag-filter');
 const provenanceFilters=['source-filter','classification-filter','elevation-source-filter'].map(id=>document.getElementById(id));
-const sourceLabels={'natural=peak':'山頂','natural=volcano':'火山',mountainList:'国土地理院：山岳一覧',vector:'国土地理院：ベクトルタイル',natural:'国土地理院：自然地名',osm:'OpenStreetMap',unknown:'出典情報なし',unassigned:'未補完',triangulation:'三角点',spotHeight:'標高点',supplement:'補足による補正',dem1a_png:'DEM1A',dem5a_png:'DEM5A',dem5b_png:'DEM5B',dem5c_png:'DEM5C',dem_png:'DEM10B',peak:'山頂',661:'神社（661）',662:'寺院（662）',422:'鉄道駅名（422）',810:'山（810）',312:'山・岳・峰等（312）',313:'尖峰・丘・塚等（313）',800:'居住地名（800）',110:'市区町村（110）',210:'町字名（210）',220:'集落名称（220）'};
+const sourceLabels={gsi_std:'国土地理院：標準地図','natural=peak':'山頂','natural=volcano':'火山',mountainList:'国土地理院：山岳一覧',vector:'国土地理院：ベクトルタイル',natural:'国土地理院：自然地名',osm:'OpenStreetMap',unknown:'出典情報なし',unassigned:'未補完',triangulation:'三角点',spotHeight:'標高点',supplement:'補足による補正',dem1a_png:'DEM1A',dem5a_png:'DEM5A',dem5b_png:'DEM5B',dem5c_png:'DEM5C',dem_png:'DEM10B',peak:'山頂',661:'神社（661）',662:'寺院（662）',422:'鉄道駅名（422）',810:'山（810）',312:'山・岳・峰等（312）',313:'尖峰・丘・塚等（313）',800:'居住地名（800）',110:'市区町村（110）',210:'町字名（210）',220:'集落名称（220）'};
 // 国土地理院の注記分類コード表に基づく。 https://maps.gsi.go.jp/help/pdf/vector/optbv_featurecodes.pdf
 // OSM Wiki の Map features を参照した表示用の説明。 https://wiki.openstreetmap.org/wiki/Map_features
 const osmClassificationLabels={
@@ -1489,8 +1489,28 @@ const annotationLabels={
 };
 function provenanceLabel(value,field){if(field==='classification'&&value.includes('=')){const key=value.split('=',1)[0];if(value.endsWith('=*'))return (osmClassificationCategories[key]??key)+'（すべて）';return osmClassificationLabels[value]??(osmClassificationCategories[key]?osmClassificationCategories[key]+'（説明未登録）':value);}return (field==='classification'?annotationLabels[value]:undefined)??sourceLabels[value]??(field==='classification'&&/^[0-9]+$/.test(value)?'注記コード '+value:value);}
 function provenanceValueText(value,field){return value==='unknown'?'出典情報なし':'['+value+'] '+provenanceLabel(value,field);}
-function pointProvenanceDetails(point){const info=provenanceOf(point);return [['dataSource','出典'],['classification','取得元での分類'],['elevationSource','標高の出典']].map(([field,label])=>({label,value:provenanceValues(info,field).map(value=>provenanceValueText(value,field)).join('、')}));}
-function showPointProvenance(point){const panel=document.getElementById('point-provenance');panel.replaceChildren();for(const {label,value}of pointProvenanceDetails(point)){const term=document.createElement('dt'),detail=document.createElement('dd');term.textContent=label;detail.textContent=value;panel.append(term,detail);}}
+function pointProvenanceDetails(point){const info=provenanceOf(point);return [['dataSource','出典'],['classification','取得元での分類'],['elevationSource','標高の出典']].filter(([field])=>point.source?.type!=='landmark'||field!=='classification'||info.classification!=='unknown').map(([field,label])=>({label,value:provenanceValues(info,field).map(value=>provenanceValueText(value,field)).join('、')}));}
+function landmarkDetails(point,includeDiameters=true){
+  const source=point.source;
+  if(source?.type!=='landmark')return [];
+  const details=[];
+  const add=(label,meters)=>{if(Number.isFinite(meters))details.push({label,value:meters+' m'});};
+  add('地盤標高',point.elevation);
+  add('地上高',source.heightM);
+  if(Number.isFinite(point.elevation)&&Number.isFinite(source.heightM)){
+    add('頂部の標高',Number((point.elevation+source.heightM).toFixed(6)));
+  }
+  if(!includeDiameters)return details;
+  add('下側の直径（近似）',source.baseDiameterM);
+  add('上側の直径（近似）',source.topDiameterM);
+  return details;
+}
+function mapPointDescription(point){
+  if(point.source?.type!=='landmark')return point.pointName+' / 標高: '+(point.elevation??'不明')+' m';
+  const heights=landmarkDetails(point,false);
+  return [point.pointName,...heights.map(({label,value})=>label+': '+value)].join(' / ');
+}
+function showPointProvenance(point){const panel=document.getElementById('point-provenance');panel.replaceChildren();for(const {label,value}of [...landmarkDetails(point),...pointProvenanceDetails(point)]){const term=document.createElement('dt'),detail=document.createElement('dd');term.textContent=label;detail.textContent=value;panel.append(term,detail);}}
 function provenanceOptionText(value,field,count){const label=value==='all'?'すべて':value==='@has-elevation'?'標高情報あり':value==='@no-elevation'?'標高情報なし':provenanceValueText(value,field);return label+' ('+count.toLocaleString()+' 件)';}
 function splitOptionCount(text){const match=/^(.*) (\([0-9,]+ 件\))$/.exec(text);return match?{label:match[1],count:match[2]}:{label:text,count:''};}
 function installCountCombobox(select){
@@ -1627,7 +1647,7 @@ function refreshLargeMap(){
   const indices=mapDisplayIndices(candidates,selectedIndex),wanted=new Set(indices);
   for(const [index,marker]of markers)if(!wanted.has(index)){marker.remove();markers.delete(index);}
   for(const index of indices){if(markers.has(index))continue;const p=points[index];const marker=L.circleMarker([p.latitude,p.longitude],{radius:4,weight:1,color:'#176b52',fillOpacity:.85}).addTo(map).bindTooltip(()=>mapPointName(points[index]));
-    marker.bindPopup(()=>{const content=document.createElement('div');const current=points[index];content.textContent=current.pointName+' / 標高: '+(current.elevation??'不明')+' m';return content;});marker.on('click',()=>{selectRow(index);if(rowVisible(index))revealRow(index);});markers.set(index,marker);}
+    marker.bindPopup(()=>{const content=document.createElement('div');const current=points[index];content.textContent=mapPointDescription(current);return content;});marker.on('click',()=>{selectRow(index);if(rowVisible(index))revealRow(index);});markers.set(index,marker);}
   refreshMarkerSizes();if(selectedIndex!==null)updateMarkerSelection(selectedIndex,true);
   message.textContent=`表示範囲内 ${candidates.length.toLocaleString()} 地点のうち ${indices.length.toLocaleString()} 地点を表示しています。地図を拡大すると詳しく確認できます。`;
 }

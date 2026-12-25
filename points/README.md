@@ -8,14 +8,15 @@
 |---|---|---|
 | OpenStreetMap の山頂 | 全国 JSON を下書きに保存し、確認後に正式版を Release で配布 | [osm-peaks](osm-peaks/README.md) |
 | 国土地理院の山頂 | コミット済み JSON から下書きを作り、確認後に正式版を Release で配布 | [gsi-peaks](gsi-peaks/README.md) |
-| ランドマークなど | 将来追加予定・未実装 | — |
+| ランドマーク | 手入力の JSON から下書きを作り、確認後に正式版を Release で配布 | [landmarks](landmarks/README.md) |
 
 ## データを取得して利用する
 
-[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=peaks)で「山頂」を選び、データセットと公開状態で絞り込む。利用する版の添付ファイルから `manifest.json` を取得する。
+[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=points)で「地点」を選び、データセットと公開状態で絞り込む。利用する版の添付ファイルから `manifest.json` を取得する。
 
 - [OSM 山頂の取得手順](osm-peaks/README.md)
 - [国土地理院山頂の取得手順](gsi-peaks/README.md)
+- [ランドマークの取得手順](landmarks/README.md#使い方)
 
 1. manifest を取得する。カタログを使う場合は、対象項目の `manifest` に同じ情報が入っているため、別途取得する必要はない。
 2. manifest の `schemaVersion` とデータ本体の `dataSchemaVersion` に対応していることを、それぞれ確認する。項目の説明は [配布データの取得情報](../README.md#配布データの取得情報manifestjson)、カタログからの判定方法は [カタログの読み込みと検証](formats/catalog.md#読み込みと検証)を参照する。
@@ -37,9 +38,10 @@ points/
   schemas/          地点データ・カタログ・補足の版ごとのスキーマ
   osm-peaks/        OpenStreetMap の山頂データ
   gsi-peaks/        国土地理院の山頂データ
+  landmarks/        ランドマークの地点 JSON と算出根拠
 ```
 
-フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md) と [GSI 山頂](gsi-peaks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
+フォルダ内の構成・収録条件・作成方法・配布先は、[OSM 山頂](osm-peaks/README.md)・[GSI 山頂](gsi-peaks/README.md)・[ランドマーク](landmarks/README.md) の README を参照する。スキーマのファイル名と対応する版は、各フォーマット文書に記載する。
 
 ## 地点データの manifest
 
@@ -65,6 +67,7 @@ manifest の項目と検証ルールは [manifest フォーマット](../formats
 - [共通の確認](../README.md#変更の確かめ方)
 - [OSM 山頂のテスト](osm-peaks/README.md#テスト)
 - [国土地理院山頂のテスト](gsi-peaks/README.md#テスト)
+- [ランドマークのテスト](landmarks/README.md#テスト)
 
 ### 共通ビューアのテスト
 
@@ -81,7 +84,9 @@ CI の「共通：データ処理のテスト」（`.github/workflows/test.yml`�
 
 ## 地点データをブラウザで確認する
 
-山頂以外の地名や施設も調べる場合は、[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=peaks) から「参考用」と表示された `osm-all-points.json.gz` または `gsi-all-points.json.gz` を取得する。どちらも同じ Release の山頂版に含まれる地点をすべて収録する。参考用ファイルはアプリ用のカタログには掲載しない。
+[ランドマークの原本](landmarks/landmarks.json)や配布用 gzip も開ける。地点一覧の標高は地盤標高を表す。施設を選ぶと地図の吹き出しに地盤標高・地上高・頂部の標高が出る。詳細には上下の近似直径も表示する。
+
+山頂以外の地名や施設も調べる場合は、[リリース一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=points) から「参考用」と表示された `osm-all-points.json.gz` または `gsi-all-points.json.gz` を取得する。どちらも同じ Release の山頂版に含まれる地点をすべて収録する。参考用ファイルはアプリ用のカタログには掲載しない。
 
 [viewer.html](viewer.html) を保存して、Edge や Chrome などのブラウザで直接開く。ローカルサーバーは不要。地点 JSON と補足 JSON は、それぞれのファイルを選んで開く。地点データは内蔵しておらず、起動時は空の状態になる。右上の「使い方」から説明を開ける。地点一覧では Ctrl / Command + クリックで選択を追加・解除し、Shift + クリックまたは Shift + ↑・↓で表示順に範囲選択できる。通常のクリックは1地点の選択に戻る。詳細と地図の中心は最後に選んだ地点に合わせる。複数選択中は選択件数を表示し、地図上でも選択した地点すべてを桃色の枠で強調する。通常の地点は塗りも薄い桃色にし、配布対象外の地点は赤い塗りを保つ。選択地点は表示上限の範囲で優先して地図に残し、最後に選んだ地点を最前面にする。地点一覧にフォーカスがあるときは Ctrl / Command + A でもすべて選択できる。右クリックメニューの「すべて選択」は、現在の絞り込みで一覧に表示される全地点を選ぶ。仮想化で画面外にある行も含む。山を選んだ後はブラウザの「戻る」「進む」で選択履歴を移動できる。移動先が絞り込みで隠れている場合は絞り込みを解除して表示する。地点 JSON を読み替えると、それ以前の選択履歴は適用しない。
 

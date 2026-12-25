@@ -112,6 +112,7 @@ Co-authored-by: Codex GPT-6
 - 全国標高データの生成と等高線の比較: [全国標高データの「確認」](surface/gsi_elevation/README.md#確認)
 - 地点の共通ビューアのテスト: [地点 README の「共通ビューアのテスト」](points/README.md#共通ビューアのテスト)
 - Windows では push・PR・手動実行のたびにデータビューワをビルドしてテストする。macOS（Apple Silicon）ではランナー待ちで PR が滞らないよう、`main` への push と手動実行に限る。Windows ではリリース実行ファイルで地点 JSON を読み込む。手元での確認手順は [ビューワ README の「確認」](viewer/README.md#確認) を参照する。
+- ランドマークの地点 JSON・固定 ID・寸法・出典、配布物の生成と下書き・カタログの確認: [ランドマーク README の「テスト」](points/landmarks/README.md#テスト)
 - 国土地理院の山頂データの生成・Release 公開テスト: [GSI 山頂 README の「テスト」](points/gsi-peaks/README.md#テスト)
 - 山頂データの単体テスト・小さな PBF での生成テスト: [山頂 README の「テスト」](points/osm-peaks/README.md#テスト)
 
