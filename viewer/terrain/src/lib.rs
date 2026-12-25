@@ -2837,6 +2837,17 @@ impl TerrainView {
         ctx: &egui::Context,
         points: &[[f64; 4]],
     ) -> Option<Vec<[f32; 4]>> {
+        self.marker_projection_with_candidates(ctx, points, points.len())
+    }
+
+    /// 代表点の後ろに湖面・堤頂の候補を並べる。候補だけ変わった場合は
+    /// 新しい判定が届くまで代表点だけを返すことがある。
+    pub fn marker_projection_with_candidates(
+        &self,
+        ctx: &egui::Context,
+        points: &[[f64; 4]],
+        base_count: usize,
+    ) -> Option<Vec<[f32; 4]>> {
         use std::hash::{Hash, Hasher};
         let c = &self.app.camera;
         if points.is_empty() {
@@ -2903,11 +2914,6 @@ impl TerrainView {
         if self.app.transition.elapsed() < self.app.transition_duration {
             (self.app.transition.elapsed().as_millis() / 100).hash(&mut hash);
         }
-        for point in points {
-            for x in point {
-                x.to_bits().hash(&mut hash);
-            }
-        }
         point_visibility::query(
             &self.app.renderer.state.device,
             ctx,
@@ -2915,6 +2921,7 @@ impl TerrainView {
             c,
             hash.finish(),
             points,
+            base_count,
         )
     }
     pub fn camera_height(&self) -> f64 {

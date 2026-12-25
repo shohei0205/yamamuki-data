@@ -422,6 +422,8 @@ impl Viewer {
         self.marker_popup = false;
         self.marker_mesh = None;
         self.marks.clear();
+        self.water_anchors.clear();
+        self.name_history.labels.clear();
         if let Some(points) = &self.points {
             self.list.reset(points);
             self.list.select_tab(s.point_tab);

@@ -5380,6 +5380,7 @@ mod upload_roundtrip_tests {
                 let query = || crate::point_visibility::query(
                     &state.device, &ctx, &point_state, &camera, 1,
                     &[[x, y, 1300., 1.], [x, y, 1300., 2.], [x, y, 1700., 2.]],
+                    3,
                 );
                 if focus {
                     let _ = query();
