@@ -417,10 +417,13 @@ def automatic_reasons(rows, sites):
     return reasons
 
 
-def assemble(rows, sites, report):
+def assemble(rows, sites, report, complete_lakes=None):
     # 保留理由も含めて書き出し、再生成で収録数が黙って変わらないようにする。
     rows = sorted(rows, key=lambda row: (row["key"] not in sites["include"], row.get("inferred", False)))
     rejected = automatic_reasons(rows, sites)
+    if complete_lakes:
+        complete_lakes([r for r in rows if r["key"] not in rejected
+                        and r["key"] not in sites["review"] and "point" in r])
     points, errors = [], []
     with report.open("w", encoding="utf-8-sig", newline="") as file:
         writer = csv.writer(file)

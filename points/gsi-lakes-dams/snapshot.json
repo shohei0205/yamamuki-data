@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T07:58:42+00:00",
+  "generatedAt": "2026-12-25T14:25:21+00:00",
   "sourceDate": null,
   "sources": [
     {
@@ -23,8 +23,8 @@
     "https://cyberjapandata.gsi.go.jp/xyz/dem5a_png/15/{x}/{y}.png",
     "https://cyberjapandata.gsi.go.jp/xyz/dem1a_png/17/{x}/{y}.png"
   ],
-  "method": "島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
-  "inputSha256": "1825355bdcaa8cf4fe097b8b5f771b9b3f26d4d776ec1430e8b9fd3825106994",
+  "method": "堤体に接する湖の水域を標高差と幅で補完。島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
+  "inputSha256": "4eacd477365d9f54ff411efeb39a551259ed1b62825ac6a806e6531f13266899",
   "sitesSha256": "c76d576a5958e37cb48d3263e1c8098e05db61b1ef63f30f9501bc27a57aef0d",
   "candidateCount": 5801,
   "pointCount": 3125,

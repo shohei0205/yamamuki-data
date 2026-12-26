@@ -106,11 +106,11 @@ def estimate_level(dems, label, water):
     return counts.most_common(1)[0][0]
 
 
-def level_mask(dems, level):
+def level_mask(dems, level, tolerance_cm=75):
     # 4×4 画素ごとに湖面に近い場所を残し、岸のずれを約 30 m 許容する。
     spans = []
     for (x, y), cm in dems.items():
-        near = (abs(cm - level) <= 75).reshape(64, 4, 64, 4).any(axis=(1, 3))
+        near = (abs(cm - level) <= tolerance_cm).reshape(64, 4, 64, 4).any(axis=(1, 3))
         rows, cols = np.nonzero(np.diff(near, axis=1, prepend=False, append=False))
         for row, start, end in zip(rows[::2], cols[::2], cols[1::2]):
             top = y * SIDE + int(row) * 64
@@ -314,7 +314,7 @@ def generate(archive, dem, areas):
 
 
 def build(archive, dem, directory, workers, candidates=None, fetch=False):
-    from . import extract, national, snapshot
+    from . import extract, national, reservoir, snapshot
     directory.mkdir(parents=True, exist_ok=True)
     config = json.loads((ROOT / "sites.json").read_bytes())
     if dem.name != "DEM10B":
@@ -328,7 +328,11 @@ def build(archive, dem, directory, workers, candidates=None, fetch=False):
     else:
         rows = json.loads(candidates.read_bytes())
     extract.complete_dams(rows, archive, dem, workers, fetch)
-    body = national.assemble(rows, config, directory / "gsi-lakes-dams.csv")
+
+    def complete_lakes(lakes):
+        reservoir.complete(lakes, archive, dem, workers, fetch, directory / "reservoirs.csv")
+
+    body = national.assemble(rows, config, directory / "gsi-lakes-dams.csv", complete_lakes)
     snapshot.write(body, rows, directory)
     print(f"原本 {len(body['points'])} 件: {directory / snapshot.FILENAME}")
 
