@@ -424,7 +424,7 @@ const markers=new Map();let map;let selectedIndex=null;const selectedIndices=new
 document.getElementById('open-help').addEventListener('click',()=>document.getElementById('help-dialog').showModal());
 const tagFilter=document.getElementById('tag-filter');
 const provenanceFilters=['source-filter','classification-filter','elevation-source-filter'].map(id=>document.getElementById(id));
-const sourceLabels={gsi_std:'国土地理院：標準地図','natural=peak':'山頂','natural=volcano':'火山',mountainList:'国土地理院：山岳一覧',vector:'国土地理院：ベクトルタイル',natural:'国土地理院：自然地名',osm:'OpenStreetMap',unknown:'出典情報なし',unassigned:'未補完',triangulation:'三角点',spotHeight:'標高点',supplement:'補足による補正',dem1a_png:'DEM1A',dem5a_png:'DEM5A',dem5b_png:'DEM5B',dem5c_png:'DEM5C',dem_png:'DEM10B',dam_crest:'ダムの天端標高',peak:'山頂',661:'神社（661）',662:'寺院（662）',422:'鉄道駅名（422）',810:'山（810）',312:'山・岳・峰等（312）',313:'尖峰・丘・塚等（313）',800:'居住地名（800）',110:'市区町村（110）',210:'町字名（210）',220:'集落名称（220）'};
+const sourceLabels={gsi_std:'国土地理院：標準地図','natural=peak':'山頂','natural=volcano':'火山',mountainList:'国土地理院：山岳一覧',vector:'国土地理院：ベクトルタイル',natural:'国土地理院：自然地名',osm:'OpenStreetMap',unknown:'出典情報なし',unassigned:'未補完',triangulation:'三角点',spotHeight:'標高点',supplement:'補足による補正',dem1a_png:'DEM1A',dem5a_png:'DEM5A',dem5b_png:'DEM5B',dem5c_png:'DEM5C',dem_png:'DEM10B',normal_pool:'平常時最高貯水位（常時満水位）',dam_crest:'ダムの天端標高',peak:'山頂',661:'神社（661）',662:'寺院（662）',422:'鉄道駅名（422）',810:'山（810）',312:'山・岳・峰等（312）',313:'尖峰・丘・塚等（313）',800:'居住地名（800）',110:'市区町村（110）',210:'町字名（210）',220:'集落名称（220）'};
 // 国土地理院の注記分類コード表に基づく。 https://maps.gsi.go.jp/help/pdf/vector/optbv_featurecodes.pdf
 // OSM Wiki の Map features を参照した表示用の説明。 https://wiki.openstreetmap.org/wiki/Map_features
 const osmClassificationLabels={

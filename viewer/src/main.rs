@@ -182,6 +182,11 @@ enum SettingsSection {
     Downloads,
 }
 
+enum MarkerPopup {
+    Point([f64; 2]),
+    Pin([f64; 2]),
+}
+
 struct Viewer {
     photos: photos::List,
     photo_overlay: Option<photos::Overlay>,
@@ -2384,8 +2389,7 @@ impl Viewer {
                         elevation,
                         point.id
                     ),
-                    Some(ui),
-                    None,
+                    Some((ui, MarkerPopup::Point([point.latitude, point.longitude]))),
                 ) {
                     self.marker_popup = false;
                     return true;
@@ -2412,7 +2416,6 @@ impl Viewer {
                         },
                     )
                 },
-                None,
                 None,
             );
         }
@@ -2445,14 +2448,13 @@ impl Viewer {
         rect: Rect,
         position: Pos2,
         text: String,
-        popup_ui: Option<&egui::Ui>,
-        coordinates: Option<[f64; 2]>,
+        controls: Option<(&egui::Ui, MarkerPopup)>,
     ) -> bool {
         const CLOSE_WIDTH: f32 = 24.;
         const COPY_WIDTH: f32 = 46.;
-        let popup = popup_ui.is_some();
+        let popup = controls.is_some();
         let controls_width = if popup {
-            CLOSE_WIDTH + if coordinates.is_some() { COPY_WIDTH } else { 0. }
+            CLOSE_WIDTH + COPY_WIDTH
         } else {
             0.
         };
@@ -2474,7 +2476,7 @@ impl Viewer {
             y.max(rect.top() + 5.),
         );
         let card = Rect::from_min_size(box_pos, size).expand(4.);
-        let controls = if let Some(ui) = popup_ui {
+        let controls = if let Some((ui, target)) = controls {
             let button = |left, right, id, hint| {
                 let rect = Rect::from_min_max(
                     egui::pos2(left, card.top()),
@@ -2489,23 +2491,21 @@ impl Viewer {
                 response
             };
             let split = card.right() - CLOSE_WIDTH;
-            let (id, hint) = if coordinates.is_some() {
-                ("map-pin-close", "座標を閉じる")
-            } else {
-                ("map-point-close", "吹き出しを閉じる")
+            let ([latitude, longitude], copy_id, close_id, hint) = match target {
+                MarkerPopup::Pin(coords) => (coords, "map-pin-copy", "map-pin-close", "座標を閉じる"),
+                MarkerPopup::Point(coords) => {
+                    (coords, "map-point-copy", "map-point-close", "吹き出しを閉じる")
+                }
             };
-            let close = button(split, card.right(), id, hint);
+            let close = button(split, card.right(), close_id, hint);
             if close.clicked() {
                 return true;
             }
-            let copy = coordinates.map(|[latitude, longitude]| {
-                let copy = button(split - COPY_WIDTH, split, "map-pin-copy", "緯度・経度をコピー");
-                if copy.clicked() {
-                    ui.ctx().copy_text(format!("{latitude:.6}, {longitude:.6}"));
-                }
-                (copy, "コピー", 12.)
-            });
-            Some([copy, Some((close, "×", 16.))])
+            let copy = button(split - COPY_WIDTH, split, copy_id, "緯度・経度をコピー");
+            if copy.clicked() {
+                ui.ctx().copy_text(format!("{latitude:.6}, {longitude:.6}"));
+            }
+            Some([(copy, "コピー", 12.), (close, "×", 16.)])
         } else {
             None
         };
@@ -2518,7 +2518,7 @@ impl Viewer {
         );
         painter.galley(box_pos, label, appearance::INK);
         if let Some(controls) = controls {
-            for (response, text, font_size) in controls.into_iter().flatten() {
+            for (response, text, font_size) in controls {
                 let color = if response.hovered() || response.has_focus() {
                     appearance::ACCENT
                 } else {
@@ -3875,8 +3875,7 @@ impl eframe::App for Viewer {
                                 || coordinate_label(coordinates),
                                 |h| format!("{}　標高 {h:.1} m", coordinate_label(coordinates)),
                             ),
-                            Some(ui),
-                            Some(coordinates),
+                            Some((ui, MarkerPopup::Pin(coordinates))),
                         ) {
                             self.select_map_pin(ctx, None);
                         } else {
@@ -5561,7 +5560,7 @@ mod tests {
     }
 
     #[test]
-    fn lake_popup_closes_without_moving_or_deselecting() {
+    fn lake_popup_copies_coordinates_and_closes_without_moving_or_deselecting() {
         use eframe::App as _;
 
         let ctx = egui::Context::default();
@@ -5606,17 +5605,26 @@ mod tests {
         let mut click = |viewer: &mut Viewer, pos| {
             frame(viewer, vec![egui::Event::PointerMoved(pos)]);
             frame(viewer, vec![button(pos, true)]);
-            frame(viewer, vec![button(pos, false)]);
+            let released = frame(viewer, vec![button(pos, false)]);
             // 選択後に地点詳細の表示で変わる地図の大きさを反映する。
             frame(viewer, vec![]);
-            frame(viewer, vec![])
+            (released.platform_output.commands, frame(viewer, vec![]))
         };
-        let output = click(&mut viewer, pos);
+        let (_, output) = click(&mut viewer, pos);
         assert!(viewer.marker_popup);
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.text().contains("湖面積 123,453 m²　幅 774.4 m　奥行き 326.3 m"))
         }));
+        let copy = ctx.read_response(egui::Id::new("map-point-copy")).unwrap();
+        let (commands, _) = click(&mut viewer, copy.interact_rect.center());
+        assert!(commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "36.200000, 138.300000")
+        }));
+        assert!(viewer.marker_popup);
+        assert_eq!(viewer.selected, Some(0));
+        assert_eq!(viewer.view.center, center);
+        assert!(viewer.map_pin.is_none());
         let close = ctx.read_response(egui::Id::new("map-point-close")).unwrap();
         click(&mut viewer, close.interact_rect.center());
         assert!(!viewer.marker_popup);
