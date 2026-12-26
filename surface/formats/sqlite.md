@@ -140,7 +140,7 @@ shaded = clamp(round(out * gain), 0, 255)
 - [国土地理院の写真](../gsi_photo/README.md)は、地表の版 1 で `photo` レイヤーに 256 × 256 の非可逆 WebP（`encoding = 2`）を収録する。写真は各タイルの全域を収録するため、`settings_json.completeTileExtent` を `true` にする。`settings_json.webpQuality` は圧縮時の品質を表す整数で、復号や描画には使わない。
 
 - [ESA WorldCover の全国データ](../esa_worldcover/README.md#全国データの収録内容)は、森林・水域・陰影のレイヤーを z5〜z12 に収録する。
-- [国土地理院の全国標高データ](../gsi_elevation/README.md#全国標高-sqlite-の生成と配布)は、標高レイヤーを可逆 WebP で z5〜z12 に収録する。
+- [国土地理院の全国標高データ](../gsi_elevation/README.md#全国標高-sqlite-の使い方)は、標高レイヤーを可逆 WebP で z5〜z12 に収録する。
 
 ## 変更履歴
 

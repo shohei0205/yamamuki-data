@@ -1,6 +1,6 @@
 ﻿# ビューワーの開発・検証・公開
 
-[ビューワーの使い方に戻る](../README.md) / [開発・検証・公開](development.md) / [描画とデータ処理](rendering.md) / [スナップショット](snapshots.md)
+[ビューワーの使い方に戻る](../README.md) / [共通の開発ガイド](../../docs/development.md) / [描画とデータ処理](rendering.md) / [スナップショット](snapshots.md)
 
 コマンドは、特に記載がない限りリポジトリのルートから実行する。
 
@@ -17,6 +17,12 @@ cargo run --locked --release --manifest-path viewer/Cargo.toml -- --terrain buil
 ```
 
 Windowsでは `viewer\run_win.bat` からも起動できる。起動のたびにCargoで変更を確認し、必要な部分をリリースビルドしてから実行ファイルを起動する。ファイルのパスを引数に渡すこともできる。macOSではターミナルから上記のコマンドで起動する。
+
+Windows で山頂とランドマークを同時に開く例。
+
+```powershell
+.\viewer\run_win.bat points\gsi-peaks\gsi-peaks-source.json points\landmarks\landmarks.json
+```
 
 ## 通常CIとローカルGPUテスト
 
@@ -40,9 +46,23 @@ cargo test --locked --release --workspace --manifest-path viewer/Cargo.toml --fe
 
 ## 入力形式との互換性
 
+SQLite の収録形式は[地表](../../surface/formats/sqlite.md)・[地形](../../terrain/formats/sqlite.md)、生成手順は[地表の開発ガイド](../../surface/docs/development.md)・[地形の開発ガイド](../../terrain/docs/development.md)を参照する。配布ファイルの構造と HTTP Range の取得手順は[範囲ダウンロード用アーカイブ形式](../../formats/range-archive.md)にまとめている。
+
 入力仕様は[地点データの形式](../../points/formats/data.md)、[地点README](../../points/README.md)、版5・版6のJSON Schemaに従う。ビューワは表示用にID・名称・緯度経度・標高・読み・別名・タグを取り出す。ほかの項目を含む配布ファイルも開ける。標高は数値・null・省略を扱う。読みは版5で文字列、版6で文字列または文字列の配列を扱い、両版ともnull・省略を扱う。複数の読みは入力順に表示する。別名は版5の文字列と版6の名前・読みを持つオブジェクトを扱う。
 
 表示項目を変更するときは、スキーマの `$ref` が指す共通定義と地点READMEも確認する。Cargoテストはスキーマから表示項目の型の候補を組み立て、実際の読み込み処理に通す。リポジトリにある国土地理院の地点JSONも読む。共通CIでは、push・PR・手動実行のたびにWindowsでリリースビルドとテストを行う。macOS（Apple Silicon）でも実行するのは、`main` へのpushと手動実行のときだけ。Windowsではビルドした実行ファイルを起動し、国土地理院の地点JSONを読み込めることも確認する。
+
+### 試作中の標高データを開く
+
+試作用の `tiles.json` はビューワにドラッグ＆ドロップして読み込める。 [標高と等高線の比較](../../surface/gsi_elevation/docs/development.md#標高と等高線の比較)を参照する。
+
+### 生成途中の平滑化済みDEMを開く
+
+地形生成用の `smoothed-dem.work.sqlite3` も「地形を開く」から読み込める。レイヤー名は「平滑化済み標高（作業用DEM）」となり、制御点へ変換する前の地形を3D表示する。通常の地形と同じく、オンライン地図・地表データ・地点を重ねられる。
+
+初回だけ広域表示用の縮小キャッシュを準備するため、全国データでは時間がかかる。画面に準備状況を表示し、次回はそのキャッシュを再利用する。拡大時の表示z13は元のz14標高タイル4枚を512×512画素のまま使用する。標高のない場所を0mとして埋めず、生成に使うSQLiteは変更しない。レイヤーの「i」で元の格子の収録数と平滑化設定を確認できる。
+
+キャッシュの仕組みは[平滑化済み DEM の表示](rendering.md#平滑化済みdem作業キャッシュの表示)を参照する。
 
 ## ファイルの読み込みと描画を検査する
 
@@ -63,11 +83,29 @@ cargo run --locked --release --manifest-path viewer/Cargo.toml -- --check-terrai
 
 `--check-terrain` は各レベルの代表タイルを復号し、形式に応じた標高データを準備して点数・容量を報告する。配布前の全タイル監査は `terrain-tool validate` を使う。地表のON/OFF・固定/自動LODは既存のレイヤー一覧で操作する。読み込みは背景スレッドで行う。
 
+## 手動調整した写真で自動位置合わせを評価する
+
+[写真ビューで位置合わせ](../README.md#写真ビューで山名を重ねる)を行い、ずれがあれば手動で直す。評価用には最後に手動で合わせた値と、その直前の自動調整の結果・照合方法の版が残る。最初から手動で合わせた写真も評価に使える。自動調整の候補を選ぶ操作や「照合前に戻す」、写真のズームは手動調整に数えない。「手直しを取り消す」で取り消した調整は評価の対象から外れる。「キャンセル」を押すと、評価用の記録も位置合わせを始める前の状態に戻る。
+
+ビューワーを終了して設定を保存し、地形 SQLite と新しい出力ファイル名を指定する。次は Windows の PowerShell で `viewer/` から実行する例。
+
+```powershell
+.\target\release\yamamuki-viewer.exe --evaluate-alignments terrain.sqlite3 result.json | Out-Null
+```
+
+手動調整の記録がある写真を自動で集め、撮影地点と元写真の Exif から一括自動位置合わせをやり直す。手動で求めた方角や補正量は照合に使わない。写真と保存済みの設定は変更しない。以前の版では手動と自動を区別できないため、自動収集には含めない。出力ファイル名のあとに写真のフルパスを並べると、指定した写真だけを対象に、現在の保存値を基準として評価する。手動で合わせたことが分かっている写真に使う。評価対象を固定するには、出力ファイル名の直後に `--settings` と保存設定 `app.ron` のコピーのパスを指定する。
+
+レポートには写真のパスや撮影地点が含まれる。`candidate_headings_deg` には各候補の方角を表示順に記録する。先頭が自動で選んだ方角。写真ごとに方角、上下、回転、縦画角、撮影地点、標高の差を記録する。手動設定で写真内に見える地形の稜線を自動設定で再投影し、元画像上のずれの中央値と 90 パーセンタイルをピクセルで示す。手直し前の自動結果がある場合、`delta_px` が負なら手動値に近づき、正なら離れたことを示す。集計の `improved` と `worse` もこの差を数える。手動値にも誤差があるため、写真との重なりも確認する。`ridge_support` は写真から検出した空と山の境界の点のうち、地形の稜線とのずれが画像の高さの 1.5% 以内に収まる割合を自動（`auto`）と手動（`manual`）で示す。木や雲を山と誤認することもあり、割合だけでは正しい方角かどうかは分からない。画像が見つからない場合や照合に失敗した場合は理由を記録する。
+
+撮影地点を緯度・経度それぞれ約 0.01 度の区画にまとめ、区画単位で開発用（`development`）と検証用（`validation`、約 2 割）に振り分ける。写真が少ないと片方が空になることがある。開発用の写真でずれの原因を調べ、照合方法を変更したら `viewer/src/photo_view.rs` の `ALGORITHM` を更新する。同じ地形と写真で再評価し、検証用の写真でもずれや失敗が増えていないか確認する。
+
+[稜線の抽出と撮影位置の推定](rendering.md#写真と地形の位置合わせ)も参照する。
+
 ## 配布版の公開
 
 GitHub Actions の「データビューワ：下書き Release 生成・検査」を手動で実行する。Windows x64 と macOS Apple Silicon の ZIP を作り、それぞれの実行ファイルで地点 JSON を読み込んで確認する。
 
-1. `main` で実行すると、生成日時から配布名とタグを自動で決め、Draft Release を作る。Release名は[共通の命名規則](../../README.md#release名の規則)に従う。タグとZIP名の先頭には `viewer-` を付ける。バージョン番号の指定や更新は不要。作業ブランチでは Release を作らず、2 環境の ZIP を Actions の実行結果から 7 日間ダウンロードできる。
+1. `main` で実行すると、生成日時から配布名とタグを自動で決め、Draft Release を作る。Release名は[共通の命名規則](../../docs/publishing.md#release名の規則)に従う。タグとZIP名の先頭には `viewer-` を付ける。バージョン番号の指定や更新は不要。作業ブランチでは Release を作らず、2 環境の ZIP を Actions の実行結果から 7 日間ダウンロードできる。
 2. Draft の内容を確認し、「共通：Draft-release を試用公開」にそのタグまたは Release URL を指定する。2 環境の ZIP と `SHA256SUMS.txt` を検証し、同じ Release を Pre-release にする。
 3. 試用して確認が済んだら、「共通：Pre-release を正式公開」に同じタグを指定する。添付ファイルを再検証して正式 Release にする。タグ・添付ファイル・取得 URL は変えない。ビューワの公開では Pages やデータカタログを更新しない。
 
@@ -77,13 +115,15 @@ GitHub Actions の「データビューワ：下書き Release 生成・検査�
 
 生成した Draft には整理用マーカーを付け、7 日以上経過した未公開の下書きは共通の整理 Action の対象になる。試用公開するとマーカーを外し、公開済みの Pre-release・正式版を保持する。長く保持する Draft は本文からマーカーを取り除く。
 
-GitHub Releasesでは、ZIPと `SHA256SUMS.txt` を配布する。Windows版はZIPを展開して `yamamuki-viewer.exe` を起動する。macOS版はApple Silicon向けのZIPを展開して `YamamukiViewer.app` を開く。macOS版はアドホック署名で、Appleによる公証は行っていない。
+GitHub Releasesでは、ZIPと `SHA256SUMS.txt` を配布する。配布版の起動方法と署名については[ビューワの起動](../README.md#起動)を参照する。
 
 Cargo.toml の `version` は Rust の内部情報として固定し、配布の識別には使わない。macOS の内部の版は UTC の生成日から自動設定する。既存の `viewer-v<版>` の下書きも、引き続き試用公開・正式公開できる。
 
-Release名とGitタグの扱いは、[共通のRelease名の規則](../../README.md#release名の規則)に従う。
+Release名とGitタグの扱いは、[共通のRelease名の規則](../../docs/publishing.md#release名の規則)に従う。
 
 ## エラーログと性能診断
+
+Windows では、同じ種類の GPU で Vulkan と Direct3D 12 の両方が使える場合、起動時の待ち時間を短くするために Vulkan を優先する。表示に問題があれば、PowerShell で `$env:WGPU_BACKEND = "dx12"` を実行し、同じウィンドウから `.\yamamuki-viewer.exe` を起動すると Direct3D 12 で確認できる。
 
 異常終了時のRustエラーとスタックは、アプリの保存フォルダーの `logs/viewer.log` に追記する。起動時と通常の終了エラーも記録する。メインスレッドのエラーでは保存先をダイアログに表示する。OSやGPUドライバーによる強制終了など、Rustのエラー処理を通らない終了は記録できない場合がある。
 
@@ -102,6 +142,12 @@ GPU描画の検査は`--features gpu-tests -- --test-threads=1`を指定する�
 操作記録の途中画面を調べる場合は、`YAMAMUKI_OPERATION_TEST_INPUT`に展開した操作記録JSON、`YAMAMUKI_OPERATION_IMAGE_DIR`に出力先を指定し、`external_recorded_camera_frames`を個別に`--ignored --nocapture --test-threads=1`で実行する。5フレームごと（記録終了後は20フレームごと）の縮小画像を保存する。`YAMAMUKI_OPERATION_CAPTURE_FRAME`にフレーム番号を指定すると、そのフレームの位置バッファと地形スナップショットも保存する。
 
 スナップショットの地形情報には `diagnostics`、F8操作記録の各フレームには `terrain_diagnostics` を保存する。実際に描画したタイルのキー・評価区画・分割数・描画パッチの分割数別件数に加え、要求中のタイル、選択世代、読み込み・補間・シーン準備の進行状態、キャッシュ件数とGPU元データ容量を記録する。入力の再生で症状が再現しない場合も、記録時のメッシュ切り替えを比較できる。診断情報は再生を強制するものではなく、非同期処理の完了時刻は再現しない。旧スナップショットも読み込める。記録には画像やメッシュの頂点本体を追加しないが、フレーム数とタイル数に応じて保存容量が増える。
+
+### GPU による描画の比較
+
+「設定」→「地形」の「GPUカリング＋間接描画（試験）」で、可視パッチのGPU選択を比較できます。初期値はOFFです。通常の地形描画が対象で、制御点TIN表示には適用しません。選択状態はスナップショットにも保存します。
+
+「GPUで可視判定・分割計画（試験）」をONにすると、描画パッチの可視判定・分割・接合制約・三角形数の配分をGPUで行います。この場合は追加カリングを省きます。初期値はOFFです。重い計画処理を並列化し、CPUへの読み戻しも必要な範囲に絞ります。比較検証用の設定です。結果と制約は[描画の技術資料](rendering.md#gpu分割計画の比較)に記載しています。
 
 GPUカリング比較は、地形スナップショットJSONを `YAMAMUKI_SNAPSHOT_TEST_INPUT` に指定し、`benchmark_external_gpu_culling` を `--ignored --nocapture --test-threads=1` で実行する。同じ視点・LODの地理座標、標高、陰影の差と欠落画素を検査し、実際の間接描画命令の可視パッチ数とフレーム時間を報告する。GPUからの命令読み戻しは、この手動ベンチマークだけで行う。
 
