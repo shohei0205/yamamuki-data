@@ -10,6 +10,7 @@ mod coverage;
 mod diagnostics;
 mod elevation;
 mod elevation_render;
+mod gps;
 mod graphics_settings;
 mod lod_fade;
 mod map;
@@ -68,6 +69,7 @@ const NORMAL_WINDOW_SIZE_KEY: &str = "normal_window_size";
 const NORMAL_WINDOW_POSITION_KEY: &str = "normal_window_position";
 
 enum OpenedFile {
+    Track(gps::Track),
     Snapshot(Box<snapshot::Prepared>),
     Terrain(PathBuf),
     TerrainReady(
@@ -81,6 +83,9 @@ enum OpenedFile {
 }
 
 fn read_file(path: PathBuf) -> Result<OpenedFile> {
+    if let Some(format) = gps::format(&path) {
+        return gps::Track::open(path, format).map(OpenedFile::Track);
+    }
     if range_data::recognizes(&path) {
         return range_data::Source::open(path).map(OpenedFile::Range);
     }
@@ -263,6 +268,7 @@ struct Viewer {
     point_coverage_visibility: coverage::Visibility,
     observer_eye_offset: f64,
     observer_fov: f64,
+    tracks: Vec<gps::Track>,
     coverage_fit: Option<[[f64; 2]; 2]>,
     client: reqwest::blocking::Client,
     boundaries: Arc<boundaries::BoundaryCache>,
@@ -711,6 +717,7 @@ impl Viewer {
             point_coverage_visibility: coverage::Visibility::default(),
             observer_eye_offset: DEFAULT_OBSERVER_EYE_OFFSET,
             observer_fov: DEFAULT_OBSERVER_FOV,
+            tracks: Vec::new(),
             coverage_fit: None,
             list: point_list::PointList::default(),
             layer_list_height: None,
@@ -1266,6 +1273,17 @@ impl Viewer {
                     }
                 } else {
                     self.add_surface(ctx, source);
+                }
+            }
+            Ok(OpenedFile::Track(mut track)) => {
+                self.coverage_fit = Some(track.bounds);
+                if let Some(existing) = self.tracks.iter_mut().find(|t| t.path == track.path) {
+                    track.color = existing.color;
+                    track.profile_open = existing.profile_open;
+                    track.follow_terrain = existing.follow_terrain;
+                    *existing = track;
+                } else {
+                    track.add(&mut self.tracks);
                 }
             }
             Ok(OpenedFile::Points(points)) => {
@@ -2783,6 +2801,13 @@ impl eframe::App for Viewer {
                         ui.spinner();
                         ui.label("データを読み込み中");
                     }
+                    if ui.button("GPS 軌跡を開く").clicked()
+                        && let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("GPS 軌跡", gps::EXTENSIONS)
+                            .pick_files()
+                    {
+                        self.queue_files(ctx, paths, false);
+                    }
                     if ui.button("設定").clicked() {
                         self.settings_open = !self.settings_open;
                     }
@@ -3007,6 +3032,8 @@ impl eframe::App for Viewer {
                             &mut self.range_enabled,
                             &mut close_range,
                             point_layer,
+                            &mut self.tracks,
+                            &mut self.coverage_fit,
                             &mut self.map_source,
                             &mut self.show_online_map,
                             &mut self.map_levels,
@@ -3313,6 +3340,12 @@ impl eframe::App for Viewer {
             self.update_observer_height(ctx);
             self.update_observer_turn(ctx, ctx.input(|i| i.time));
         }
+        let profile_cursor = if self.observer.is_none() && !self.snapshot_frozen {
+            self.tracks.iter_mut().find(|t| t.enabled && t.profile_open)
+                .and_then(|track| track.show_profile(ctx))
+        } else {
+            None
+        };
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(appearance::CANVAS).inner_margin(8))
             .show(ctx, |ui| {
@@ -3709,6 +3742,17 @@ impl eframe::App for Viewer {
                     let material_started = std::time::Instant::now();
                     let failed = self.terrain_base(ui, frame.wgpu_render_state(), rect, dragging);
                     self.frame_timings.materials_ms = material_started.elapsed().as_secs_f64()*1000.;
+                    if self.show_terrain && let Some(terrain) = &mut self.terrain {
+                        let tracks = if self.observer.is_none() && !self.snapshot_frozen {
+                            self.tracks.iter().filter(|track| track.enabled)
+                                .flat_map(gps::Track::terrain_layers)
+                                .chain(profile_cursor.map(|cursor| cursor.terrain_layer()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        terrain.set_tracks(tracks);
+                    }
                     let terrain_started = std::time::Instant::now();
                     let terrain = self.active_terrain_mut().unwrap();
                     if browsing && image_rect != rect {
@@ -3759,6 +3803,16 @@ impl eframe::App for Viewer {
                 }
                 if let Some(terrain) = &self.terrain_info {
                     terrain.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref(), &self.terrain_coverage_visibility);
+                }
+                if self.observer.is_none() && !self.snapshot_frozen
+                    && (!self.show_terrain || self.terrain.is_none())
+                {
+                    for track in self.tracks.iter().filter(|t| t.enabled) {
+                        track.paint(&painter, rect, &self.view, coverage_projection.as_ref());
+                    }
+                    if let Some(cursor) = profile_cursor {
+                        cursor.paint(&painter, rect, &self.view, coverage_projection.as_ref());
+                    }
                 }
                 // 範囲はデータの描画と独立して切り替えられる。
                 for surface in &self.surfaces {

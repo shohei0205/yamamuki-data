@@ -16,6 +16,18 @@ mod landcover;
 mod point_visibility;
 mod point_shape;
 pub use point_shape::{PointShape, ShapeLayer};
+
+#[derive(Clone, Copy)]
+pub struct TrackPoint {
+    pub world: [f64; 2],
+    pub height: Option<f64>,
+}
+
+/// 区間ごとに線を分ける。単独の点は標高グラフのカーソル。
+pub struct TrackLayer {
+    pub points: std::sync::Arc<[TrackPoint]>,
+    pub color: egui::Color32,
+}
 #[path = "shared_selection.rs"]
 mod selection;
 pub use selection::OBSERVER_MIN_FOV_DEGREES;
@@ -2811,6 +2823,10 @@ impl TerrainView {
         });
         receive
     }
+    pub fn set_tracks(&mut self, tracks: Vec<TrackLayer>) {
+        self.app.renderer.tracks = tracks;
+    }
+
     pub fn set_point_shapes(&mut self, shapes: Vec<ShapeLayer>) {
         self.app.renderer.point_shapes = shapes;
     }
