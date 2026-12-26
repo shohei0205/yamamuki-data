@@ -259,11 +259,20 @@ def site_from_key(key, name):
     return ({"lake": 321, "dam": 521}[kind], name, int(x), int(y))
 
 
+def matches_dam(lake, dam):
+    lon_scale = math.cos(math.radians(lake["latitude"]))
+    def meters(row):
+        return shp.transform(shape(row["labelGeometry"]), lambda xy: xy * [111320 * lon_scale, 111320])
+
+    return meters(lake).distance(meters(dam)) <= 30 and lake["elevationM"] < dam["elevationM"]
+
+
 def validate(body, sites):
+    from .water_levels import sources as document_sources
     expected = dict(sites["include"])
     if not expected or expected.keys() & sites["review"].keys():
         raise ValueError("収録対象が空か保留候補と重複しています")
-    if body["metadata"]["sources"] != [SOURCE] or body["metadata"]["pointCount"] != len(expected):
+    if body["metadata"]["sources"] != document_sources(body["points"], sites) or body["metadata"]["pointCount"] != len(expected):
         raise ValueError("全国版の出典または地点数が収録対象と一致しません")
     lakes = []
     for row in body["points"]:
@@ -275,7 +284,9 @@ def validate(body, sites):
         label = shp.Point(gen.lonlat(np.array([[x, y]]))[0])
         geom = shape(row["labelGeometry"])
         pos = shp.Point(row["longitude"], row["latitude"])
-        sources = {"dem_png"} if lake else {"dem1a_png", "dem5a_png", "dem_png"}
+        sources = {"dem1a_png", "dem5a_png", "dem_png"}
+        if lake:
+            sources.add("normal_pool")
         if (row["type"] != ("lake" if lake else "dam")
                 or geom.geom_type != ("Polygon" if lake else "LineString")
                 or row["provenance"]["elevationSource"] not in sources
@@ -297,16 +308,20 @@ def validate(body, sites):
         raise ValueError("収録対象が不足しています")
     # 面積制限の対象外にした湖は収録済みのダムに接し、その天端より低いことを確認する。
     by_key = {row["id"].removeprefix("gsi-lakes-dams:"): row for row in body["points"]}
-    for lake_key, dam_key in sites.get("reservoirs", {}).items():
+    pairs = dict(sites.get("reservoirs", {}))
+    for key, lake in by_key.items():
+        if lake["type"] == "lake" and lake["provenance"]["elevationSource"] != "dem_png":
+            info = sites.get("levelChecks", {}).get(key)
+            if (not info or lake["name"] != info["name"]
+                    or by_key.get(info["dam"], {}).get("name") != info["damName"]):
+                raise ValueError("水位資料と地点の名称が一致しません")
+            pairs[key] = info["dam"]
+    for lake_key, dam_key in pairs.items():
         lake = by_key.get(lake_key)
         dam = by_key.get(dam_key)
         if not lake or not dam or lake["type"] != "lake" or dam["type"] != "dam":
             raise ValueError(f"ダム湖の対応が不正です: {lake_key} / {dam_key}")
-        lon_scale = math.cos(math.radians(lake["latitude"]))
-        def meters(row):
-            return shp.transform(shape(row["labelGeometry"]), lambda xy: xy * [111320 * lon_scale, 111320])
-
-        if meters(lake).distance(meters(dam)) > 30 or lake["elevationM"] >= dam["elevationM"]:
+        if not matches_dam(lake, dam):
             raise ValueError(f"{lake['name']} と {dam['name']} の位置または標高が不整合です")
     tree = shp.STRtree(lakes)
     for i, poly in enumerate(lakes):
@@ -330,7 +345,7 @@ def compact_lakes(points, reservoirs):
     outlines = original.copy()
     for i, (point, lake) in enumerate(zip(lakes, original)):
         key = point["id"].removeprefix("gsi-lakes-dams:")
-        if key in reservoirs:
+        if key in reservoirs or point["provenance"]["elevationSource"] != "dem_png":
             continue
         _, _, x, y = site_from_key(key, point["name"])
         label = shp.Point(gen.lonlat(np.array([[x, y]]))[0])
@@ -449,13 +464,14 @@ def assemble(rows, sites, report, complete_lakes=None):
                              p.get("elevationM"), p.get("provenance", {}).get("elevationSource"),
                              row.get("area"), p.get("boundingBoxWidthM"), p.get("boundingBoxDepthM"),
                              row.get("length"), row.get("water"), row.get("spread"),
-                             comparison(row), sites["include"].get(sites.get("reservoirs", {}).get(key)), why, ""])
+                             comparison(row), row.get("damName") or sites["include"].get(sites.get("reservoirs", {}).get(key)), why, ""])
     if errors:
         raise ValueError("収録条件を満たさない地点があります: " + "、".join(errors))
-    body = {"schemaFormat": "yamamuki-points", "schemaVersion": 6,
-            "metadata": {"sources": [SOURCE], "pointCount": len(points), "language": "ja"},
-            "points": points}
+    from .water_levels import sources
     points.sort(key=lambda p: p["id"])
+    body = {"schemaFormat": "yamamuki-points", "schemaVersion": 6,
+            "metadata": {"sources": sources(points, sites), "pointCount": len(points), "language": "ja"},
+            "points": points}
     sites = all_sites(points, sites)
     validate(body, sites)
     compact_lakes(points, sites.get("reservoirs", {}))

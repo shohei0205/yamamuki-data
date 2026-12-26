@@ -172,9 +172,15 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 
 [gsi-lakes-dams](../gsi-lakes-dams/README.md) は `labelGeometry` と `elevationM` を必須とする。位置は GeoJSON と同じ経度・緯度の順で十進数の度を使う。湖の Polygon は外周の後に島などの穴を並べ、各輪を閉じる。ダムの LineString は 2 点以上で構成する。代表点は湖面内または線上に置く。標高は湖の推定水面標高またはダムの天端標高。ダムの `provenance.elevationSource` は資料で確認した値を `dam_crest`、標高タイルからの推定値を `dem1a_png`、`dem5a_png`、`dem_png` で区別する。
 
+湖の `provenance.elevationSource` は `dem_png`（DEM10B）に加え、[版6.3] から `dem5a_png`（DEM5A）、`dem1a_png`（DEM1A）、`normal_pool`（管理者の平常時最高貯水位・常時満水位）も使う。公表水位は実測時点の水位ではない。湖名とダム名を付けた資料を `metadata.sources` に含める。
+
 湖沼の面積と寸法は、表示用に島を省略したり岸線を簡略化したりする前の水域から求める。長方形は東西・南北に固定せず、回転して面積が最小になる向きを使う。ダムには面積・幅・奥行きの 3 項目を付けない。
 
 ## JSON の例
+
+### 版6.3
+
+[湖沼とダムの原本](../gsi-lakes-dams/gsi-lakes-dams-source.json)を参照。
 
 ### 版6.2
 
@@ -411,6 +417,11 @@ JSON Schema では確認できない ID の重複や別名と表示名の一致�
 ```
 
 ## 変更履歴
+
+### 版6.3（2026-12-26）
+
+- 湖沼・ダム専用スキーマで、湖面の標高の出典に `dem5a_png`、`dem1a_png`、`normal_pool` を追加した。従来の `dem_png` も使える。
+- 共通スキーマでは出典を文字列として扱うため、本体の `schemaVersion` と manifest の `dataSchemaVersion` はどちらも 6 のまま。旧専用スキーマは新しい値を受け付けないため、検査時は [gsi-lakes-dams-v6.schema.json](../schemas/gsi-lakes-dams-v6.schema.json) を更新する。
 
 ### 版6.2（2026-12-25）
 

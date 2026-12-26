@@ -90,6 +90,9 @@ def read_dem(path):
     return np.where(cm >= 2**23, cm - 2**24, cm)
 
 
+NO_LEVEL = "水域内に同一標高の画素が足りません"
+
+
 def estimate_level(dems, label, water):
     # 注記が陸上にある場合も、周辺の水域に入る画素だけを数える。
     counts = Counter()
@@ -102,7 +105,7 @@ def estimate_level(dems, label, water):
         valid = nearby & (cm != -(2**23)) & shp.contains_xy(water, u, v[:, None])
         counts.update(cm[valid].tolist())
     if not counts or counts.most_common(1)[0][1] < 100:
-        raise ValueError("水域内に同一標高の画素が足りません")
+        raise ValueError(NO_LEVEL)
     return counts.most_common(1)[0][0]
 
 
@@ -314,7 +317,7 @@ def generate(archive, dem, areas):
 
 
 def build(archive, dem, directory, workers, candidates=None, fetch=False):
-    from . import extract, national, reservoir, snapshot
+    from . import extract, national, reservoir, snapshot, water_levels
     directory.mkdir(parents=True, exist_ok=True)
     config = json.loads((ROOT / "sites.json").read_bytes())
     if dem.name != "DEM10B":
@@ -329,8 +332,10 @@ def build(archive, dem, directory, workers, candidates=None, fetch=False):
         rows = json.loads(candidates.read_bytes())
     extract.complete_dams(rows, archive, dem, workers, fetch)
 
-    def complete_lakes(lakes):
-        reservoir.complete(lakes, archive, dem, workers, fetch, directory / "reservoirs.csv")
+    def complete_lakes(accepted):
+        reservoir.complete(accepted, archive, dem, workers, fetch, directory / "reservoirs.csv")
+        water_levels.complete(rows, accepted, config, archive, dem, workers, fetch,
+                              directory / "water-levels.csv")
 
     body = national.assemble(rows, config, directory / "gsi-lakes-dams.csv", complete_lakes)
     snapshot.write(body, rows, directory)
