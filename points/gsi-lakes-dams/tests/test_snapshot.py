@@ -30,8 +30,22 @@ class SnapshotTests(unittest.TestCase):
             _, manifest = release.prepare("20261225T010203Z-1-1", directory)
             shipped = json.loads(gzip.decompress((directory / manifest["fileName"]).read_bytes()))
             source = json.loads((ROOT / snapshot.FILENAME).read_bytes())
+            self.assertEqual(manifest["dataSchemaVersion"], 6)
+            self.assertEqual(shipped["schemaVersion"], 6)
             self.assertEqual(source["points"], shipped["points"])
             self.assertEqual(len(source["points"]), manifest["metadata"]["pointCount"])
+
+    def test_lake_sources_in_version_six(self):
+        body = json.loads((ROOT / snapshot.FILENAME).read_bytes())
+        self.assertEqual(body["schemaVersion"], 6)
+        validator = release.landmark_release.validator("gsi-lakes-dams")
+        lake = next(p for p in body["points"] if p["type"] == "lake")
+        sample = dict(body, points=[lake], metadata=dict(body["metadata"], pointCount=1))
+        for source in ("dem_png", "dem5a_png", "dem1a_png", "normal_pool"):
+            lake["provenance"]["elevationSource"] = source
+            validator.validate(sample)
+        lake["provenance"]["elevationSource"] = "dam_crest"
+        self.assertFalse(validator.is_valid(sample))
 
     def test_tampering(self):
         raw = (ROOT / snapshot.FILENAME).read_bytes()

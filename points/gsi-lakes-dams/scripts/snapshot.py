@@ -38,7 +38,7 @@ def write(body, rows, directory):
         "vector": {"url": VECTOR, "zoom": 14, "annotationCodes": [321, 521]},
         "elevationTiles": [f"https://cyberjapandata.gsi.go.jp/xyz/{name}/{z}/{{x}}/{{y}}.png"
                            for name, z in LAYERS.values()],
-        "method": "島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
+        "method": "標高が定まらないダム湖は高精細標高タイルまたは管理者の公表水位で再判定。堤体に接する湖の水域を標高差と幅で補完。島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
         "inputSha256": digest(raw),
         "sitesSha256": digest((ROOT / "sites.json").read_bytes()),
         "candidateCount": len(rows),

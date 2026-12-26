@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-25T07:58:42+00:00",
+  "generatedAt": "2026-12-26T02:15:33+00:00",
   "sourceDate": null,
   "sources": [
     {
@@ -8,6 +8,102 @@
       "license": "PDL-1.0 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
       "attribution": "出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成",
       "changes": "水域とダムの表示範囲を抽出し、標高タイルから水面と堤頂の標高を推定した。"
+    },
+    {
+      "name": "ぶながや湖（大保ダム）",
+      "source": "https://www.dc.ogb.go.jp/Kyoku2/mizu/dum_fup/r0503_fup_siryou/R5_fup_4_R5nenndo_taihodamu.pdf#page=10",
+      "attribution": "出典：内閣府沖縄総合事務局",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "クイナ湖（安波ダム）",
+      "source": "https://www.dc.ogb.go.jp/kyoku/mizu/dum_fup/h2702_fup_siryou/H27_fup_4_H27nenndo_ahahukugawabenokidamu.pdf#page=12",
+      "attribution": "出典：内閣府沖縄総合事務局",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "富士しゃくなげ湖（嘉瀬川ダム）",
+      "source": "https://www.qsr.mlit.go.jp/takeo/site_files/file/prepare_bousai/gensaitaisakukyougikai/dai1/siryou3.pdf#page=20",
+      "attribution": "出典：国土交通省",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "錦鶏湖（一の坂ダム）",
+      "source": "https://y-bousai.pref.yamaguchi.lg.jp/sp/dam/spdmObserveCross.aspx?obsdt=202611291850&stncd=013",
+      "attribution": "出典：山口県",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "高瀬湖（島地川ダム）",
+      "source": "https://www.cgr.mlit.go.jp/yamaguchi/shimadidamu2/about/overview.html",
+      "attribution": "出典：国土交通省",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "志津見湖（志津見ダム）",
+      "source": "https://www.cgr.mlit.go.jp/izumokasen/jimusho/suikei-seibi/files/keikaku_00.pdf#page=63",
+      "attribution": "出典：国土交通省",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "さくらおろち湖（尾原ダム）",
+      "source": "https://www.cgr.mlit.go.jp/izumokasen/iinkai/seibi-keikaku/kasen-advisor/vol1/files/05siryo.pdf#page=89",
+      "attribution": "出典：国土交通省",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "布目湖（布目ダム）",
+      "source": "https://www.water.go.jp/honsya/honsya/torikumi/kankyo/suisitu/pdf/2024/2/2024_33_nunome.pdf#page=1",
+      "attribution": "出典：水資源機構",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "青蓮寺湖（青蓮寺ダム）",
+      "source": "https://www.water.go.jp/honsya/honsya/torikumi/kankyo/suisitu/pdf/2024/2/2024_31_syouryu.pdf#page=1",
+      "attribution": "出典：水資源機構",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "能泉湖（荒川ダム）",
+      "source": "https://www.pref.yamanashi.jp/damu-arkw/damu_setumei.html",
+      "attribution": "出典：山梨県",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "八ッ場あがつま湖（八ッ場ダム）",
+      "source": "https://www.ktr.mlit.go.jp/ktr_content/content/000796808.pdf#page=5",
+      "attribution": "出典：国土交通省",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "西秩父桃湖（合角ダム）",
+      "source": "https://www.pref.saitama.lg.jp/b1007/k-dam/k-dam-shogen.html",
+      "attribution": "出典：埼玉県",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "笠間湖（飯田ダム）",
+      "source": "https://www.pref.ibaraki.jp/doboku/mitodo/iida/houryuu.html",
+      "attribution": "出典：茨城県",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "森吉四季美湖（森吉山ダム）",
+      "source": "https://www.thr.mlit.go.jp/noshiro/jimusyo/gaiyou/r7_gaiyou/gaiyou.pdf#page=10",
+      "attribution": "出典：国土交通省",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "四時湖（四時ダム）",
+      "source": "https://www.pref.fukushima.lg.jp/sec/41383a/shitokisyogen.html",
+      "attribution": "出典：福島県",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
+    },
+    {
+      "name": "かわうち湖（川内ダム）",
+      "source": "https://www.pref.aomori.lg.jp/soshiki/kendo/sh-seibi/gyoumugaiyou_kasensabousisetu.html",
+      "attribution": "出典：青森県",
+      "changes": "平常時最高貯水位（常時満水位）を湖面の代表標高として使用。"
     }
   ],
   "vector": {
@@ -23,14 +119,14 @@
     "https://cyberjapandata.gsi.go.jp/xyz/dem5a_png/15/{x}/{y}.png",
     "https://cyberjapandata.gsi.go.jp/xyz/dem1a_png/17/{x}/{y}.png"
   ],
-  "method": "島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
-  "inputSha256": "1825355bdcaa8cf4fe097b8b5f771b9b3f26d4d776ec1430e8b9fd3825106994",
-  "sitesSha256": "c76d576a5958e37cb48d3263e1c8098e05db61b1ef63f30f9501bc27a57aef0d",
+  "method": "標高が定まらないダム湖は高精細標高タイルまたは管理者の公表水位で再判定。堤体に接する湖の水域を標高差と幅で補完。島を除いた湖面積と最小外接矩形の長辺・短辺を求めて湖岸線を簡略化し、堤体の面から線を取得できない場合は湖岸と標高断面から堤頂を推定。",
+  "inputSha256": "f91c912fb29d0297afb8ab6142c00a3952a02f279d5b82962ba7b67c86ba3cde",
+  "sitesSha256": "929a79c4f3761316cd2b2d347df383e709997739e935b2f19e64c95597b76339",
   "candidateCount": 5801,
-  "pointCount": 3125,
+  "pointCount": 3147,
   "counts": {
     "dam": 975,
-    "lake": 2150
+    "lake": 2172
   },
   "demCrestCount": 93
 }

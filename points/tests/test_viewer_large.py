@@ -18,6 +18,10 @@ class LargeViewerTests(unittest.TestCase):
         parser=worker_dependencies+"\n"+validation+parser
         checks=r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),zlib=require('node:zlib');
+const water={schemaFormat:'yamamuki-points',schemaVersion:6,points:[{id:'lake',name:'湖',type:'lake',latitude:35,longitude:139,provenance:{dataSource:'vector',elevationSource:'normal_pool'}}]};
+assert.equal(entriesFromJson(water).length,1);
+assert.throws(()=>entriesFromJson({...water,schemaVersion:7}));
+assert.match(sourceLabels.normal_pool,/常時満水位/);
 const tower={pointName:'塔',elevation:1.9,source:{type:'landmark',heightM:634,baseDiameterM:65,topDiameterM:6}};
 assert.deepEqual(pointProvenanceDetails({source:{type:'landmark',provenance:{dataSource:'gsi_std',elevationSource:'dem1a_png'}}}).map(row=>row.value),['[gsi_std] 国土地理院：標準地図','[dem1a_png] DEM1A']);
 assert.deepEqual(landmarkDetails(tower).map(row=>row.value),['1.9 m','634 m','635.9 m','65 m','6 m']);
@@ -118,6 +122,9 @@ globalThis.Worker=class{
   const entries=await readPointFile(blob);assert.equal(entries.length,1);assert.equal(entries.metadata.sources['gsi-peaks'].license,'PDL-1.0');assert.equal(entries.metadata.tags['日本百名山'].nameReading,'にほんひゃくめいざん');assert.equal(entries[0].relatedIds[0],'osm:123');
  }
  assert.equal(terminated,15);
+ const lakeEntries=await readPointFile(new Blob([zlib.gzipSync(JSON.stringify(water))]));
+ assert.equal(lakeEntries.metadata.schemaVersion,6);
+ assert.equal(lakeEntries[0].source.provenance.elevationSource,'normal_pool');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
         rendering=page.split('function renderLargeRows(){',1)[1].split('function refreshLargeMap(){',1)[0]

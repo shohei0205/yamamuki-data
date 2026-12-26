@@ -90,6 +90,9 @@ def read_dem(path):
     return np.where(cm >= 2**23, cm - 2**24, cm)
 
 
+NO_LEVEL = "水域内に同一標高の画素が足りません"
+
+
 def estimate_level(dems, label, water):
     # 注記が陸上にある場合も、周辺の水域に入る画素だけを数える。
     counts = Counter()
@@ -102,15 +105,15 @@ def estimate_level(dems, label, water):
         valid = nearby & (cm != -(2**23)) & shp.contains_xy(water, u, v[:, None])
         counts.update(cm[valid].tolist())
     if not counts or counts.most_common(1)[0][1] < 100:
-        raise ValueError("水域内に同一標高の画素が足りません")
+        raise ValueError(NO_LEVEL)
     return counts.most_common(1)[0][0]
 
 
-def level_mask(dems, level):
+def level_mask(dems, level, tolerance_cm=75):
     # 4×4 画素ごとに湖面に近い場所を残し、岸のずれを約 30 m 許容する。
     spans = []
     for (x, y), cm in dems.items():
-        near = (abs(cm - level) <= 75).reshape(64, 4, 64, 4).any(axis=(1, 3))
+        near = (abs(cm - level) <= tolerance_cm).reshape(64, 4, 64, 4).any(axis=(1, 3))
         rows, cols = np.nonzero(np.diff(near, axis=1, prepend=False, append=False))
         for row, start, end in zip(rows[::2], cols[::2], cols[1::2]):
             top = y * SIDE + int(row) * 64
@@ -314,7 +317,7 @@ def generate(archive, dem, areas):
 
 
 def build(archive, dem, directory, workers, candidates=None, fetch=False):
-    from . import extract, national, snapshot
+    from . import extract, national, reservoir, snapshot, water_levels
     directory.mkdir(parents=True, exist_ok=True)
     config = json.loads((ROOT / "sites.json").read_bytes())
     if dem.name != "DEM10B":
@@ -328,7 +331,13 @@ def build(archive, dem, directory, workers, candidates=None, fetch=False):
     else:
         rows = json.loads(candidates.read_bytes())
     extract.complete_dams(rows, archive, dem, workers, fetch)
-    body = national.assemble(rows, config, directory / "gsi-lakes-dams.csv")
+
+    def complete_lakes(accepted):
+        reservoir.complete(accepted, archive, dem, workers, fetch, directory / "reservoirs.csv")
+        water_levels.complete(rows, accepted, config, archive, dem, workers, fetch,
+                              directory / "water-levels.csv")
+
+    body = national.assemble(rows, config, directory / "gsi-lakes-dams.csv", complete_lakes)
     snapshot.write(body, rows, directory)
     print(f"原本 {len(body['points'])} 件: {directory / snapshot.FILENAME}")
 

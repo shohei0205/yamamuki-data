@@ -58,6 +58,7 @@ impl Detail {
                             "dem5b_png" => "DEM5B",
                             "dem5c_png" => "DEM5C",
                             "dem_png" => "DEM10B",
+                            "normal_pool" => "平常時最高貯水位（常時満水位）",
                             "dam_crest" => "ダムの天端標高",
                             "natural=peak" => "山頂",
                             "natural=volcano" => "火山",
