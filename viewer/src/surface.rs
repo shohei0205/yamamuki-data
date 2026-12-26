@@ -2190,6 +2190,8 @@ pub fn layer_list(
     range_enabled: &mut HashMap<String, bool>,
     close_range: &mut Option<String>,
     mut point_layer: Option<PointLayer<'_>>,
+    tracks: &mut Vec<crate::gps::Track>,
+    fit: &mut Option<[[f64; 2]; 2]>,
     map_source: &mut MapSource,
     online_enabled: &mut bool,
     map_levels: &mut Vec<(MapSource, u32)>,
@@ -2203,6 +2205,8 @@ pub fn layer_list(
     const INFO_WIDTH: f32 = 24.;
 
     enum Row<'a> {
+        Track(usize),
+        TrackHeight(usize),
         PointsGroup,
         Points(usize),
         Online,
@@ -2223,6 +2227,11 @@ pub fn layer_list(
         rows.push(Row::PointsGroup);
         rows.extend((0..layer.files.len()).map(Row::Points));
     }
+    for index in 0..tracks.len() {
+        rows.extend([Row::Track(index), Row::TrackHeight(index)]);
+    }
+    let mut close_track = None;
+    let mut toggle_profile = None;
     rows.push(Row::Online);
     for (name, maps) in [
         ("国土地理院", MapSource::GSI_LAYERS.as_slice()),
@@ -2332,6 +2341,47 @@ pub fn layer_list(
         })
         .body(|body| {
             body.rows(24., rows.len(), |mut row| match rows[row.index()] {
+                Row::Track(index) => {
+                    let track = &mut tracks[index];
+                    row.col(|ui| {
+                        ui.checkbox(&mut track.enabled, "").on_hover_text("GPS 軌跡を表示");
+                    });
+                    row.col(|ui| {
+                        ui.colored_label(track.color, "━");
+                        let name = track.path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.add(egui::Label::new(name).truncate().selectable(false))
+                            .on_hover_text(track.path.display().to_string());
+                    });
+                    row.col(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        if ui.small_button("標高").on_hover_text("標高グラフを表示・非表示").clicked() {
+                            toggle_profile = Some(index);
+                        }
+                        if ui.small_button("全体表示").clicked() {
+                            track.enabled = true;
+                            *fit = Some(track.bounds);
+                        }
+                        if ui.small_button("閉じる").clicked() {
+                            close_track = Some(index);
+                        }
+                    });
+                }
+                Row::TrackHeight(index) => {
+                    let track = &mut tracks[index];
+                    row.col(|_| {});
+                    row.col(|ui| {
+                        ui.add_space(LAYER_INDENT);
+                        ui.small("軌跡の高さ");
+                    });
+                    row.col(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.;
+                        ui.spacing_mut().button_padding.x = 3.;
+                        ui.selectable_value(&mut track.follow_terrain, false, "記録標高")
+                            .on_hover_text("標高のない点だけ地形の高さで補います");
+                        ui.selectable_value(&mut track.follow_terrain, true, "地形に沿う")
+                            .on_hover_text("地形を表示中はすべての点を地表に沿わせます");
+                    });
+                }
                 Row::PointsGroup => {
                     let layer = point_layer.as_mut().expect("地点データ");
                     let before = *layer.enabled;
@@ -2732,6 +2782,17 @@ pub fn layer_list(
         surface.fit = true;
         surface.error = None;
     }
+    if let Some(index) = toggle_profile {
+        for (i, track) in tracks.iter_mut().enumerate() {
+            track.profile_open = i == index && !track.profile_open;
+            if track.profile_open {
+                track.enabled = true;
+            }
+        }
+    }
+    if let Some(index) = close_track {
+        tracks.remove(index);
+    }
     if close_standalone {
         *standalone_elevation = None;
     }
@@ -2855,6 +2916,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 layer_list(ui, std::slice::from_mut(&mut migrated), &mut None, &[], &Default::default(),
                     &mut Default::default(), &mut None, None,
+                    &mut Vec::new(), &mut None,
                     &mut MapSource::Blank, &mut false, &mut Vec::new(), 13., f32::INFINITY,
                     Lod::default(), Lod::default());
             });
@@ -4198,6 +4260,8 @@ mod tests {
                                 &mut Default::default(),
                                 &mut None,
                                 None,
+                                &mut Vec::new(),
+                                &mut None,
                                 &mut map,
                                 &mut online_enabled,
                                 &mut Vec::new(),

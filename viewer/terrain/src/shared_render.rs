@@ -430,7 +430,7 @@ struct SharedPipelines {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
-    shape_pipelines: [wgpu::RenderPipeline; 3],
+    shape_pipelines: [wgpu::RenderPipeline; 4],
     indices: Arc<std::collections::HashMap<u32, wgpu::Buffer>>,
     direct_renderer: Arc<crate::direct_material::Renderer>,
     point_renderer: Arc<crate::point_visibility::LazyRenderer>,
@@ -442,6 +442,7 @@ pub struct Renderer {
     pub(crate) landmarks: Vec<crate::Landmark>,
     pub(crate) focused_landmark: Option<usize>,
     pub(crate) point_shapes: Vec<crate::ShapeLayer>,
+    pub(crate) tracks: Vec<crate::TrackLayer>,
     gpu_culler: Arc<std::sync::OnceLock<crate::gpu_culling::Pipelines>>,
     gpu_planner: Arc<std::sync::OnceLock<Arc<crate::gpu_planner::Planner>>>,
     pub state: RenderState,
@@ -476,7 +477,7 @@ pub struct Renderer {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
-    shape_pipelines: [wgpu::RenderPipeline; 3],
+    shape_pipelines: [wgpu::RenderPipeline; 4],
     pub(crate) frozen_layout: Option<LayoutSnapshot>,
 }
 fn storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1244,9 +1245,14 @@ impl Renderer {
                     fragment.entry_point = Some("shape_fs");
                     shape.depth_stencil.as_mut().unwrap().depth_write_enabled = false;
                     let visible = d.create_render_pipeline(&shape);
+                    let mut track = shape.clone();
+                    track.label = Some("GPS 軌跡と標高グラフのカーソル");
+                    track.vertex.entry_point = Some("track_vs");
+                    track.fragment.as_mut().unwrap().entry_point = Some("track_fs");
+                    let track_pipeline = d.create_render_pipeline(&track);
                     shape.depth_stencil.as_mut().unwrap().depth_compare = wgpu::CompareFunction::Less;
                     shape.fragment.as_mut().unwrap().entry_point = Some("hidden_shape_fs");
-                    let shape_pipelines = [visible, d.create_render_pipeline(&shape), lake_pipeline];
+                    let shape_pipelines = [visible, d.create_render_pipeline(&shape), lake_pipeline, track_pipeline];
                     let fallback = pipeline.clone();
                     let control_fallback = control.clone();
                     descriptor.vertex.entry_point = Some("globe_vs");
@@ -1384,6 +1390,7 @@ impl Renderer {
             hidden_landmark_pipeline,
             shape_pipelines,
             point_shapes: Vec::new(),
+            tracks: Vec::new(),
             focused_landmark: None,
             landmarks: Vec::new(),
         }
@@ -2253,6 +2260,7 @@ impl Renderer {
                 landmark_pipeline: self.landmark_pipeline.clone(),
                 hidden_landmark_pipeline: self.hidden_landmark_pipeline.clone(),
                 shape_pipelines: self.shape_pipelines.clone(),
+                tracks: std::mem::take(&mut self.tracks),
                 point_shapes: self.point_shapes.iter()
                     .filter(|layer| layer.shape.in_view(&camera))
                     .cloned()
@@ -2273,6 +2281,7 @@ fn crop_projection(projection: Mat4, [x, y, w, h]: [f32; 4]) -> Mat4 {
 
 struct Frame {
     point_shapes: Vec<crate::ShapeLayer>,
+    tracks: Vec<crate::TrackLayer>,
     focused_landmark: Option<usize>,
     landmarks: Vec<crate::Landmark>,
     photo_crop: Option<[f32; 4]>,
@@ -2320,7 +2329,7 @@ struct Frame {
     globe_pipeline: wgpu::RenderPipeline,
     landmark_pipeline: wgpu::RenderPipeline,
     hidden_landmark_pipeline: wgpu::RenderPipeline,
-    shape_pipelines: [wgpu::RenderPipeline; 3],
+    shape_pipelines: [wgpu::RenderPipeline; 4],
     frozen_layout: Option<LayoutSnapshot>,
 }
 impl CallbackTrait for Frame {
@@ -3493,8 +3502,12 @@ impl CallbackTrait for Frame {
         for layer in self.point_shapes.iter().filter(|s| s.selected) {
             layer.instances(camera.center, &mut quads);
         }
+        let shape_count = quads.len() as u32;
+        for track in &self.tracks {
+            track.instances(camera.center, cache.pixels_per_point, &mut quads);
+        }
         let shape_buffer = (!quads.is_empty()).then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("湖面・輪郭・堤頂線"),
+            label: Some("湖面・輪郭・堤頂線・GPS 軌跡"),
             contents: bytemuck::cast_slice(&quads),
             usage: wgpu::BufferUsages::VERTEX,
         }));
@@ -3582,7 +3595,7 @@ impl CallbackTrait for Frame {
             pass.set_pipeline(&self.shape_pipelines[2]);
             pass.set_bind_group(0, binding, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..6, 0..quads.len() as u32);
+            pass.draw(0..6, 0..shape_count);
         }
         for (i, plan) in cache.plans.iter().enumerate() {
             if !self.tin && self.wire < 3 && plan.patches.is_empty() {
@@ -3645,7 +3658,7 @@ impl CallbackTrait for Frame {
         }
         // 地図を貼り終えた後に湖面・堤頂線と建物を描く。
         // 地点の遮蔽判定と地表のクリックに使う位置テクスチャは変更しない。
-        if (!self.landmarks.is_empty() || !self.point_shapes.is_empty()) && !cache.bindings.is_empty() {
+        if (!self.landmarks.is_empty() || shape_buffer.is_some()) && !cache.bindings.is_empty() {
             let instances: Vec<_> = self.landmarks.iter().map(|b| {
                 let latitude = (std::f64::consts::PI * (1. - 2. * b.world[1])).sinh().atan();
                 let scale = 0.5 / latitude.cos();
@@ -3685,12 +3698,16 @@ impl CallbackTrait for Frame {
             pass.set_bind_group(3, &lakes, &[]);
             if let Some(buffer) = shape_buffer {
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                let count = quads.len() as u32;
                 pass.set_pipeline(&self.shape_pipelines[0]);
-                pass.draw(0..6, 0..count);
-                if focused < count {
+                pass.draw(0..6, 0..shape_count);
+                if focused < shape_count {
                     pass.set_pipeline(&self.shape_pipelines[1]);
-                    pass.draw(0..6, focused..count);
+                    pass.draw(0..6, focused..shape_count);
+                }
+                // 軌跡は深度を通った画素だけを描く。湖面や注目地点の透過表示には含めない。
+                if shape_count < quads.len() as u32 {
+                    pass.set_pipeline(&self.shape_pipelines[3]);
+                    pass.draw(0..6, shape_count..quads.len() as u32);
                 }
             }
             if let Some(buffer) = buffer {
@@ -5193,6 +5210,12 @@ mod upload_roundtrip_tests {
         ])
     }
 
+    #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "実機GPUでの描画検査")]
+    fn track_depth_hides_lines_and_cursor_below_ground() -> anyhow::Result<()> {
+        check_terrain_depth(false, [(true, Some(1599.), false, 1.5, 50, 5)])
+    }
+
     fn check_terrain_depth(
         narrow_peak: bool,
         cases: impl IntoIterator<Item = (bool, Option<f64>, bool, f64, u32, u32)>,
@@ -5332,6 +5355,43 @@ mod upload_roundtrip_tests {
                         selected: false,
                         elevation: 1480.,
                     });
+                }
+                let track_case = camera_height == Some(1599.);
+                if track_case {
+                    // 同じ標高 1500 m の面に対し、上段の線と下段の丸印を左右で地上・地下に置く。
+                    let [ex, ey, ez] = camera.eye();
+                    let point = |px: f64, py: f64, height: Option<f64>| {
+                        let u = (px - 32.) * camera.tan_half_fov() / 32.;
+                        let v = (py - 32.) * camera.tan_half_fov() / 32.;
+                        let t = (ez - height.unwrap_or(1500.) - 1.)
+                            / (pitch.sin() + v * pitch.cos());
+                        crate::TrackPoint {
+                            world: [
+                                (ex + u * t / camera.scale()) / WORLD,
+                                (ey + (v * pitch.sin() - pitch.cos()) * t / camera.scale()) / WORLD,
+                            ],
+                            height,
+                        }
+                    };
+                    // 1 本の線の途中で地表を横切る。両端だけで表示を決めると片側が誤る。
+                    renderer.tracks.push(crate::TrackLayer {
+                        points: Arc::from([
+                            point(28., 24., Some(1520.)),
+                            point(52., 24., Some(1480.)),
+                        ]),
+                        color: egui::Color32::from_rgb(255, 0, 255),
+                    });
+                    for (x, height) in [(32., None), (48., Some(1480.))] {
+                        for points in [
+                            vec![point(x - 6., 16., height), point(x + 6., 16., height)],
+                            vec![point(x, 48., height)],
+                        ] {
+                            renderer.tracks.push(crate::TrackLayer {
+                                points: points.into(),
+                                color: egui::Color32::from_rgb(255, 0, 255),
+                            });
+                        }
+                    }
                 }
                 let shore = camera_height == Some(1600.);
                 if shore {
@@ -5475,7 +5535,7 @@ mod upload_roundtrip_tests {
                         depth_or_array_layers: 1,
                     },
                 );
-                if shore || !renderer.landmarks.is_empty() {
+                if track_case || shore || !renderer.landmarks.is_empty() {
                     for (y, offset) in [(16, 512), (48, 768), (24, 1024)] {
                         encoder.copy_texture_to_buffer(
                             wgpu::TexelCopyTextureInfo {
@@ -5515,6 +5575,14 @@ mod upload_roundtrip_tests {
                 }
                 let range = buffer.slice(..).get_mapped_range();
                 let pixel = bytemuck::cast_slice::<u8, f32>(&range);
+                if track_case {
+                    for start in [512, 768, 1024] {
+                        let visible = &range[start..start+3];
+                        let hidden = &range[start+64..start+67];
+                        assert_eq!(visible, [255, 0, 255], "地表の軌跡が消えた (TIN={tin})");
+                        assert_ne!(hidden, visible, "地形の裏の軌跡が見えた (TIN={tin})");
+                    }
+                }
                 if shore {
                     assert!(range[546] > range[514], "湖面がわずかな地形の隆起で隠れた");
                     assert_eq!(&range[512..515], &range[576..579], "湖面が地形を透過した");

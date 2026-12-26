@@ -724,6 +724,52 @@ struct LakeVertex {
  return Fragment(vec4(linear(color),1.),vec4(v.xyh.xy,1.,v.xyh.z+10000.));
 }
 
+// 線幅と丸印は画面上で一定に保ち、奥行きだけは地形と同じ投影に任せる。
+struct TrackVertex {
+ @builtin(position) clip:vec4<f32>,
+ @location(0) @interpolate(flat) color:vec4<f32>,
+ @location(1) @interpolate(linear) local:vec2<f32>,
+}
+fn trackHeight(q:vec2<f32>,height:f32,recorded:f32)->f32 {
+ if recorded>0. {return height;}
+ var owner=0xffffffffu;
+ var side=1e30;
+ for(var i=0u;i<view.extra.x;i++){
+  let r=records[i];
+  if r.draw.y>0u && r.bounds.z<side && inside(q,r) {
+   owner=i;side=r.bounds.z;
+  }
+ }
+ if owner==0xffffffffu {return 0.;}
+ return sampleAt(q,owner).x;
+}
+@vertex fn track_vs(@builtin(vertex_index) id:u32,
+ @location(0) ab:vec4<f32>, @location(1) heights:vec4<f32>,
+ @location(2) color:vec4<f32>)->TrackVertex {
+ let right=id==1u||id==4u||id==5u;
+ let lower=id==2u||id==3u||id==5u;
+ let corner=vec2(select(-1.,1.,right),select(-1.,1.,lower));
+ // 地表と同じ高さの記録が丸め誤差で消えないように少し持ち上げる。
+ let a=photoClip(earthLocal(ab.xy,trackHeight(ab.xy,heights.x,heights.z)+1.));
+ let b=photoClip(earthLocal(ab.zw,trackHeight(ab.zw,heights.y,heights.w)+1.));
+ var clip=select(a,b,right);
+ var offset=corner*7.;
+ if color.w>0. {
+  let delta=(b.xy*a.w-a.xy*b.w)*view.frame.xy;
+  let dir=delta/max(length(delta),.000001);
+  offset=vec2(-dir.y,dir.x)*corner.y*2.5+dir*corner.x;
+ }
+ clip=vec4(clip.xy+offset*abs(color.w)*2.*clip.w/view.frame.xy,clip.zw);
+ return TrackVertex(clip,color,corner);
+}
+@fragment fn track_fs(v:TrackVertex)->@location(0) vec4<f32> {
+ let cursor=v.color.w<0.;
+ let d=select(abs(v.local.y),length(v.local),cursor);
+ if d>1. {discard;}
+ let border=d>select(.6,.72,cursor);
+ return vec4(select(linear(v.color.rgb),vec3(1.),border),1.);
+}
+
 // 地点の表示範囲。湖面の四隅または線分の両端を 1 インスタンスにまとめる。
 struct ShapeVertex {
  @builtin(position) clip:vec4<f32>,

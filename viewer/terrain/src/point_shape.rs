@@ -210,6 +210,29 @@ fn write_lakes(
     data[start + 1][2] = data.len() as f32;
 }
 
+impl crate::TrackLayer {
+    pub(crate) fn instances(&self, center: XY, scale: f32, out: &mut Vec<[f32; 12]>) {
+        let [r, g, b_color, _] = self.color.to_normalized_gamma_f32();
+        let mut append = |a: crate::TrackPoint, b: crate::TrackPoint, cursor: bool| {
+            let xy = |p: XY| [(p[0] * WORLD - center[0]) as f32, (p[1] * WORLD - center[1]) as f32];
+            let [ax, ay] = xy(a.world);
+            let [bx, by] = xy(b.world);
+            out.push([
+                ax, ay, bx, by,
+                a.height.unwrap_or_default() as f32, b.height.unwrap_or_default() as f32,
+                f32::from(a.height.is_some()), f32::from(b.height.is_some()),
+                r, g, b_color, if cursor { -scale } else { scale },
+            ]);
+        };
+        if let [p] = self.points.as_ref() {
+            append(*p, *p, true);
+        }
+        for edge in self.points.windows(2) {
+            append(edge[0], edge[1], false);
+        }
+    }
+}
+
 impl ShapeLayer {
     pub(crate) fn instances(&self, center: XY, out: &mut Vec<[f32; 12]>) {
         // 地図中心を引いてから単精度に変換し、拡大時の桁落ちを防ぐ。
