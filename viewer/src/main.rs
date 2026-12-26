@@ -2074,6 +2074,7 @@ impl Viewer {
                     .unwrap_or(egui::pos2(f32::INFINITY, f32::INFINITY)),
             )
         };
+        let terrain_pending = self.show_terrain && self.terrain.is_some();
         let current = (self.view, rect, self.selected);
         let view_changed = self.mark_view != Some(current);
         if view_changed {
@@ -2084,18 +2085,23 @@ impl Viewer {
             } else {
                 self.view.area(rect)
             };
-            let mut marks = points.filtered_marks(area, self.view.scale(), self.list.prefix());
-            if (projection.is_none() && self.view.orientation != map::Orientation::default())
-                || (photo.is_some() && (!self.show_terrain || self.terrain.is_none()))
-            {
-                marks.retain(|mark| rect.contains(screen(*mark)));
-            }
-            self.marks = markers::displayed(marks, points.len(), self.selected, &points.landmark_indices);
+            let marks = points.filtered_marks(area, self.view.scale(), self.list.prefix());
+            let project = projection.is_some()
+                || self.view.orientation != map::Orientation::default()
+                || photo.is_some();
+            self.marks = markers::prepare(
+                marks, points.len(), self.selected, &points.landmark_indices,
+                terrain_pending, |mark| !project || rect.contains(screen(mark)),
+            );
             self.mark_view = Some(current);
         }
         let target = self.scenery_target();
         let mut hidden_target = None;
-        let mut visible_marks = self.marks.clone();
+        let mut visible_marks = if terrain_pending {
+            Vec::new()
+        } else {
+            self.marks.clone()
+        };
         let mut projected = std::collections::HashMap::new();
         if self.show_terrain {
             if let Some(terrain) = self.terrain.as_ref() {
@@ -2200,8 +2206,6 @@ impl Viewer {
                         })
                         .collect();
                     visible_marks = markers::displayed(visible_marks, points.len(), self.selected, &points.landmark_indices);
-                } else {
-                    visible_marks.clear();
                 }
                 self.marker_mesh = None;
             }

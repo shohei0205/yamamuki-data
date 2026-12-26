@@ -4,6 +4,22 @@ use eframe::egui::{self, Color32, Stroke};
 const LARGE_FILE: usize = 20_000;
 const LIMIT: usize = 10_000;
 
+pub fn prepare(
+    mut candidates: Vec<Mark>,
+    count: usize,
+    selected: Option<usize>,
+    landmarks: &[usize],
+    terrain_pending: bool,
+    in_view: impl Fn(Mark) -> bool,
+) -> Vec<Mark> {
+    // 地形の起伏や遮蔽を調べる前に全国の候補を間引くと、拡大しても山が欠ける。
+    if terrain_pending {
+        return candidates;
+    }
+    candidates.retain(|mark| in_view(*mark));
+    displayed(candidates, count, selected, landmarks)
+}
+
 pub fn displayed(
     candidates: Vec<Mark>,
     count: usize,
@@ -317,6 +333,29 @@ mod tests {
             assert_eq!(style(zoom, matched, count, selected, PointKind::Peak).0, radius);
         }
     }
+    #[test]
+    fn offscreen_water_does_not_displace_a_visible_peak() {
+        let marks: Vec<_> = (0..20_372)
+            .map(|index| Mark {
+                index,
+                world: [0.; 2],
+                matched: true,
+            })
+            .collect();
+        let water: Vec<_> = (0..3_147).collect();
+        let in_view = |mark: Mark| mark.index == 3_148;
+        for terrain in [false, true] {
+            let mut shown = prepare(marks.clone(), marks.len(), None, &water, terrain, in_view);
+            if terrain {
+                // 地形の投影結果で画面外の地点を除いてから表示件数を制限する。
+                shown.retain(|mark| in_view(*mark));
+                shown = displayed(shown, marks.len(), None, &water);
+            }
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].index, 3_148);
+        }
+    }
+
     #[test]
     fn large_file_sampling_keeps_landmarks_once_even_when_selected() {
         let marks = (0..24_000).map(|index| Mark {
