@@ -543,21 +543,11 @@ impl Source {
         if self.kind == "terrain" {
             return Some(vec!["地形"]);
         }
-        if let Some(layers) = &self.index.layers {
-            return Some(
-                layers
-                    .iter()
-                    .filter_map(|layer| crate::surface::layer_name(&layer.id, &layer.role))
-                    .collect(),
-            );
-        }
-        // 索引にレイヤーの項目がなかった全国 ESA WorldCover 試作版。
-        if self.index.dataset_id == "esa-worldcover-japan"
-            && self.index.version == "20261206T015225Z"
-        {
-            return Some(vec!["森林", "陰影", "水域"]);
-        }
-        None
+        self.index.layers.as_ref().map(|layers| {
+            layers.iter()
+                .filter_map(|layer| crate::surface::layer_name(&layer.id, &layer.role))
+                .collect()
+        })
     }
 
     pub fn needs_download(
@@ -888,9 +878,12 @@ mod tests {
         index["rangeSectionGroups"][0]["sections"][0]["sha256"] = original;
         append_index(&mut archive, &index)?;
         fs::write(&path, archive)?;
-        let source = Source::open(path)?;
+        let mut source = Source::open(path)?;
         assert_eq!(source.title(), "テスト地表");
         assert_eq!(source.layer_names(), Some(vec!["rgb", "標高"]));
+        let layers = source.index.layers.take();
+        assert_eq!(source.layer_names(), None);
+        source.index.layers = layers;
         let cache = dir.path().join("cache");
         let client = Client::new();
         assert!(source.cached_view(&cache)?.is_none());

@@ -269,7 +269,6 @@ struct Viewer {
     source: Option<PathBuf>,
     surfaces: Vec<surface::Surface>,
     elevation_preferences: surface::ElevationPreferences,
-    elevation: Option<elevation::Layer>,
     loading_surface: Option<mpsc::Receiver<Result<surface::Source>>>,
     error: Option<String>,
     marks: Vec<Mark>,
@@ -317,9 +316,6 @@ impl Viewer {
                     surface.palette = self.surface_palette;
                     surface.set_coverage_visibility(self.surface_coverage_defaults);
                     surface.reset_elevation_settings();
-                }
-                if let Some(layer) = &mut self.elevation {
-                    layer.reset_display_settings();
                 }
             }
             SettingsSection::Terrain => {
@@ -536,17 +532,11 @@ impl Viewer {
                                 surface.palette = self.surface_palette;
                             }
                         }
-                        if self.elevation.is_some() || self.surfaces.iter().any(surface::Surface::has_elevation_layer) {
+                        if self.surfaces.iter().any(surface::Surface::has_elevation_layer) {
                             ui.separator();
                             ui.strong("標高の陰影");
                             for surface in &mut self.surfaces {
                                 surface.elevation_settings(ui);
-                            }
-                            if let Some(layer) = &mut self.elevation {
-                                ui.push_id("standalone-elevation", |ui| {
-                                    ui.strong("標高データ（比較用）");
-                                    layer.display_settings(ui);
-                                });
                             }
                         }
                     }
@@ -708,7 +698,6 @@ impl Viewer {
             source: None,
             surfaces: Vec::new(),
             elevation_preferences: surface::ElevationPreferences::default(),
-            elevation: None,
             loading_surface: None,
             error: None,
             marks: Vec::new(),
@@ -793,10 +782,6 @@ impl Viewer {
         if self.snapshot_frozen {
             self.resume_snapshot();
         }
-        if path.file_name().is_some_and(|name| name == "tiles.json") {
-            self.open_elevation(ctx, path);
-            return;
-        }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         self.loading = Some((path.clone(), receive));
@@ -806,20 +791,6 @@ impl Viewer {
             let _ = send.send(result);
             ctx.request_repaint();
         });
-    }
-
-    fn open_elevation(&mut self, ctx: &egui::Context, path: PathBuf) {
-        match elevation::Layer::open(path, ctx) {
-            Ok(layer) => {
-                if self.snapshot_frozen {
-                    self.resume_snapshot();
-                }
-                self.elevation = Some(layer);
-                self.coverage_fit = None;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(format!("標高データを開けません: {error:#}")),
-        }
     }
 
     fn close_range_source(&mut self, key: &str) {
@@ -1278,8 +1249,7 @@ impl Viewer {
     }
 
     fn has_visible_elevation(&self) -> bool {
-        (!self.snapshot_frozen && self.elevation.as_ref().is_some_and(elevation::Layer::visible))
-            || self.surfaces.iter().any(surface::Surface::elevation_visible)
+        self.surfaces.iter().any(surface::Surface::elevation_visible)
     }
 
     fn separates_water(&self) -> bool {
@@ -1832,11 +1802,6 @@ impl Viewer {
             for surface in self.surfaces.iter_mut().filter(|surface| surface.enabled) {
                 has_base |= surface.has_enabled_layers();
                 commands.extend(surface.elevation_materials(
-                    material_rect, &view, state, self.surface_lod, self.view.zoom, has_base,
-                ));
-            }
-            if !self.snapshot_frozen && let Some(layer) = self.elevation.as_mut() {
-                commands.extend(layer.materials(
                     material_rect, &view, state, self.surface_lod, self.view.zoom, has_base,
                 ));
             }
@@ -2498,10 +2463,6 @@ impl eframe::App for Viewer {
                     for surface in self.surfaces.iter().filter(|surface| surface.enabled) {
                         surface.credits(ui, &mut shown);
                     }
-                    if !self.snapshot_frozen && self.elevation.as_ref().is_some_and(elevation::Layer::visible)
-                    {
-                        ui.hyperlink_to("地理院タイル（標高タイル）を加工して作成", elevation::SOURCE);
-                    }
                     if self.points.is_some() {
                         ui.hyperlink_to(
                             "行政区域：国土数値情報（共同通信社加工）",
@@ -2582,7 +2543,6 @@ impl eframe::App for Viewer {
                         let close_surface = surface::layer_list(
                             ui,
                             &mut self.surfaces,
-                            &mut self.elevation,
                             &self.range_sources,
                             &self.range_displayed,
                             &mut self.range_enabled,
@@ -2859,10 +2819,6 @@ impl eframe::App for Viewer {
                 if let Some(bounds) = self.coverage_fit.take() {
                     self.leave_observer();
                     self.view.fit(rect, bounds);
-                }
-                if let Some(layer) = &mut self.elevation
-                {
-                    layer.fit_view(rect, &mut self.view);
                 }
                 if (!self.show_terrain || self.terrain.is_none())
                     && self.flat_terrain.is_none()
@@ -3197,11 +3153,6 @@ impl eframe::App for Viewer {
                         has_base |= surface.has_enabled_layers();
                         surface.paint_elevation(&painter, rect, &self.view, state, self.surface_lod, has_base);
                     }
-                    if !self.snapshot_frozen
-                        && let Some(layer) = self.elevation.as_mut().filter(|layer| layer.visible())
-                    {
-                        layer.paint(&painter, rect, &self.view, state, self.surface_lod, has_base);
-                    }
                 }
                 if let Some(water) = flat_water {
                     let shapes = ui.ctx().graphics_mut(|graphics| {
@@ -3213,12 +3164,6 @@ impl eframe::App for Viewer {
                     }
                 }
                 let coverage_projection = self.active_terrain().map(|terrain| terrain.projection());
-                if !self.snapshot_frozen && self.observer.is_none()
-                    && (!self.show_terrain || self.terrain.is_none())
-                    && let (Some(layer), Some(projection)) = (&mut self.elevation, &coverage_projection)
-                {
-                    layer.paint_vectors(&painter, rect, &self.view, self.surface_lod, Some(projection));
-                }
                 if let Some(terrain) = &self.terrain_info {
                     terrain.paint_coverage(&painter, rect, &self.view, coverage_projection.as_ref(), &self.terrain_coverage_visibility);
                 }
@@ -4011,23 +3956,23 @@ mod tests {
     }
 
     #[test]
-    fn elevation_tiles_remain_enabled_in_observer_mode() {
+    fn elevation_tiles_remain_enabled_in_observer_mode() -> Result<()> {
         let ctx = egui::Context::default();
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("tiles.json");
-        std::fs::write(
-            &manifest,
-            br#"{"zoom":10,"pixels":512,"step":25,"offset":-50,"nodata":255,"tiles":[[906,401]]}"#,
-        )
-        .unwrap();
-        let mut viewer = Viewer::new(&ctx, map::client().unwrap(), Some(manifest));
+        let dir = tempfile::tempdir()?;
+        let mut viewer = Viewer::new(&ctx, map::client()?, None);
+        viewer.add_surface(&ctx, super::surface_palette_checks::elevation_source(dir.path())?);
+        let mut state = viewer.surfaces[0].snapshot();
+        state.elevation = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "bands": true, "hillshade": false, "contours": false, "fixed_lod": null
+        }))?);
+        viewer.surfaces[0].restore_options(&state)?;
         assert!(viewer.has_visible_elevation());
         assert!(viewer.separates_water());
         viewer.enter_observer_at([0.8, 0.4], 3776., false, None);
         assert!(viewer.has_visible_elevation());
         viewer.leave_observer();
         assert!(viewer.has_visible_elevation());
-        viewer.elevation.as_mut().unwrap().enabled = false;
+        viewer.surfaces[0].enabled = false;
         assert!(!viewer.has_visible_elevation());
         assert!(!viewer.separates_water());
         viewer.settings_open = true;
@@ -4043,6 +3988,7 @@ mod tests {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)),
                 "{label} が地表タブに残っている");
         }
+        Ok(())
     }
 
     #[test]
@@ -4799,13 +4745,9 @@ mod surface_palette_checks {
         assert!(!visible, "削除済みの地形設定が表示されている");
         assert!(terrain_controls, "未読込でも地形設定を表示する");
     }
-    #[test]
-    fn elevation_settings_survive_reopen_and_restart() -> Result<()> {
+    pub(super) fn elevation_source(directory: &std::path::Path) -> Result<surface::Source> {
         use yamamuki_data_sqlite as db;
-
-        let ctx = egui::Context::default();
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("surface.sqlite3");
+        let path = directory.join("surface.sqlite3");
         let conn = db::rusqlite::Connection::open(&path)?;
         db::initialize(&conn)?;
         conn.execute_batch(
@@ -4817,12 +4759,20 @@ mod surface_palette_checks {
             INSERT INTO surface_tiles VALUES (1,1,12,0,0,2,X'00');
             "#,
         )?;
+        surface::Source::open(path)
+    }
+
+    #[test]
+    fn elevation_settings_survive_reopen_and_restart() -> Result<()> {
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("surface.sqlite3");
         let expected = serde_json::json!({
             "enabled": true, "bands": false, "hillshade": true, "shade_strength": 45,
-            "shade_blur_meters": 165, "contours": true, "vector_lines": false, "fixed_lod": 12,
+            "shade_blur_meters": 165, "contours": true, "fixed_lod": 12,
         });
         let mut viewer = Viewer::new(&ctx, map::client()?, None);
-        viewer.add_surface(&ctx, surface::Source::open(path.clone())?);
+        viewer.add_surface(&ctx, elevation_source(directory.path())?);
         let mut state = viewer.surfaces[0].snapshot();
         state.elevation = Some(serde_json::from_value(expected.clone())?);
         viewer.surfaces[0].restore_options(&state)?;

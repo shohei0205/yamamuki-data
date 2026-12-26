@@ -1,13 +1,10 @@
 use crate::{elevation_render, map, surface};
 use anyhow::{Context, Result, ensure};
 use eframe::{egui, egui_wgpu::RenderState};
-use egui::{Color32, Pos2, Rect};
-use flate2::read::GzDecoder;
+use egui::{Pos2, Rect};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::{Cursor, Read},
     path::PathBuf,
     sync::{Arc, mpsc},
 };
@@ -22,34 +19,6 @@ struct RasterPass {
     style: [f32; 7],
     multiply: bool,
 }
-pub const SOURCE: &str = "https://maps.gsi.go.jp/development/demtile.html";
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Kind {
-    Raster,
-    Vector,
-}
-type Key = (map::Tile, Kind);
-
-#[derive(Deserialize)]
-struct Metadata {
-    zoom: u32,
-    pixels: u32,
-    step: f32,
-    offset: f32,
-    nodata: u8,
-    tiles: Vec<[u32; 2]>,
-}
-
-struct Line {
-    height: i16,
-    points: Vec<[f32; 2]>,
-}
-enum Loaded {
-    Raster(Vec<u8>),
-    Vector(Vec<Line>),
-}
-
 pub struct SqliteSource {
     dataset: i64,
     pub(crate) layer: i64,
@@ -178,46 +147,31 @@ fn show_encoding(ui: &mut egui::Ui, encoding: db::ElevationEncoding, image_forma
     ui.label(format!("欠損値 {}", encoding.no_data));
 }
 
-enum Input {
-    Files(PathBuf),
-    Sqlite {
-        path: PathBuf,
-        shards: Option<Arc<crate::surface::shards::Catalog>>,
-        dataset: i64,
-        layer: i64,
-    },
+struct Input {
+    path: PathBuf,
+    shards: Option<Arc<crate::surface::shards::Catalog>>,
+    dataset: i64,
+    layer: i64,
 }
-enum Reader {
-    Files(PathBuf),
-    Sqlite {
-        connection: Box<dyn crate::surface::TileReader>,
-        dataset: i64,
-        layer: i64,
-    },
+struct Reader {
+    connection: Box<dyn crate::surface::TileReader>,
+    dataset: i64,
+    layer: i64,
 }
 impl Input {
     fn open(self) -> Result<Reader> {
-        Ok(match self {
-            Self::Files(path) => Reader::Files(path),
-            Self::Sqlite {
-                path,
-                shards,
-                dataset,
-                layer,
-            } => Reader::Sqlite {
-                connection: match shards {
-                    Some(catalog) => Box::new(crate::surface::shards::Reader::new(catalog)),
-                    None => Box::new(db::open(&path)?),
-                },
-                dataset,
-                layer,
+        Ok(Reader {
+            connection: match self.shards {
+                Some(catalog) => Box::new(crate::surface::shards::Reader::new(catalog)),
+                None => Box::new(db::open(&self.path)?),
             },
+            dataset: self.dataset,
+            layer: self.layer,
         })
     }
 }
 
 pub struct Layer {
-    pub path: PathBuf,
     pub enabled: bool,
     pub bands: bool,
     pub hillshade: bool,
@@ -225,20 +179,17 @@ pub struct Layer {
     shade_strength: u8,
     shade_blur_meters: u8,
     pub webp_lines: bool,
-    pub vector_lines: bool,
     pub error: Option<String>,
     pub fixed_lod: Option<u32>,
     partial_range: bool,
     encoding: db::ElevationEncoding,
     levels: Vec<db::SurfaceLevel>,
     tiles: HashSet<map::Tile>,
-    bounds: Option<[[f64; 2]; 2]>,
-    request: mpsc::Sender<(Key, u32)>,
-    receive: mpsc::Receiver<(Key, Result<Loaded>)>,
-    pending: HashSet<Key>,
-    failed: HashSet<Key>,
+    request: mpsc::Sender<(map::Tile, u32)>,
+    receive: mpsc::Receiver<(map::Tile, Result<Vec<u8>>)>,
+    pending: HashSet<map::Tile>,
+    failed: HashSet<map::Tile>,
     raster: HashMap<map::Tile, elevation_render::Texture>,
-    vectors: HashMap<map::Tile, Vec<Line>>,
     renderer: Option<elevation_render::Renderer>,
     displayed_lod: Option<u32>,
     displayed_contour_lod: Option<u32>,
@@ -256,7 +207,6 @@ pub(crate) enum DisplayLayer {
     Hillshade,
     Contours,
     Bands,
-    VectorContours,
 }
 
 impl DisplayLayer {
@@ -267,7 +217,6 @@ impl DisplayLayer {
             Self::Hillshade => "陰影（標高から計算）",
             Self::Contours => "等高線",
             Self::Bands => "色別標高",
-            Self::VectorContours => "ベクトルの等高線",
         }
     }
 
@@ -276,7 +225,6 @@ impl DisplayLayer {
             Self::Hillshade => &mut layer.hillshade,
             Self::Contours => &mut layer.webp_lines,
             Self::Bands => &mut layer.bands,
-            Self::VectorContours => &mut layer.vector_lines,
         }
     }
 }
@@ -295,8 +243,6 @@ pub(crate) struct DisplayOptions {
     #[serde(default = "default_shade_blur_meters")]
     shade_blur_meters: u8,
     contours: bool,
-    #[serde(default)]
-    vector_lines: bool,
     fixed_lod: Option<u32>,
 }
 
@@ -313,56 +259,7 @@ const fn default_shade_blur_meters() -> u8 {
 
 impl Layer {
     pub fn visible(&self) -> bool {
-        self.enabled && (self.bands || self.hillshade || self.webp_lines || self.vector_lines)
-    }
-
-    pub fn open(path: PathBuf, ctx: &egui::Context) -> Result<Self> {
-        let metadata: Metadata = serde_json::from_slice(&fs::read(&path)?)?;
-        let encoding = db::ElevationEncoding {
-            meters_per_code: metadata.step,
-            offset_meters: metadata.offset,
-            no_data: metadata.nodata,
-        }
-        .validate()?;
-        ensure!(
-            metadata.zoom <= 30
-                && (1..=4094).contains(&metadata.pixels)
-                && !metadata.tiles.is_empty(),
-            "標高タイル一覧の形式に対応していません"
-        );
-        let side = 1 << metadata.zoom;
-        ensure!(
-            metadata.tiles.iter().all(|&[x, y]| x < side && y < side),
-            "標高タイルの座標が範囲外です"
-        );
-        let tiles = metadata
-            .tiles
-            .into_iter()
-            .map(|[x, y]| map::Tile {
-                z: metadata.zoom,
-                x,
-                y,
-            })
-            .collect();
-        let bounds = tile_bounds(&tiles);
-        let directory = path
-            .parent()
-            .context("標高ファイルのディレクトリがありません")?
-            .to_owned();
-        let levels = vec![db::SurfaceLevel {
-            z: metadata.zoom,
-            lod: format!("z{}", metadata.zoom),
-            pixels: metadata.pixels,
-        }];
-        Ok(Self::new(
-            path,
-            Input::Files(directory),
-            encoding,
-            levels,
-            tiles,
-            Some(bounds),
-            ctx,
-        ))
+        self.enabled && (self.bands || self.hillshade || self.webp_lines)
     }
 
     pub fn from_sqlite(
@@ -372,75 +269,51 @@ impl Layer {
         ctx: &egui::Context,
     ) -> Self {
         let partial_range = shards.is_some();
-        let input = Input::Sqlite {
-            path: path.clone(),
+        let input = Input {
+            path,
             shards,
             dataset: source.dataset,
             layer: source.layer,
         };
-        let mut layer = Self::new(
-            path,
-            input,
-            source.encoding,
-            source.levels.clone(),
-            source.tiles.clone(),
-            None,
-            ctx,
-        );
-        layer.enabled = false;
-        layer.partial_range = partial_range;
-        layer
-    }
-
-    fn new(
-        path: PathBuf,
-        input: Input,
-        encoding: db::ElevationEncoding,
-        levels: Vec<db::SurfaceLevel>,
-        tiles: HashSet<map::Tile>,
-        bounds: Option<[[f64; 2]; 2]>,
-        ctx: &egui::Context,
-    ) -> Self {
-        let (request, jobs) = mpsc::channel::<(Key, u32)>();
+        let encoding = source.encoding;
+        let levels = source.levels.clone();
+        let tiles = source.tiles.clone();
+        let (request, jobs) = mpsc::channel::<(map::Tile, u32)>();
         let (results, receive) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let reader = input.open();
             let mut cache = HashMap::new();
-            while let Ok(((tile, kind), pixels)) = jobs.recv() {
+            while let Ok((tile, pixels)) = jobs.recv() {
                 let result = match &reader {
-                    Ok(reader) => load(reader, tile, kind, pixels, &mut cache),
+                    Ok(reader) => load(reader, tile, pixels, &mut cache),
                     Err(error) => Err(anyhow::anyhow!("{error:#}")),
                 };
-                if results.send(((tile, kind), result)).is_err() {
+                if results.send((tile, result)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
             }
         });
         Self {
-            path,
-            enabled: true,
+            enabled: false,
             bands: true,
             hillshade: false,
             precomputed_hillshade: None,
             shade_strength: default_shade_strength(),
             shade_blur_meters: default_shade_blur_meters(),
             webp_lines: false,
-            vector_lines: false,
             error: None,
             fixed_lod: None,
-            partial_range: false,
+            partial_range,
             encoding,
             levels,
             tiles,
-            bounds,
             request,
             receive,
             pending: HashSet::new(),
             failed: HashSet::new(),
             raster: HashMap::new(),
-            vectors: HashMap::new(),
             renderer: None,
             displayed_lod: None,
             displayed_contour_lod: None,
@@ -457,7 +330,6 @@ impl Layer {
             shade_strength: self.shade_strength,
             shade_blur_meters: self.shade_blur_meters,
             contours: self.webp_lines,
-            vector_lines: self.vector_lines,
             fixed_lod: self.fixed_lod,
         }
     }
@@ -474,7 +346,6 @@ impl Layer {
         self.shade_strength = options.shade_strength.min(100);
         self.shade_blur_meters = options.shade_blur_meters.min(MAX_SHADE_BLUR_METERS);
         self.webp_lines = options.contours;
-        self.vector_lines = options.vector_lines;
         self.fixed_lod = options
             .fixed_lod
             .filter(|z| self.levels.iter().any(|level| level.z == *z));
@@ -482,12 +353,6 @@ impl Layer {
 
     pub fn max_level(&self) -> Option<u32> {
         self.levels.iter().map(|level| level.z).max()
-    }
-
-    pub fn fit_view(&mut self, rect: Rect, view: &mut map::View) {
-        if let Some(bounds) = self.bounds.take() {
-            view.fit(rect, bounds);
-        }
     }
 
     pub fn lod_label(&self, zoom: f64, lod: map::Lod) -> String {
@@ -510,12 +375,6 @@ impl Layer {
                 .suffix(" m")
                 .text("陰影のぼかし半径"),
         );
-    }
-
-    pub fn show_info(&self, ui: &mut egui::Ui) {
-        show_encoding(ui, self.encoding, "8 ビット可逆 WebP");
-        ui.label(format!("収録レベル {}", level_summary(&self.levels)));
-        ui.label(format!("タイル数 {}", self.tiles.len()));
     }
 
     pub fn reset_display_settings(&mut self) {
@@ -618,12 +477,12 @@ impl Layer {
             if let Some(texture) = self.raster.get(&tile) {
                 rasters.push((tile, view.tile_corners(rect, tile), texture.clone()));
             } else {
-                ready &= self.failed.contains(&(tile, Kind::Raster));
+                ready &= self.failed.contains(&tile);
                 queue(
                     &self.request,
                     &mut self.pending,
                     &self.failed,
-                    (tile, Kind::Raster),
+                    tile,
                     pixels,
                 );
             }
@@ -669,26 +528,23 @@ impl Layer {
         while let Ok((key, result)) = self.receive.try_recv() {
             self.pending.remove(&key);
             match result {
-                Ok(Loaded::Raster(data)) => {
+                Ok(data) => {
                     let pixels = self
                         .levels
                         .iter()
-                        .find(|level| level.z == key.0.z)
+                        .find(|level| level.z == key.z)
                         .unwrap()
                         .pixels;
                     self.raster.insert(
-                        key.0,
+                        key,
                         renderer.upload(pixels + 2 * RASTER_HALO as u32, &data),
                     );
-                }
-                Ok(Loaded::Vector(lines)) => {
-                    self.vectors.insert(key.0, lines);
                 }
                 Err(error) => {
                     self.failed.insert(key);
                     self.error = Some(format!(
                         "標高タイル {}/{}/{} を読み込めません: {error:#}",
-                        key.0.z, key.0.x, key.0.y
+                        key.z, key.x, key.y
                     ));
                 }
             }
@@ -841,71 +697,14 @@ impl Layer {
                 .collect();
             renderer.paint(painter, rect, quads, pass.style, pass.multiply);
         }
-
-        self.paint_vectors(painter, rect, view, lod, None);
-    }
-
-    pub fn paint_vectors(
-        &mut self,
-        painter: &egui::Painter,
-        rect: Rect,
-        view: &map::View,
-        lod: map::Lod,
-        projection: Option<&yamamuki_terrain_view::Projection>,
-    ) {
-        if self.enabled && self.vector_lines {
-            let level = self.level(view.zoom, lod);
-            let (zoom, pixels) = (level.z, level.pixels);
-            let side = f64::from(1u32 << zoom);
-            for tile in self.visible_tiles(zoom, rect, view) {
-                if !self.vectors.contains_key(&tile) {
-                    queue(
-                        &self.request,
-                        &mut self.pending,
-                        &self.failed,
-                        (tile, Kind::Vector),
-                        pixels,
-                    );
-                }
-            }
-            for (&tile, lines) in &self.vectors {
-                if tile.z != zoom
-                    || !Rect::from_points(&view.tile_corners(rect, tile)).intersects(rect)
-                {
-                    continue;
-                }
-                let world = |[x, y]: [f32; 2]| {
-                    [
-                        (f64::from(tile.x) + f64::from(x) / f64::from(pixels)) / side,
-                        (f64::from(tile.y) + f64::from(y) / f64::from(pixels)) / side,
-                    ]
-                };
-                for line in lines {
-                    let major = line.height % 500 == 0;
-                    if !major && view.zoom < 8. {
-                        continue;
-                    }
-                    let stroke = if major {
-                        egui::Stroke::new(1.5_f32, Color32::from_rgb(49, 69, 44))
-                    } else {
-                        egui::Stroke::new(0.8_f32, Color32::from_rgb(99, 117, 85))
-                    };
-                    let project = |point| match projection {
-                        Some(projection) => projection.screen(rect, world(point), 0.),
-                        None => Some(view.screen(rect, world(point))),
-                    };
-                    paint_line(painter, &line.points, pixels as f32, project, stroke);
-                }
-            }
-        }
     }
 }
 
 fn queue(
-    request: &mpsc::Sender<(Key, u32)>,
-    pending: &mut HashSet<Key>,
-    failed: &HashSet<Key>,
-    key: Key,
+    request: &mpsc::Sender<(map::Tile, u32)>,
+    pending: &mut HashSet<map::Tile>,
+    failed: &HashSet<map::Tile>,
+    key: map::Tile,
     pixels: u32,
 ) {
     if pending.len() < BATCH
@@ -935,75 +734,41 @@ type SourceCache = HashMap<map::Tile, Option<Arc<[u8]>>>;
 fn load(
     reader: &Reader,
     tile: map::Tile,
-    kind: Kind,
     pixels: u32,
     cache: &mut SourceCache,
-) -> Result<Loaded> {
-    match kind {
-        Kind::Raster => {
-            let center = read_source(reader, tile, pixels, cache)?
-                .context("標高 WebP ファイルがありません")?;
-            let data = pad_raster(&center, pixels as usize, |dx, dy| {
-                let x = tile.x as i32 + dx;
-                let y = tile.y as i32 + dy;
-                let side = 1 << tile.z;
-                if !(0..side).contains(&x) || !(0..side).contains(&y) {
-                    return Ok(None);
-                }
-                read_source(
-                    reader,
-                    map::Tile {
-                        x: x as u32,
-                        y: y as u32,
-                        ..tile
-                    },
-                    pixels,
-                    cache,
-                )
-            })?;
-            Ok(Loaded::Raster(data))
+) -> Result<Vec<u8>> {
+    let center = read_source(reader, tile, cache)?.context("標高タイルがありません")?;
+    pad_raster(&center, pixels as usize, |dx, dy| {
+        let x = tile.x as i32 + dx;
+        let y = tile.y as i32 + dy;
+        let side = 1 << tile.z;
+        if !(0..side).contains(&x) || !(0..side).contains(&y) {
+            return Ok(None);
         }
-        Kind::Vector => {
-            let Reader::Files(root) = reader else {
-                anyhow::bail!("ベクトル等高線の収録がありません")
-            };
-            let file = File::open(root.join(format!("{}-{}.bin.gz", tile.x, tile.y)))?;
-            let mut bytes = Vec::new();
-            const MAX: u64 = 16 * 1024 * 1024;
-            GzDecoder::new(file).take(MAX + 1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 <= MAX, "等高線ファイルが大きすぎます");
-            Ok(Loaded::Vector(decode_lines(&bytes, pixels)?))
-        }
-    }
+        read_source(
+            reader,
+            map::Tile {
+                x: x as u32,
+                y: y as u32,
+                ..tile
+            },
+            cache,
+        )
+    })
 }
 
 fn read_source(
     reader: &Reader,
     tile: map::Tile,
-    pixels: u32,
     cache: &mut SourceCache,
 ) -> Result<Option<Arc<[u8]>>> {
     if let Some(data) = cache.get(&tile) {
         return Ok(data.clone());
     }
-    let data = match reader {
-        Reader::Files(root) => {
-            let path = root.join(format!("{}-{}.webp", tile.x, tile.y));
-            match fs::read(&path) {
-                Ok(bytes) => Some(Arc::from(
-                    db::decode_elevation_tile(2, &bytes, pixels)?.into_raw(),
-                )),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error).with_context(|| path.display().to_string()),
-            }
-        }
-        Reader::Sqlite {
-            connection,
-            dataset,
-            layer,
-        } => connection.read_tile(*dataset, *layer, tile)?
-            .map(|image| Arc::from(image.into_luma8().into_raw())),
-    };
+    let data = reader
+        .connection
+        .read_tile(reader.dataset, reader.layer, tile)?
+        .map(|image| Arc::from(image.into_luma8().into_raw()));
     if cache.len() >= SOURCE_CACHE_TILES {
         cache.clear();
     }
@@ -1049,102 +814,6 @@ fn pad_raster(
         }
     }
     Ok(padded)
-}
-
-fn decode_lines(mut bytes: &[u8], pixels: u32) -> Result<Vec<Line>> {
-    let mut lines = Vec::new();
-    while !bytes.is_empty() {
-        let mut header = [0; 6];
-        bytes.read_exact(&mut header)?;
-        let height = i16::from_le_bytes(header[..2].try_into()?);
-        let count = u32::from_le_bytes(header[2..].try_into()?) as usize;
-        ensure!(height >= 100 && height % 100 == 0, "等高線の標高が不正です");
-        ensure!(
-            (2..=bytes.len() / 2).contains(&count),
-            "等高線の点数が不正です"
-        );
-        let mut cursor = Cursor::new(bytes);
-        let mut position = [0i32; 2];
-        let mut points = Vec::with_capacity(count);
-        for _ in 0..count {
-            for value in &mut position {
-                *value += read_delta(&mut cursor)?;
-                ensure!(
-                    (-8..=pixels as i32 * 16 + 8).contains(value),
-                    "等高線の座標が範囲外です"
-                );
-            }
-            points.push(position.map(|value| value as f32 / 16.));
-        }
-        bytes = &bytes[cursor.position() as usize..];
-        lines.push(Line { height, points });
-    }
-    Ok(lines)
-}
-
-fn read_delta(reader: &mut impl Read) -> Result<i32> {
-    let mut value = 0u32;
-    for shift in [0, 7, 14] {
-        let mut byte = [0];
-        reader.read_exact(&mut byte)?;
-        value |= u32::from(byte[0] & 127) << shift;
-        if byte[0] & 128 == 0 {
-            return Ok((value >> 1) as i32 ^ -((value & 1) as i32));
-        }
-    }
-    anyhow::bail!("等高線の差分が範囲外です")
-}
-
-fn paint_line(
-    painter: &egui::Painter,
-    points: &[[f32; 2]],
-    size: f32,
-    project: impl Fn([f32; 2]) -> Option<Pos2>,
-    stroke: egui::Stroke,
-) {
-    let mut path = Vec::new();
-    for pair in points.windows(2) {
-        if let Some((a, b)) = clip_segment(pair[0], pair[1], size)
-            && let (Some(a), Some(b)) = (project(a), project(b))
-        {
-            if path.last() != Some(&a) {
-                flush_path(painter, &mut path, stroke);
-                path.push(a);
-            }
-            path.push(b);
-        } else {
-            flush_path(painter, &mut path, stroke);
-        }
-    }
-    flush_path(painter, &mut path, stroke);
-}
-
-fn flush_path(painter: &egui::Painter, path: &mut Vec<Pos2>, stroke: egui::Stroke) {
-    if path.len() >= 2 {
-        painter.add(egui::Shape::line(std::mem::take(path), stroke));
-    }
-}
-
-fn clip_segment(a: [f32; 2], b: [f32; 2], size: f32) -> Option<([f32; 2], [f32; 2])> {
-    let mut first: f32 = 0.;
-    let mut last: f32 = 1.;
-    for axis in 0..2 {
-        let delta = b[axis] - a[axis];
-        if delta == 0. {
-            if !(0. ..=size).contains(&a[axis]) {
-                return None;
-            }
-        } else {
-            let low = -a[axis] / delta;
-            let high = (size - a[axis]) / delta;
-            first = first.max(low.min(high));
-            last = last.min(low.max(high));
-        }
-    }
-    (first <= last).then(|| {
-        let point = |t| std::array::from_fn(|axis| a[axis] + t * (b[axis] - a[axis]));
-        (point(first), point(last))
-    })
 }
 
 #[cfg(test)]
@@ -1218,7 +887,7 @@ mod tests {
         layer.fixed_lod = Some(7);
         assert_eq!(layer.level(12., map::Lod::default()).z, 7);
         assert_eq!(layer.contour_lod(12., map::Lod::default()), 7);
-        let reader = Input::Sqlite {
+        let reader = Input {
             shards: None,
             path: path.clone(),
             dataset: 1,
@@ -1230,10 +899,7 @@ mod tests {
             x: 904,
             y: 400,
         };
-        let Loaded::Raster(bytes) = load(&reader, tile, Kind::Raster, 4, &mut HashMap::new())?
-        else {
-            panic!("標高画像がありません")
-        };
+        let bytes = load(&reader, tile, 4, &mut HashMap::new())?;
         assert_eq!(&bytes[462..466], &[42; 4]);
         assert_eq!(bytes[0], 255);
         let png_tile = map::Tile {
@@ -1241,11 +907,7 @@ mod tests {
             x: 113,
             y: 50,
         };
-        let Loaded::Raster(png_bytes) =
-            load(&reader, png_tile, Kind::Raster, 4, &mut HashMap::new())?
-        else {
-            panic!("標高 PNG がありません");
-        };
+        let png_bytes = load(&reader, png_tile, 4, &mut HashMap::new())?;
         assert_eq!(png_bytes, bytes);
         surface::Source::open(path)?;
         Ok(())
@@ -1269,23 +931,5 @@ mod tests {
             assert_eq!(&left_row[16..], &right_row[..28]);
         }
         assert_eq!(&first[704..], &below[..1232]);
-    }
-
-    #[test]
-    fn reads_vector_tile_and_rejects_incomplete_points() {
-        let payload = [100, 0, 2, 0, 0, 0, 8, 15, 0, 32];
-        let lines = decode_lines(&payload, 512).unwrap();
-        assert_eq!(lines[0].height, 100);
-        assert_eq!(lines[0].points, [[0.25, -0.5], [0.25, 0.5]]);
-        assert!(decode_lines(&payload[..9], 512).is_err());
-    }
-
-    #[test]
-    fn clips_halo_to_tile_edges() {
-        assert_eq!(
-            clip_segment([-0.5, 2.], [512.5, 2.], 512.),
-            Some(([0., 2.], [512., 2.]))
-        );
-        assert!(clip_segment([-0.5, 0.], [-0.5, 512.], 512.).is_none());
     }
 }

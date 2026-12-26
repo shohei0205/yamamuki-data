@@ -2182,7 +2182,6 @@ pub fn layer_lod_combo(
 pub fn layer_list(
     ui: &mut egui::Ui,
     surfaces: &mut [Surface],
-    standalone_elevation: &mut Option<crate::elevation::Layer>,
     range_sources: &[crate::range_data::Source],
     range_displayed: &HashMap<String, PathBuf>,
     range_enabled: &mut HashMap<String, bool>,
@@ -2211,8 +2210,7 @@ pub fn layer_list(
         PendingLayer(usize, &'a str),
         Surface(usize, usize),
         Elevation(usize),
-        StandaloneElevation,
-        ElevationDisplay(Option<usize>, DisplayLayer),
+        ElevationDisplay(usize, DisplayLayer),
         Error(usize),
     }
 
@@ -2281,21 +2279,15 @@ pub fn layer_list(
             .filter_map(|(index, shown)| (!shown).then_some(Row::Surface(file, index))));
         if surface.elevation[surface.dataset].is_some() {
             rows.push(Row::Elevation(file));
-            rows.extend(DisplayLayer::STANDARD.map(|kind| Row::ElevationDisplay(Some(file), kind)));
+            rows.extend(DisplayLayer::STANDARD.map(|kind| Row::ElevationDisplay(file, kind)));
         }
         if surface.error.is_some() {
             rows.push(Row::Error(file));
         }
     }
-    if standalone_elevation.is_some() {
-        rows.push(Row::StandaloneElevation);
-        rows.extend(DisplayLayer::STANDARD.map(|kind| Row::ElevationDisplay(None, kind)));
-        rows.push(Row::ElevationDisplay(None, DisplayLayer::VectorContours));
-    }
     let mut close = None;
     let mut move_file = None;
     let file_count = surfaces.len();
-    let mut close_standalone = false;
     let mut change_dataset = None;
     let previous_online = (*map_source, *online_enabled);
     let max_scroll_height = (max_height - HEADER_HEIGHT - ui.spacing().item_spacing.y).max(0.);
@@ -2654,29 +2646,10 @@ pub fn layer_list(
                         });
                     });
                 }
-                Row::StandaloneElevation => {
-                    let layer = standalone_elevation.as_mut().expect("比較用の標高レイヤー");
-                    row.col(|ui| { ui.checkbox(&mut layer.enabled, ""); });
-                    row.col(|ui| {
-                        let label = ui.add(egui::Label::new("標高データ（比較用）").truncate())
-                            .on_hover_text(layer.path.display().to_string());
-                        if let Some(error) = &layer.error { label.on_hover_text(error); }
-                    });
-                    row.col(|ui| {
-                        ui.menu_button("i", |ui| layer.show_info(ui));
-                        close_standalone = ui.small_button("×").on_hover_text("閉じる").clicked();
-                        layer.level_controls(ui, zoom, surface_lod);
-                    });
-                }
                 Row::ElevationDisplay(file, kind) => {
-                    let (layer, file_enabled) = match file {
-                        Some(file) => {
-                            let surface = &mut surfaces[file];
-                            (surface.elevation[surface.dataset].as_mut().unwrap(), surface.enabled)
-                        }
-                        None => (standalone_elevation.as_mut().unwrap(), true),
-                    };
-                    let enabled = file_enabled && layer.enabled;
+                        let surface = &mut surfaces[file];
+                        let layer = surface.elevation[surface.dataset].as_mut().unwrap();
+                        let enabled = surface.enabled && layer.enabled;
                     let value = kind.enabled(layer);
                     let before = *value;
                     row.col(|ui| {
@@ -2730,9 +2703,6 @@ pub fn layer_list(
         surface.tile_lods.clear();
         surface.fit = true;
         surface.error = None;
-    }
-    if close_standalone {
-        *standalone_elevation = None;
     }
     if let Some((from, to)) = move_file.filter(|_| close.is_none()) {
         surfaces.swap(from, to);
@@ -2852,7 +2822,7 @@ mod tests {
             ..Default::default()
         }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                layer_list(ui, std::slice::from_mut(&mut migrated), &mut None, &[], &Default::default(),
+                layer_list(ui, std::slice::from_mut(&mut migrated), &[], &Default::default(),
                     &mut Default::default(), &mut None, None,
                     &mut MapSource::Blank, &mut false, &mut Vec::new(), 13., f32::INFINITY,
                     Lod::default(), Lod::default());
@@ -4128,7 +4098,6 @@ mod tests {
                             layer_list(
                                 ui,
                                 &mut surfaces,
-                                &mut None,
                                 &[],
                                 &Default::default(),
                                 &mut Default::default(),
