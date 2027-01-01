@@ -65,9 +65,32 @@ def validate(body):
         siblings[parent].append(key)
 
 
+def check_references(body, peaks):
+    """境界の作成時に選んだ山頂が、編集後も山域の内側にあることを確認する。"""
+    for area in body["points"]:
+        key = area["id"]
+        source = area.get("provenance") or {}
+        revision = source.get("revisionId")
+        if (not (area.get("wikipediaUrl") or "").startswith("https://ja.wikipedia.org/wiki/")
+                or type(revision) is not int or revision <= 0):
+            raise ValueError(f"Wikipedia の記事または版番号がありません: {key}")
+        refs = source.get("referencePeakIds")
+        if not isinstance(refs, list) or not refs or len(refs) != len(set(refs)):
+            raise ValueError(f"基準山頂の一覧が不正です: {key}")
+        boundary = shape(area["boundary"])
+        for ref in refs:
+            if ref not in peaks:
+                raise ValueError(f"基準山頂が見つかりません: {key}, {ref}")
+            peak = peaks[ref]
+            if not boundary.contains(Point(peak["longitude"], peak["latitude"])):
+                raise ValueError(f"基準山頂が山域の内側にありません: {key}, {ref} {peak['name']}")
+
+
 def prepare(version, directory):
     body = json.loads(DATA.read_bytes())
     validate(body)
+    peaks = json.loads((ROOT.parent / "gsi-peaks/gsi-peaks-source.json").read_bytes())
+    check_references(body, {peak["id"]: peak for peak in peaks["points"]})
     return landmark_release.prepare(version, directory, DATASET, "山域", body)
 
 

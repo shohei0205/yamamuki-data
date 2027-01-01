@@ -8,7 +8,7 @@
 |---|---|
 | [OpenStreetMap の山頂](osm-peaks/README.md) | 全国の山頂と、補足を反映した山名やタグ |
 | [国土地理院の山頂](gsi-peaks/README.md) | 国土地理院の資料に基づく山頂とその標高 |
-| [山域](mountain-areas/README.md) | 地図に表示する山域名とその位置、親子関係、暫定の境界 |
+| [山域](mountain-areas/README.md) | 北海道から沖縄までの山域名と読み、表示位置、親子関係、暫定の境界 |
 | [ランドマーク](landmarks/README.md) | 建造物の位置、地盤の標高、地上高、近似直径 |
 | [国土地理院の湖沼・ダム](gsi-lakes-dams/README.md) | 湖面や堤頂線の形状と名称の表示範囲 |
 

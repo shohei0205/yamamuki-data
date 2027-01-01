@@ -37,6 +37,50 @@ class MountainAreasTest(unittest.TestCase):
                 self.assertTrue(any(p["name"] == name and region.contains(
                     Point(p["longitude"], p["latitude"])) for p in peaks), name)
 
+    def test_membership_across_japan(self):
+        path = release.ROOT.parent / "gsi-peaks/gsi-peaks-source.json"
+        peaks = {p["id"]: p for p in json.loads(path.read_bytes())["points"]}
+        regions = {p["name"]: shape(p["boundary"]) for p in self.body["points"]}
+        self.assertEqual(len(regions), len(self.body["points"]))
+        # 同名の天狗岳や剣ヶ峯を区別するため国土地理院の ID で調べる。
+        for number, names in {
+            "70": {"日高山脈"},
+            "141": {"北上山地"},
+            "361-1": {"丹沢山地"},
+            "417": {"八ヶ岳連峰", "北八ヶ岳"},
+            "434": {"北アルプス", "後立山連峰", "白馬連峰"},
+            "555": {"南アルプス", "白峰三山"},
+            "718": {"紀伊山地", "大峰山脈"},
+            "773": {"中国山地"},
+            "888": {"四国山地", "石鎚山脈"},
+            "967-1": {"霧島山"},
+            "998": {"やんばる"},
+            "1002": {"西表島"},
+            "368": set(),  # 富士山
+            "100": set(),  # 羊蹄山
+            "17": set(),  # 利尻山
+        }.items():
+            peak = peaks["gsi-mountain-list:" + number]
+            location = Point(peak["longitude"], peak["latitude"])
+            with self.subTest(peak=peak["name"], number=number):
+                self.assertEqual(names, {k for k, region in regions.items() if region.covers(location)})
+
+    def test_source_and_peak_ids(self):
+        source = self.root["provenance"]
+        doc = {"points": [self.root]}
+        with patch.dict(source, revisionId=0), self.assertRaisesRegex(ValueError, "版番号"):
+            release.check_references(doc, {})
+        with self.assertRaisesRegex(ValueError, "見つかりません"):
+            release.check_references(doc, {})
+        with patch.dict(source, referencePeakIds=["test"]), self.assertRaisesRegex(ValueError, "内側"):
+            release.check_references(doc, {"test": {"name": "富士山", "longitude": 138.73, "latitude": 35.36}})
+
+    def test_terrain_adjustment(self):
+        builder = import_module("points.mountain-areas.scripts.suggest_boundaries")
+        # 東側だけが低地。標高が欠けた西側は基準半径を維持する。
+        ring = builder.extent(Point(0, 0), 10, 1000, lambda x, y: 0 if x > 0.01 else None)
+        self.assertEqual(ring.bounds, (-10, -10, 6.5, 10))
+
     def test_missing_parent(self):
         self.hotaka["parentId"] = "mountain-areas:missing"
         with self.assertRaisesRegex(ValueError, "親山域がありません"):
