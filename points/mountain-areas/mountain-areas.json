@@ -1,0 +1,95 @@
+{
+  "schemaFormat": "yamamuki-points",
+  "schemaVersion": 6,
+  "metadata": {
+    "pointCount": 3,
+    "sources": [
+      {
+        "name": "国土地理院の山頂（yamamuki-data）",
+        "source": "https://github.com/shohei0205/yamamuki-data/blob/da3efab2d3f97e926340f8a2a633022d8f13eadf/points/gsi-peaks/gsi-peaks-source.json",
+        "license": "PDL-1.0 https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html",
+        "attribution": "出典：国土地理院（最適化ベクトルタイル・日本の主な山岳標高一覧・自然地名・標高タイル）を加工して作成",
+        "changes": "山頂の位置を参考に、地図表示用の暫定境界と山域名の表示位置を手作業で設定した。"
+      }
+    ]
+  },
+  "points": [
+    {
+      "id": "mountain-areas:northern-alps",
+      "type": "area",
+      "name": "北アルプス",
+      "nameReading": "きたあるぷす",
+      "parentId": null,
+      "priority": 100,
+      "longitude": 137.64,
+      "latitude": 36.48,
+      "boundary": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [137.47, 36.07],
+            [137.6, 36.06],
+            [137.68, 36.2],
+            [137.8, 36.28],
+            [137.81, 36.49],
+            [137.85, 36.75],
+            [137.79, 36.96],
+            [137.64, 36.93],
+            [137.61, 36.76],
+            [137.47, 36.6],
+            [137.43, 36.42],
+            [137.5, 36.25],
+            [137.47, 36.07]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "mountain-areas:hotaka",
+      "type": "area",
+      "name": "穂高連峰",
+      "nameReading": "ほたかれんぽう",
+      "parentId": "mountain-areas:northern-alps",
+      "priority": 80,
+      "longitude": 137.647,
+      "latitude": 36.289,
+      "boundary": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [137.6, 36.26],
+            [137.637, 36.251],
+            [137.68, 36.268],
+            [137.672, 36.309],
+            [137.635, 36.312],
+            [137.61, 36.29],
+            [137.6, 36.26]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "mountain-areas:yarigatake",
+      "type": "area",
+      "name": "槍ヶ岳周辺",
+      "nameReading": "やりがたけしゅうへん",
+      "parentId": "mountain-areas:northern-alps",
+      "priority": 70,
+      "longitude": 137.648,
+      "latitude": 36.342,
+      "boundary": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [137.635, 36.312],
+            [137.672, 36.309],
+            [137.67, 36.36],
+            [137.64, 36.368],
+            [137.612, 36.345],
+            [137.635, 36.312]
+          ]
+        ]
+      }
+    }
+  ]
+}

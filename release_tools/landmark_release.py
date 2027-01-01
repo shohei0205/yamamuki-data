@@ -1,4 +1,4 @@
-"""ランドマークを検証し、地点データの下書き Release を作る。"""
+"""手入力の地点データを検証し、地点データの下書き Release を作る。"""
 
 from datetime import datetime, timezone
 import gzip
@@ -64,7 +64,7 @@ def create_draft(version, directory, prepare, description):
         f"{description}\n\n"
         f"- 地点数: {count}\n- SHA-256: `{manifest['sha256']}`\n"
         f"- 入力コミット: `{os.environ['GITHUB_SHA']}`\n\n"
-        f"{credits}\n各施設の資料は添付の LICENSE.txt を参照してください。\n\n"
+        f"{credits}\n出典と利用条件は添付の LICENSE.txt を参照してください。\n\n"
         f"{release_data.TEMPORARY_DRAFT_MARKER}\n", encoding="utf-8", newline="\n")
     files = (manifest["fileName"], "manifest.json", LICENSE_FILE)
     _, url = release_data.create_verified_release(tag, directory, files, notes, tag, "stable", publish=False)

@@ -1,0 +1,104 @@
+"""山域の所属と配布ファイルを通信なしで確認する。"""
+
+import gzip
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from jsonschema import ValidationError
+from shapely.geometry import Point, shape
+
+release = import_module("points.mountain-areas.scripts.release_mountain_areas")
+
+
+class MountainAreasTest(unittest.TestCase):
+    def setUp(self):
+        self.body = json.loads(release.DATA.read_bytes())
+        areas = {p["name"]: p for p in self.body["points"]}
+        self.root = areas["北アルプス"]
+        self.hotaka = areas["穂高連峰"]
+        self.yari = areas["槍ヶ岳周辺"]
+
+    def test_peaks(self):
+        release.validate(self.body)
+        path = release.ROOT.parent / "gsi-peaks/gsi-peaks-source.json"
+        peaks = json.loads(path.read_bytes())["points"]
+        for area, names in [
+            (self.hotaka, ["奥穂高岳", "北穂高岳", "前穂高岳", "西穂高岳"]),
+            (self.yari, ["槍ヶ岳", "大喰岳", "南岳"]),
+            (self.root, ["白馬岳", "立山", "乗鞍岳"]),
+        ]:
+            region = shape(area["boundary"])
+            for name in names:
+                self.assertTrue(any(p["name"] == name and region.contains(
+                    Point(p["longitude"], p["latitude"])) for p in peaks), name)
+
+    def test_missing_parent(self):
+        self.hotaka["parentId"] = "mountain-areas:missing"
+        with self.assertRaisesRegex(ValueError, "親山域がありません"):
+            release.validate(self.body)
+
+    def test_cycle(self):
+        self.root["parentId"] = self.hotaka["id"]
+        with self.assertRaisesRegex(ValueError, "循環"):
+            release.validate(self.body)
+
+    def test_duplicate(self):
+        self.hotaka["id"] = self.yari["id"]
+        with self.assertRaisesRegex(ValueError, "重複"):
+            release.validate(self.body)
+
+    def test_outside_parent(self):
+        self.hotaka["parentId"] = self.yari["id"]
+        with self.assertRaisesRegex(ValueError, "はみ出し"):
+            release.validate(self.body)
+
+    def test_overlap(self):
+        self.yari["boundary"]["coordinates"][0][1][1] -= 0.005
+        with self.assertRaisesRegex(ValueError, "重なって"):
+            release.validate(self.body)
+
+    def test_open_ring(self):
+        self.hotaka["boundary"]["coordinates"][0].pop()
+        with self.assertRaisesRegex(ValueError, "閉じて"):
+            release.validate(self.body)
+
+    def test_invalid_shape(self):
+        ring = self.hotaka["boundary"]["coordinates"][0]
+        ring[1], ring[2] = ring[2], ring[1]
+        with self.assertRaisesRegex(ValueError, "境界が不正"):
+            release.validate(self.body)
+
+    def test_multipolygon_and_hole(self):
+        rings = self.hotaka["boundary"]["coordinates"]
+        self.hotaka["boundary"] = {"type": "MultiPolygon", "coordinates": [rings]}
+        release.validate(self.body)
+        rings.append([[137.64, 36.28], [137.64, 36.29], [137.65, 36.29],
+                      [137.65, 36.28], [137.64, 36.28]])
+        with self.assertRaisesRegex(ValueError, "表示位置"):
+            release.validate(self.body)
+
+    def test_required_fields(self):
+        for field in ["nameReading", "parentId", "priority", "boundary"]:
+            with self.subTest(field=field), patch.dict(self.hotaka):
+                del self.hotaka[field]
+                with self.assertRaises(ValidationError):
+                    release.validate(self.body)
+
+    @patch.dict(os.environ, GH_REPO="test/repo")
+    def test_prepare(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            version = "20270101T000000Z-1-1"
+            tag, manifest = release.prepare(version, output)
+            self.assertEqual(tag, "mountain-areas-" + version)
+            self.assertEqual(manifest["name"], "山域")
+            archive = output / "mountain-areas.json.gz"
+            body = json.loads(gzip.decompress(archive.read_bytes()))
+            self.assertEqual(body["points"], self.body["points"])
+            self.assertEqual(body["metadata"], manifest["metadata"])
+            self.assertIn("国土地理院", (output / "LICENSE.txt").read_text(encoding="utf-8"))

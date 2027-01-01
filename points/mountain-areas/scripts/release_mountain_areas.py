@@ -1,0 +1,88 @@
+"""山域の原本を検査し、配布用の地点 JSON を作る。"""
+
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+
+from shapely.geometry import Point, shape
+
+from release_tools import landmark_release
+
+DATASET = "mountain-areas"
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "mountain-areas.json"
+
+
+def validate(body):
+    landmark_release.validator(DATASET).validate(body)
+    points = body["points"]
+    if body["metadata"]["pointCount"] != len(points):
+        raise ValueError("山域の件数が一致しません")
+    parents = {}
+    shapes = {}
+    siblings = defaultdict(list)
+    for point in points:
+        key = point["id"]
+        if key in parents:
+            raise ValueError(f"山域 ID が重複しています: {key}")
+        parents[key] = point["parentId"]
+        boundary = point["boundary"]
+        polygons = boundary["coordinates"]
+        if boundary["type"] == "Polygon":
+            polygons = [polygons]
+        # shape は開いたリングを自動で閉じるので変換前に調べる。
+        if any(ring[0] != ring[-1] for polygon in polygons for ring in polygon):
+            raise ValueError(f"境界が閉じていません: {key}")
+        region = shape(boundary)
+        if not region.is_valid or region.is_empty:
+            raise ValueError(f"境界が不正です: {key}")
+        if not region.contains(Point(point["longitude"], point["latitude"])):
+            raise ValueError(f"表示位置が山域の内側にありません: {key}")
+        shapes[key] = region
+
+    checked = set()
+    for key in parents:
+        path = set()
+        current = key
+        while current is not None and current not in checked:
+            if current not in parents:
+                raise ValueError(f"親山域がありません: {current}")
+            if current in path:
+                raise ValueError(f"親山域の参照が循環しています: {current}")
+            path.add(current)
+            current = parents[current]
+        checked.update(path)
+
+    for key, parent in parents.items():
+        region = shapes[key]
+        if parent is not None and not shapes[parent].covers(region):
+            raise ValueError(f"親山域からはみ出しています: {key}")
+        for other in siblings[parent]:
+            # 境界だけを共有する場合は許す。包含関係も重複として扱う。
+            if region.relate_pattern(shapes[other], "T********"):
+                raise ValueError(f"同じ親の山域が重なっています: {key}, {other}")
+        siblings[parent].append(key)
+
+
+def prepare(version, directory):
+    body = json.loads(DATA.read_bytes())
+    validate(body)
+    return landmark_release.prepare(version, directory, DATASET, "山域", body)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("prepare", "draft"))
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--directory", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+    if args.command == "draft":
+        landmark_release.create_draft(
+            args.version, args.directory, prepare, "地図表示用の山域名と親子関係、暫定の境界を収録しています。")
+    else:
+        prepare(args.version, args.directory)
+
+
+if __name__ == "__main__":
+    main()

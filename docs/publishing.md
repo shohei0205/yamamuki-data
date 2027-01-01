@@ -28,7 +28,7 @@
 
 共通形式（manifest・地点 JSON とも版 6）の地点データは、`<データ ID>-<版>` と添付 manifest の `version` から対象を判定する。
 
-OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<version>`、ランドマークは `landmarks-<version>`、国土地理院の湖沼・ダムは `gsi-lakes-dams-<version>` を使う。
+OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<version>`、山域は `mountain-areas-<version>`、ランドマークは `landmarks-<version>`、国土地理院の湖沼・ダムは `gsi-lakes-dams-<version>` を使う。
 
 正式公開が成功したあとに `points/<データ ID>/manifest.json` と正式版カタログを更新する。地表・地形の SQLite に対応する manifest は Release の Assets で提供する。
 
@@ -41,7 +41,7 @@ OSM 山頂は `osm-peaks-<version>`、国土地理院山頂は `gsi-peaks-<versi
 | Draft | `[draft] <データ名>-<UTC日時>-<Run ID>-<試行番号>` |
 | 試用公開（Pre-release）・正式公開 | `<データ名>-<UTC日時>-<Run ID>-<試行番号>` |
 
-データ名は `osm-peaks`・`gsi-peaks`・`landmarks`・`gsi-lakes-dams`・`esa-worldcover`・`gsi-photo`・`gsi-elevation`・`gsi-terrain`・`viewer`。UTC日時は `yyyyMMddTHHmmssZ`、Run IDと試行番号はGitHub Actionsの実行情報を使う。例：`[draft] osm-peaks-20261112T000032Z-43123965055-1`。試用公開時に先頭の `[draft] ` だけを外し、正式公開でも同じ名前を維持する。
+データ名は `osm-peaks`・`gsi-peaks`・`mountain-areas`・`landmarks`・`gsi-lakes-dams`・`esa-worldcover`・`gsi-photo`・`gsi-elevation`・`gsi-terrain`・`viewer`。UTC日時は `yyyyMMddTHHmmssZ`、Run IDと試行番号はGitHub Actionsの実行情報を使う。例：`[draft] osm-peaks-20261112T000032Z-43123965055-1`。試用公開時に先頭の `[draft] ` だけを外し、正式公開でも同じ名前を維持する。
 
 地表はローカルからDraftを添付する時点では `[draft] <配布ID>-<UTC日時>` の仮名（配布IDは `esa-worldcover`・`gsi-photo`・`gsi-elevation`）を使い、加工・検査Actionの実行時UTC日時・Run ID・試行番号から配布識別子を確定する。manifestの `version`・`datasets[].dataVersion`、SQLiteの `data_version`、Releaseの予定タグと表示名は同じ識別子を使う。加工の再実行では識別子と名前を維持する。
 

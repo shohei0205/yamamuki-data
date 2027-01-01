@@ -10,7 +10,7 @@
 
 | 種類 | 収録内容 | 形式 | ダウンロード |
 |---|---|---|---|
-| [地点データ](points/README.md) | 山頂、ランドマーク、湖沼・ダムの名前や位置、標高など | JSON | [地点の一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=points) |
+| [地点データ](points/README.md) | 山頂、山域、ランドマーク、湖沼・ダムの名前や位置、標高など | JSON | [地点の一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=points) |
 | [地表データ](surface/README.md) | 森林・水域・陰影・写真の画像タイルと、標高を記録したタイル | SQLite | [地表の一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=surface) |
 | [地形データ](terrain/README.md) | 山の起伏を 3D で再現するための制御点の位置と標高 | SQLite | [地形の一覧](https://shohei0205.github.io/yamamuki-data/releases/?group=terrain) |
 
@@ -43,6 +43,7 @@ manifest にはデータ本体の取得先、サイズ、ハッシュ、出典�
 |---|---|---|---|
 | OpenStreetMap 由来の地点データ | © OpenStreetMap contributors | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) | [OSM 山頂の出典とライセンス](points/osm-peaks/README.md#出典とライセンス)。補足適用前の原本と旧形式のデータも含む |
 | 国土地理院由来の地点データ・OSM版の地点照合と補正に用いた情報 | 出典：国土地理院。資料名と加工内容を記録する | [公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)（PDL-1.0） | [GSI 山頂](points/gsi-peaks/README.md#出典とライセンス)・[OSM 山頂](points/osm-peaks/README.md#出典とライセンス) の出典とライセンス |
+| 山域 | 出典：国土地理院（最適化ベクトルタイル・日本の主な山岳標高一覧・自然地名・標高タイル）を加工して作成。山頂の位置を参考に表示用の境界を設定 | [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) | [山域の出典とライセンス](points/mountain-areas/README.md#出典とライセンス) |
 | ランドマーク | 出典：国土地理院（標準地図・標高タイル）を加工して作成。高さと直径は各施設の公式資料や構造設計資料を参照 | 地図・標高は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)。施設の資料は各提供元の条件に従う | [ランドマークの出典とライセンス](points/landmarks/README.md#出典とライセンス) |
 | 国土地理院の湖沼・ダム | 出典：国土地理院（最適化ベクトルタイル・標高タイル）を加工して作成。堤頂線の一部とダムの天端標高は標高タイルから推定。一部の湖面標高にはダム管理者の公表水位を使用 | 国土地理院は [PDL-1.0](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html) | [国土地理院の湖沼・ダムの出典](points/gsi-lakes-dams/README.md#出典とライセンス) |
 | GSI 山頂データの概略提供範囲 | 出典：「日本の領海等概念図」（海上保安庁海洋情報部）を加工して作成 | [海洋情報部ホームページ利用ルール](https://www1.kaiho.mlit.go.jp/copyright.html)（政府標準利用規約第2.0版準拠） | [提供範囲の作成方法](points/gsi-peaks/docs/development.md#提供範囲の更新)。公式概念図から陸域・領海・EEZ を含む概略ポリゴンを作成。加工した範囲を公式の境界として扱わない |

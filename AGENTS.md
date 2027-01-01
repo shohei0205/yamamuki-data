@@ -112,6 +112,7 @@ Co-authored-by: Codex GPT-6
 - 全国標高データの生成と等高線の比較: [全国標高データの「確認」](surface/gsi_elevation/docs/development.md#確認)
 - 地点の共通ビューアのテスト: [地点の開発ガイドの「共通ビューアのテスト」](points/docs/development.md#共通ビューアのテスト)
 - Windows では push・PR・手動実行のたびにデータビューワをビルドしてテストする。macOS（Apple Silicon）ではランナー待ちで PR が滞らないよう、`main` への push と手動実行に限る。Windows ではリリース実行ファイルで地点 JSON を読み込む。手元での確認手順は [ビューワの開発ガイドの「通常CIとローカルGPUテスト」](viewer/docs/development.md#通常ciとローカルgpuテスト) を参照する。
+- 山域の親子関係、境界、代表的な山頂の所属と配布ファイルの確認: [山域の開発ガイドの「テスト」](points/mountain-areas/docs/development.md#テスト)
 - ランドマークの地点 JSON・固定 ID・寸法・出典、配布物の生成と下書き・カタログの確認: [ランドマークの開発ガイドの「テスト」](points/landmarks/docs/development.md#テスト)
 - 湖沼・ダムは確認した原本を配布するため、CI で合成タイルからの抽出、原本と出典要約の照合、配布ファイルの検証を行う。PR では収録地点と形状の差分も集計する。手順は [湖沼とダムのテスト](points/gsi-lakes-dams/docs/development.md#テスト) を参照する。
 - 国土地理院の山頂データの生成・Release 公開テスト: [GSI 山頂の開発ガイドの「テスト」](points/gsi-peaks/docs/development.md#テスト)
