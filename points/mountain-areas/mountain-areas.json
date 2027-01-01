@@ -2870,7 +2870,8 @@
       "priority": 90,
       "aliases": [
         {
-          "name": "北上高地"
+          "name": "北上高地",
+          "nameReading": "きたかみこうち"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E5%8C%97%E4%B8%8A%E5%B1%B1%E5%9C%B0",
@@ -4174,7 +4175,8 @@
       "priority": 55,
       "aliases": [
         {
-          "name": "神室山地"
+          "name": "神室山地",
+          "nameReading": "かむろさんち"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E7%A5%9E%E5%AE%A4%E5%B1%B1",
@@ -4484,7 +4486,8 @@
       "priority": 55,
       "aliases": [
         {
-          "name": "那須岳"
+          "name": "那須岳",
+          "nameReading": "なすだけ"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E9%82%A3%E9%A0%88%E5%B2%B3",
@@ -5818,7 +5821,8 @@
       "priority": 90,
       "aliases": [
         {
-          "name": "阿武隈山地"
+          "name": "阿武隈山地",
+          "nameReading": "あぶくまさんち"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E9%98%BF%E6%AD%A6%E9%9A%88%E9%AB%98%E5%9C%B0",
@@ -7190,10 +7194,12 @@
       },
       "aliases": [
         {
-          "name": "飛騨山脈"
+          "name": "飛騨山脈",
+          "nameReading": "ひださんみゃく"
         },
         {
-          "name": "飛驒山脈"
+          "name": "飛驒山脈",
+          "nameReading": "ひださんみゃく"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E9%A3%9B%E9%A8%A8%E5%B1%B1%E8%84%88",
@@ -9006,7 +9012,8 @@
       "priority": 90,
       "aliases": [
         {
-          "name": "八ヶ岳"
+          "name": "八ヶ岳",
+          "nameReading": "やつがたけ"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E5%85%AB%E3%83%B6%E5%B2%B3%E9%80%A3%E5%B3%B0",
@@ -9439,7 +9446,8 @@
       "priority": 100,
       "aliases": [
         {
-          "name": "秩父山地"
+          "name": "秩父山地",
+          "nameReading": "ちちぶさんち"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E9%96%A2%E6%9D%B1%E5%B1%B1%E5%9C%B0",
@@ -10129,7 +10137,8 @@
       "priority": 100,
       "aliases": [
         {
-          "name": "木曽山脈"
+          "name": "木曽山脈",
+          "nameReading": "きそさんみゃく"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E6%9C%A8%E6%9B%BD%E5%B1%B1%E8%84%88",
@@ -10944,7 +10953,8 @@
       "priority": 100,
       "aliases": [
         {
-          "name": "赤石山脈"
+          "name": "赤石山脈",
+          "nameReading": "あかいしさんみゃく"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E8%B5%A4%E7%9F%B3%E5%B1%B1%E8%84%88",
@@ -11376,7 +11386,8 @@
       "priority": 55,
       "aliases": [
         {
-          "name": "鳳凰山"
+          "name": "鳳凰山",
+          "nameReading": "ほうおうざん"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E9%B3%B3%E5%87%B0%E5%B1%B1",
@@ -11433,7 +11444,8 @@
       "priority": 55,
       "aliases": [
         {
-          "name": "白根三山"
+          "name": "白根三山",
+          "nameReading": "しらねさんざん"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E7%99%BD%E5%B3%B0%E4%B8%89%E5%B1%B1",
@@ -17040,10 +17052,12 @@
       "priority": 65,
       "aliases": [
         {
-          "name": "くじゅう連山"
+          "name": "くじゅう連山",
+          "nameReading": "くじゅうれんざん"
         },
         {
-          "name": "九重山"
+          "name": "九重山",
+          "nameReading": "くじゅうさん"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E4%B9%9D%E9%87%8D%E5%B1%B1",
@@ -17950,10 +17964,12 @@
       "priority": 65,
       "aliases": [
         {
-          "name": "霧島連山"
+          "name": "霧島連山",
+          "nameReading": "きりしまれんざん"
         },
         {
-          "name": "霧島連峰"
+          "name": "霧島連峰",
+          "nameReading": "きりしまれんぽう"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E9%9C%A7%E5%B3%B6%E5%B1%B1",
@@ -18913,7 +18929,8 @@
       "priority": 65,
       "aliases": [
         {
-          "name": "山原"
+          "name": "山原",
+          "nameReading": "やんばる"
         }
       ],
       "wikipediaUrl": "https://ja.wikipedia.org/wiki/%E5%B1%B1%E5%8E%9F",

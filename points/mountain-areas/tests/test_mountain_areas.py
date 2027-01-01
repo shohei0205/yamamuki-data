@@ -23,6 +23,23 @@ class MountainAreasTest(unittest.TestCase):
         self.hotaka = areas["穂高連峰"]
         self.yari = areas["槍ヶ岳周辺"]
 
+    def test_area_and_alias_readings(self):
+        for area in self.body["points"]:
+            for entry in [area, *area.get("aliases", [])]:
+                with self.subTest(area=area["name"], name=entry["name"]):
+                    self.assertRegex(entry["nameReading"], r"^[ぁ-ゖー]+(?:・[ぁ-ゖー]+)*$")
+
+    def test_alps_aliases(self):
+        areas = {p["name"]: p for p in self.body["points"]}
+        for name, alias, reading in [
+            ("北アルプス", "飛騨山脈", "ひださんみゃく"),
+            ("北アルプス", "飛驒山脈", "ひださんみゃく"),
+            ("中央アルプス", "木曽山脈", "きそさんみゃく"),
+            ("南アルプス", "赤石山脈", "あかいしさんみゃく"),
+        ]:
+            with self.subTest(area=name, alias=alias):
+                self.assertIn({"name": alias, "nameReading": reading}, areas[name]["aliases"])
+
     def test_peaks(self):
         release.validate(self.body)
         path = release.ROOT.parent / "gsi-peaks/gsi-peaks-source.json"
