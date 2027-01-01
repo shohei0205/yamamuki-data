@@ -46,6 +46,8 @@ class MountainAreasTest(unittest.TestCase):
         for number, names in {
             "70": {"日高山脈"},
             "141": {"北上山地"},
+            "350": {"関東山地", "高尾・陣馬"},  # 陣馬山
+            "351": {"関東山地", "高尾・陣馬"},  # 高尾山
             "361-1": {"丹沢山地"},
             "417": {"八ヶ岳連峰", "北八ヶ岳"},
             "434": {"北アルプス", "後立山連峰", "白馬連峰"},
@@ -56,14 +58,30 @@ class MountainAreasTest(unittest.TestCase):
             "967-1": {"霧島山"},
             "998": {"やんばる"},
             "1002": {"西表島"},
-            "368": set(),  # 富士山
-            "100": set(),  # 羊蹄山
-            "17": set(),  # 利尻山
+            "17": {"利尻山"},
+            "100": {"羊蹄山"},
+            "166": {"岩木山"},
+            "277": {"武尊山"},
+            "368": {"富士山"},  # 剣ヶ峯
+            "977": {"開聞岳"},
+            "101": set(),  # 尻別岳は羊蹄山に含めない
         }.items():
             peak = peaks["gsi-mountain-list:" + number]
             location = Point(peak["longitude"], peak["latitude"])
             with self.subTest(peak=peak["name"], number=number):
                 self.assertEqual(names, {k for k, region in regions.items() if region.covers(location)})
+
+    def test_all_hundred_mountains_have_an_area(self):
+        directory = release.ROOT.parent / "gsi-peaks"
+        supplements = json.loads((directory / "supplements.json").read_bytes())["points"]
+        ids = {p["id"] for p in supplements if "日本百名山" in p.get("tags", [])}
+        self.assertEqual(len(ids), 100)
+        peaks = json.loads((directory / "gsi-peaks-source.json").read_bytes())["points"]
+        locations = {p["id"]: Point(p["longitude"], p["latitude"]) for p in peaks if p["id"] in ids}
+        roots = [shape(p["boundary"]) for p in self.body["points"] if p["parentId"] is None]
+        for key in sorted(ids):
+            with self.subTest(peak=key):
+                self.assertTrue(any(region.covers(locations[key]) for region in roots))
 
     def test_source_and_peak_ids(self):
         source = self.root["provenance"]

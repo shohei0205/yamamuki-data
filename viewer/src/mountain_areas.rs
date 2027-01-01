@@ -177,7 +177,7 @@ mod tests {
     fn national_areas_follow_their_file_and_associate_peaks() {
         let source = include_bytes!("../../points/mountain-areas/mountain-areas.json");
         let mut points = Points::read(source.as_slice()).unwrap();
-        assert!(points.area_indices.len() >= 168);
+        assert!(points.area_indices.len() >= 175);
         let index = |points: &Points, name: &str| {
             (0..points.len())
                 .find(|&i| points.point(i).name == name)
@@ -192,6 +192,10 @@ mod tests {
         };
         let expected = ["北アルプス", "後立山連峰", "白馬連峰"];
         assert_eq!(names(&points, index(&points, "白馬連峰")), expected);
+        assert_eq!(
+            names(&points, index(&points, "高尾・陣馬")),
+            ["関東山地", "高尾・陣馬"]
+        );
         let islands = points
             .point(index(&points, "小笠原諸島"))
             .area
@@ -201,11 +205,13 @@ mod tests {
         assert!(points.bounds[1][1] >= islands.bounds[1][1]);
         points.append(
             Points::read(
-                r#"[{"id":"s","name":"白馬岳","latitude":36.7586,"longitude":137.7586}]"#
+                r#"[{"id":"s","name":"白馬岳","latitude":36.7586,"longitude":137.7586},
+                    {"id":"f","name":"剣ヶ峯","latitude":35.360738,"longitude":138.727373}]"#
                     .as_bytes(),
             )
             .unwrap(),
         );
+        assert_eq!(names(&points, index(&points, "剣ヶ峯")), ["富士山"]);
         let peak = index(&points, "白馬岳");
         assert_eq!(names(&points, peak), expected);
         points.files[0].enabled = false;

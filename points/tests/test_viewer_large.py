@@ -19,7 +19,9 @@ class LargeViewerTests(unittest.TestCase):
         checks=r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),zlib=require('node:zlib');
 const areas=entriesFromJson(JSON.parse(require('node:fs').readFileSync('mountain-areas/mountain-areas.json','utf8')));
-assert.ok(areas.length>=168);
+assert.ok(areas.length>=175);
+assert.equal(areas.find(p=>p.pointName==='富士山').source.parentId,null);
+assert.equal(areas.find(p=>p.pointName==='高尾・陣馬').source.parentId,'mountain-areas:kanto');
 assert.equal(areas.find(p=>p.pointName==='白馬連峰').source.parentId,'mountain-areas:ushiro-tateyama');
 const water={schemaFormat:'yamamuki-points',schemaVersion:6,points:[{id:'lake',name:'湖',type:'lake',latitude:35,longitude:139,provenance:{dataSource:'vector',elevationSource:'normal_pool'}}]};
 assert.equal(entriesFromJson(water).length,1);
