@@ -5,6 +5,7 @@
 
 use yamamuki_terrain_view::{OBSERVER_MIN_FOV_DEGREES, direct_material::Interpolation};
 mod appearance;
+mod area_labels;
 mod boundaries;
 mod coverage;
 mod diagnostics;
@@ -1354,7 +1355,7 @@ impl Viewer {
         self.detail = point_detail::Detail::default();
         self.marks.clear();
         self.water_anchors.clear();
-        self.name_history.labels.clear();
+        self.name_history.clear();
         self.marker_mesh = None;
         self.marker_sprites = None;
         self.mark_view = None;
@@ -1520,7 +1521,7 @@ impl Viewer {
     fn enter_observer_at(&mut self, world: [f64; 2], elevation: f64, from_pin: bool, yaw: Option<f64>) {
         let terrain = self.terrain.as_ref().filter(|_| self.show_terrain);
         self.water_anchors.clear();
-        self.name_history.labels.clear();
+        self.name_history.clear();
         self.observer = Some(Observer {
             turn: None,
             from_pin,
@@ -1571,7 +1572,7 @@ impl Viewer {
         self.observer_height_job = None;
         if let Some(observer) = self.observer.take() {
             self.water_anchors.clear();
-            self.name_history.labels.clear();
+            self.name_history.clear();
             self.view = observer.saved_view;
             if let Some(terrain) = self.terrain.as_mut() {
                 terrain.restore_camera_height(observer.saved_height);
@@ -2069,7 +2070,7 @@ impl Viewer {
         let photo = self.photo_overlay.as_ref().filter(|_| self.observer.is_some());
         if !photo.map_or(self.show_point_markers, |p| p.names) {
             self.water_anchors.clear();
-            self.name_history.labels.clear();
+            self.name_history.clear();
             return false;
         }
         let Some(points) = &self.points else {
@@ -2279,20 +2280,26 @@ impl Viewer {
         });
         if photo.is_some() || self.show_point_names {
             let clip = rect.intersect(painter.clip_rect());
+            let overview = self.observer.is_none() && photo.is_none();
             let layout = |anchor: name_history::Anchor, position: Pos2| {
                 if !clip.contains(position) {
                     return None;
                 }
+                let point = points.point(anchor.index);
+                let movable = overview && point.area.is_some();
                 let galley = painter.layout_no_wrap(
-                    points.point(anchor.index).name.clone(),
+                    point.name.clone(),
                     egui::FontId::proportional(13.),
-                    appearance::INK,
+                    if movable { area_labels::INK } else { appearance::INK },
                 );
                 let label = name_history::Label::new(anchor, position, galley, photo.is_some());
-                (rect.intersects(label.rect) && (photo.is_none() || rect.contains_rect(label.rect)))
+                // 山域名は移動先の矩形で画面内に収まるか調べる。
+                (movable || (rect.intersects(label.rect)
+                    && (photo.is_none() || rect.contains_rect(label.rect))))
                     .then_some(label)
             };
             let mut current = Vec::new();
+            let mut areas = Vec::new();
             let mut occupied: Vec<_> = hidden.into_iter().collect();
             for mark in markers::in_paint_order(marks, self.selected).rev() {
                 if occupied.len() >= name_history::LIMIT {
@@ -2308,7 +2315,10 @@ impl Viewer {
                     .unwrap_or_else(|| (mark.world, height(index).unwrap_or(0.)));
                 let anchor = name_history::Anchor { index, world, height };
                 let Some(label) = layout(anchor, position) else { continue };
-                if !occupied.iter().any(|other| other.intersects(label.rect)) {
+                if overview && let Some(area) = &points.point(index).area {
+                    let priority = (self.selected == Some(index), mark.matched, area.priority);
+                    areas.push((priority, area.as_ref(), label));
+                } else if !occupied.iter().any(|other| other.intersects(label.rect)) {
                     occupied.push(label.rect);
                     current.push(label);
                 }
@@ -2336,7 +2346,37 @@ impl Viewer {
             if let Some(delay) = delay {
                 painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
             }
-            for label in &history.labels {
+            // 猶予中の山名も確定してから、残った空きに山域名を置く。
+            let available = name_history::LIMIT
+                .saturating_sub(history.labels.len() + usize::from(hidden.is_some()));
+            if !areas.is_empty() && available > 0 {
+                areas.sort_by_key(|(priority, _, _)| std::cmp::Reverse(*priority));
+                let markers = marks.iter().map(|mark| {
+                    let (radius, _, stroke) = markers::style(
+                        view.zoom,
+                        mark.matched,
+                        count,
+                        self.selected == Some(mark.index),
+                        points.point(mark.index).kind(),
+                    );
+                    Rect::from_center_size(screen(*mark), egui::Vec2::splat(2. * radius + stroke.width))
+                });
+                let obstacles = history.labels.iter().map(|l| l.rect).chain(hidden).chain(markers);
+                history.areas = area_labels::place(
+                    clip,
+                    obstacles,
+                    &history.areas,
+                    areas.into_iter().map(|(_, area, label)| (area, label)),
+                    available,
+                    |anchor, pos| match &projection {
+                        Some(p) => p.world_at_height(rect, pos, anchor.height),
+                        None => Some(view.world_at(rect, pos)),
+                    },
+                );
+            } else {
+                history.areas.clear();
+            }
+            for label in history.labels.iter().chain(&history.areas) {
                 if photo.is_some() {
                     painter.line_segment([label.position, label.rect.center_bottom()], (1.5, Color32::WHITE));
                     self.photo_export.label(label.position, label.galley.text());
@@ -2345,7 +2385,7 @@ impl Viewer {
                 painter.galley(label.rect.shrink(2.).min, Arc::clone(&label.galley), appearance::INK);
             }
         } else {
-            self.name_history.labels.clear();
+            self.name_history.clear();
         }
         let hovered = pointer.and_then(|pointer| {
             markers::in_paint_order(marks, self.selected)
@@ -3087,7 +3127,7 @@ impl eframe::App for Viewer {
                                             if displayed {
                                                 if ui.checkbox(&mut self.show_terrain, "").changed() {
                                                     self.water_anchors.clear();
-                                                    self.name_history.labels.clear();
+                                                    self.name_history.clear();
                                                     if let Some(source) = source {
                                                         self.range_enabled.insert(source.key.clone(), self.show_terrain);
                                                     }
@@ -3166,7 +3206,7 @@ impl eframe::App for Viewer {
                     self.close_point_file(ctx, file);
                 } else if point_visibility_changed {
                     self.water_anchors.clear();
-                    self.name_history.labels.clear();
+                    self.name_history.clear();
                     self.mark_view = None;
                     self.marker_mesh = None;
                 }
@@ -3234,7 +3274,7 @@ impl eframe::App for Viewer {
                     if changed {
                         self.mark_view = None;
                         self.water_anchors.clear();
-                        self.name_history.labels.clear();
+                        self.name_history.clear();
                     }
                     if let Some(index) = selected {
                         self.focus_point(ctx, index);

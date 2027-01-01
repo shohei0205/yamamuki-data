@@ -42,9 +42,16 @@ impl Label {
 #[derive(Default)]
 pub struct History {
     pub labels: Vec<Label>,
+    // 山域名は山名の猶予判定に混ぜず、次のフレームで位置だけを引き継ぐ。
+    pub areas: Vec<Label>,
 }
 
 impl History {
+    pub fn clear(&mut self) {
+        self.labels.clear();
+        self.areas.clear();
+    }
+
     // 通常の配置判定と猶予中の表示を分け、残した名前で自身の期限を延ばさない。
     pub fn update(
         &mut self,

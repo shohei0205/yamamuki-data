@@ -72,7 +72,7 @@ impl Area {
         })
     }
 
-    fn contains(&self, x: f64, y: f64) -> bool {
+    pub(crate) fn contains(&self, x: f64, y: f64) -> bool {
         let world = project(y, x);
         (0..2).all(|i| (self.bounds[0][i]..=self.bounds[1][i]).contains(&world[i]))
             && self.polygons.iter().any(|p| {
