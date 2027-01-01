@@ -240,7 +240,7 @@ impl BoundaryIndex {
     }
 }
 
-fn contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {
+pub(crate) fn contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {
     let Some(mut previous) = ring.last().copied() else {
         return false;
     };

@@ -79,17 +79,19 @@ pub fn in_paint_order(
 }
 
 // 1 種類につき、通常・絞り込み対象外とそれぞれの選択状態を並べる。
-const PALETTE: [(&str, Color32); 4] = [
+const PALETTE: [(&str, Color32); 5] = [
     ("山頂", Color32::from_rgb(23, 107, 82)),
     ("ランドマーク", Color32::from_rgb(145, 62, 199)),
     ("ダム", Color32::from_rgb(224, 100, 12)),
     ("湖沼", Color32::from_rgb(21, 103, 222)),
+    ("山域", crate::mountain_areas::COLOR),
 ];
 const STATES: usize = 4;
 const SPRITES: usize = PALETTE.len() * STATES;
 
 fn category(kind: PointKind) -> usize {
     match kind {
+        PointKind::Area => 4,
         PointKind::Peak | PointKind::Other => 0,
         PointKind::Landmark => 1,
         PointKind::Dam => 2,
@@ -296,7 +298,7 @@ mod tests {
         let mut cache = None;
         let sprites = Sprites::update(&mut cache, &ctx, 12., 100);
         let mut colors = std::collections::HashSet::new();
-        for (i, name) in ["peak", "landmark", "dam", "lake"].iter().enumerate() {
+        for (i, name) in ["peak", "landmark", "dam", "lake", "area"].iter().enumerate() {
             let p: crate::points::Point = serde_json::from_value(serde_json::json!({
                 "id": name, "type": name, "latitude": 36., "longitude": 138., "name": name
             })).unwrap();

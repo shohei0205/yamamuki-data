@@ -125,6 +125,23 @@ impl Detail {
                             point.longitude,
                             point.elevation_label()
                         ));
+                        let path = points.area_path(index);
+                        if !path.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("山域");
+                                for (level, &target) in path.iter().enumerate() {
+                                    if level > 0 {
+                                        ui.label("→");
+                                    }
+                                    let name = &points.point(target).name;
+                                    if target == index {
+                                        ui.label(name);
+                                    } else if ui.link(name).clicked() {
+                                        action = Some(Action::Select(target));
+                                    }
+                                }
+                            });
+                        }
                         if let Some(label) = point.lake_label.as_deref() {
                             ui.label(label);
                         }

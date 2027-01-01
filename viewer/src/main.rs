@@ -25,6 +25,7 @@ mod photo_compare;
 mod photo_align;
 mod photo_view;
 mod label_geometry;
+mod mountain_areas;
 mod point_detail;
 mod point_list;
 mod points;
@@ -588,7 +589,7 @@ impl Viewer {
                     SettingsSection::Points => {
                         markers::legend(ui);
                         ui.checkbox(&mut self.show_point_shapes, "地点の形状を表示")
-                            .on_hover_text("湖面と岸の輪郭、ダムの堤頂線を表示します。");
+                            .on_hover_text("山域の境界、湖面と岸の輪郭、ダムの堤頂線を表示します。");
                         ui.checkbox(&mut self.show_point_names, "地点名を常時表示")
                             .on_hover_text("丸印の横に名前を表示します。重なる名前は省きます。");
                     }
@@ -1474,7 +1475,11 @@ impl Viewer {
             observer.start_turn(ctx);
         } else {
             let point = points.point(index);
-            self.view.center = points::project(point.latitude, point.longitude);
+            if let Some(area) = &point.area {
+                self.coverage_fit = Some(area.bounds);
+            } else {
+                self.view.center = points::project(point.latitude, point.longitude);
+            }
         }
     }
 
@@ -2362,6 +2367,9 @@ impl Viewer {
             self.marker_popup = hovered.is_some();
             if let Some(mark) = hovered {
                 self.selected = Some(mark.index);
+                if self.observer.is_none() && let Some(area) = &points.point(mark.index).area {
+                    self.coverage_fit = Some(area.bounds);
+                }
                 if let Some(observer) = &mut self.observer {
                     observer.start_turn(painter.ctx());
                 }
@@ -3849,6 +3857,32 @@ impl eframe::App for Viewer {
                             .as_ref()
                             .is_some_and(|actions| actions.response.rect.contains(*pos))
                 });
+                let mut boundary_hit = None;
+                if self.show_point_markers && self.show_point_shapes && self.observer.is_none()
+                    && let Some(points) = &self.points
+                {
+                    // 表示位置が画面外でも、画面を横切る境界は描く。選択中の線を一番上に重ねる。
+                    for index in points.area_indices.iter().copied().filter(|&i| Some(i) != self.selected)
+                        .chain(self.selected.filter(|&i| points.point(i).area.is_some()))
+                    {
+                        let area = points.point(index).area.as_ref().unwrap();
+                        if !points.file(index).enabled || (0..2).any(|axis|
+                            area.bounds[1][axis] < bounds[0][axis] || area.bounds[0][axis] > bounds[1][axis])
+                        {
+                            continue;
+                        }
+                        let stroke = if self.selected == Some(index) {
+                            egui::Stroke::new(3_f32, Color32::from_rgb(192, 37, 117))
+                        } else if !self.list.matches(index) {
+                            egui::Stroke::new(1_f32, Color32::from_gray(140))
+                        } else {
+                            egui::Stroke::new(1.5_f32, mountain_areas::COLOR)
+                        };
+                        if area.paint(&painter, rect, &self.view, coverage_projection.as_ref(), stroke, click_position) {
+                            boundary_hit = Some(index);
+                        }
+                    }
+                }
                 let marker_pointer = click_position.or_else(|| {
                     pointer.filter(|pos| {
                         !dragging
@@ -3898,6 +3932,16 @@ impl eframe::App for Viewer {
                             self.marker_popup = false;
                         }
                         self.select_map_pin(ctx, None);
+                    } else if let Some(index) = boundary_hit {
+                        self.select_map_pin(ctx, None);
+                        if let Some(points) = &self.points {
+                            if self.list.clear_filter_to_reveal(points, index) {
+                                self.mark_view = None;
+                            }
+                            self.list.reveal(points, index);
+                        }
+                        self.focus_point(ctx, index);
+                        ctx.request_repaint();
                     } else if self.active_terrain().is_some() {
                         self.select_map_pin(ctx, None);
                         self.map_hit_job =

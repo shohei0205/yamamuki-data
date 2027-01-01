@@ -19,6 +19,8 @@ pub struct Point {
     #[serde(skip)]
     pub label_samples: Option<Box<crate::label_geometry::Samples>>,
     #[serde(skip)]
+    pub area: Option<Box<crate::mountain_areas::Area>>,
+    #[serde(skip)]
     pub lake_label: Option<Box<str>>,
     height_m: Option<f64>,
     base_diameter_m: Option<f64>,
@@ -49,6 +51,7 @@ pub const PROVENANCE_FIELDS: [(&str, &str); 3] = [
 #[serde(rename_all = "camelCase")]
 pub enum PointKind {
     Peak,
+    Area,
     Dam,
     Lake,
     Landmark,
@@ -75,6 +78,9 @@ impl Point {
     }
 
     pub fn elevation_label(&self) -> String {
+        if let Some(area) = &self.area {
+            return format!("山域　表示優先度 {}", area.priority);
+        }
         if let Some(b) = self.landmark() {
             format!("地盤標高 {} m　高さ {} m　頂部標高 {:.1} m", b.ground, b.height, b.summit())
         } else {
@@ -223,6 +229,7 @@ pub struct PointFile {
 pub struct Points {
     pub files: Vec<PointFile>,
     entries: Vec<Entry>,
+    pub area_indices: Vec<usize>,
     pub landmark_indices: Vec<usize>,
     pub bounds: [[f64; 2]; 2],
 }
@@ -364,6 +371,11 @@ impl Points {
             "ランドマーク {} の地盤標高、高さ、上下の直径を確認してください",
             point.id
         );
+        if matches!(point.kind, Some(PointKind::Area)) {
+            point.area = Some(Box::new(crate::mountain_areas::Area::read(
+                point.original.as_ref().unwrap().get(),
+            ).with_context(|| format!("山域 {} の読み込みに失敗しました", point.id))?));
+        }
         if matches!(point.kind, Some(PointKind::Dam | PointKind::Lake)) {
             #[derive(Deserialize)]
             struct Range {
@@ -428,6 +440,7 @@ impl Points {
                 info,
             }],
             landmark_indices: Vec::new(),
+            area_indices: Vec::new(),
             entries,
             bounds: Default::default(),
         };
@@ -484,12 +497,20 @@ impl Points {
         }
         self.bounds = [[1., 1.], [0., 0.]];
         self.landmark_indices.clear();
+        self.area_indices.clear();
         for (index, entry) in self.entries.iter().enumerate() {
             for (axis, value) in entry.world.into_iter().enumerate() {
                 self.bounds[0][axis] = self.bounds[0][axis].min(value);
                 self.bounds[1][axis] = self.bounds[1][axis].max(value);
             }
-            if entry.point.landmark().is_some() || entry.point.label_samples.is_some() {
+            if let Some(area) = &entry.point.area {
+                self.area_indices.push(index);
+                for axis in 0..2 {
+                    self.bounds[0][axis] = self.bounds[0][axis].min(area.bounds[0][axis]);
+                    self.bounds[1][axis] = self.bounds[1][axis].max(area.bounds[1][axis]);
+                }
+            }
+            if entry.point.area.is_some() || entry.point.landmark().is_some() || entry.point.label_samples.is_some() {
                 self.landmark_indices.push(index);
             }
         }

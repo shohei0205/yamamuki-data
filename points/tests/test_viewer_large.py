@@ -18,6 +18,9 @@ class LargeViewerTests(unittest.TestCase):
         parser=worker_dependencies+"\n"+validation+parser
         checks=r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),zlib=require('node:zlib');
+const areas=entriesFromJson(JSON.parse(require('node:fs').readFileSync('mountain-areas/mountain-areas.json','utf8')));
+assert.ok(areas.length>=168);
+assert.equal(areas.find(p=>p.pointName==='白馬連峰').source.parentId,'mountain-areas:ushiro-tateyama');
 const water={schemaFormat:'yamamuki-points',schemaVersion:6,points:[{id:'lake',name:'湖',type:'lake',latitude:35,longitude:139,provenance:{dataSource:'vector',elevationSource:'normal_pool'}}]};
 assert.equal(entriesFromJson(water).length,1);
 assert.throws(()=>entriesFromJson({...water,schemaVersion:7}));
@@ -153,5 +156,5 @@ const fixedHeight=table.style.height;assert.equal(fixedHeight,'8000044px');
 for(let i=0;i<200;i++){container.scrollTop=i%2?8000000-440:0;renderLargeRows();assert.equal(table.style.height,fixedHeight);assert.equal(container.scrollTop,i%2?8000000-440:0);assert.ok(rendered.length<50);}
 container.scrollTop=4000000;renderLargeRows();assert.equal(table.style.height,fixedHeight);assert.ok(table.style.transform.startsWith('translateY('));
 """
-        result=subprocess.run([shutil.which('node'),'-'],input=(provenance+labels+'const LARGE_POINT_LIMIT='+helpers+parser+rendering+revealing+detail+checks).encode('utf-8'),capture_output=True)
+        result=subprocess.run([shutil.which('node'),'-'],cwd=Path(__file__).resolve().parents[1],input=(provenance+labels+'const LARGE_POINT_LIMIT='+helpers+parser+rendering+revealing+detail+checks).encode('utf-8'),capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr.decode('utf-8',errors='replace'))
