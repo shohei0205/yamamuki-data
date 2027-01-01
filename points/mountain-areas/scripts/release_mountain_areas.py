@@ -4,6 +4,7 @@ import argparse
 from collections import defaultdict
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from shapely.geometry import Point, shape
 
@@ -75,9 +76,32 @@ def check_references(body, peaks):
                 or type(revision) is not int or revision <= 0):
             raise ValueError(f"Wikipedia の記事または版番号がありません: {key}")
         refs = source.get("referencePeakIds")
-        if not isinstance(refs, list) or not refs or len(refs) != len(set(refs)):
+        if not isinstance(refs, list) or len(refs) != len(set(refs)):
             raise ValueError(f"基準山頂の一覧が不正です: {key}")
         boundary = shape(area["boundary"])
+        urls = source.get("localSourceUrls")
+        if urls is not None and (not isinstance(urls, list) or not urls or any(
+                not isinstance(url, str) or urlsplit(url).scheme != "https" or not urlsplit(url).hostname
+                for url in urls)):
+            raise ValueError(f"地元の資料の URL が不正です: {key}")
+        # 山頂原本に該当する点がない尾根は、手で引いた境界と標高タイルの基準点を検査する。
+        anchors = source.get("terrainAnchors")
+        if not refs or anchors is not None:
+            if (refs or not urls or "radiusKm" in source
+                    or not isinstance(anchors, list) or len(anchors) < 2):
+                raise ValueError(f"手描きの山域には出典と複数の地形の基準点が必要です: {key}")
+            locations = set()
+            for anchor in anchors:
+                if not isinstance(anchor, dict):
+                    raise ValueError(f"地形の基準点が不正です: {key}")
+                x, y = anchor.get("longitude"), anchor.get("latitude")
+                if (type(x) not in (int, float) or type(y) not in (int, float)
+                        or not (-180 <= x <= 180 and -90 <= y <= 90)
+                        or not boundary.contains(Point(x, y))):
+                    raise ValueError(f"地形の基準点が山域の内側にありません: {key}")
+                locations.add((x, y))
+            if len(locations) != len(anchors):
+                raise ValueError(f"地形の基準点が重複しています: {key}")
         for ref in refs:
             if ref not in peaks:
                 raise ValueError(f"基準山頂が見つかりません: {key}, {ref}")

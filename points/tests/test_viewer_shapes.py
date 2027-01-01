@@ -63,7 +63,9 @@ assert.ok([...pointShapes.keys()].indexOf(alps)>[...pointShapes.keys()].indexOf(
 const expected=['北アルプス','後立山連峰','白馬連峰'];
 assert.deepEqual(areaPath(points[child]).map(p=>p.pointName),expected);
 assert.deepEqual(areaPath({source:{type:'peak'},longitude:137.7586,latitude:36.7586}).map(p=>p.pointName),expected);
-assert.deepEqual(areaPath({source:{type:'peak'},longitude:138.7274,latitude:35.3606}),[]);
+assert.deepEqual(areaPath({source:{type:'peak'},longitude:138.7274,latitude:35.3606}).map(p=>p.pointName),['富士山']);
+// 無意根山は余市三山の範囲外。
+assert.deepEqual(areaPath({source:{type:'peak'},longitude:141.040671,latitude:42.930775}),[]);
 let fits=0;
 map.fitBounds=()=>{fits++;};
 pointShapes.get(child).click();

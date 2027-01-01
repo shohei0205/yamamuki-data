@@ -177,7 +177,7 @@ mod tests {
     fn national_areas_follow_their_file_and_associate_peaks() {
         let source = include_bytes!("../../points/mountain-areas/mountain-areas.json");
         let mut points = Points::read(source.as_slice()).unwrap();
-        assert!(points.area_indices.len() >= 175);
+        assert_eq!(points.area_indices.len(), 218);
         let index = |points: &Points, name: &str| {
             (0..points.len())
                 .find(|&i| points.point(i).name == name)
@@ -190,12 +190,29 @@ mod tests {
                 .map(|&j| points.point(j).name.clone())
                 .collect::<Vec<_>>()
         };
+        for (name, tag) in [
+            ("富岡アルプス", "ご当地アルプス"),
+            ("屋久島", "ご当地アルプス（別名）"),
+        ] {
+            let area = points.point(index(&points, name));
+            assert!(area.tags.as_ref().unwrap().iter().any(|t| t == tag));
+        }
+        for (name, parent) in [("富岡アルプス", "関東山地"), ("房州アルプス", "房総丘陵")] {
+            assert_eq!(names(&points, index(&points, name)), [parent, name]);
+        }
         let expected = ["北アルプス", "後立山連峰", "白馬連峰"];
         assert_eq!(names(&points, index(&points, "白馬連峰")), expected);
         assert_eq!(
             names(&points, index(&points, "高尾・陣馬")),
             ["関東山地", "高尾・陣馬"]
         );
+        assert_eq!(
+            names(&points, index(&points, "乗鞍岳")),
+            ["北アルプス", "乗鞍岳"]
+        );
+        for name in ["三原山（伊豆大島）", "八丈富士", "三原山（八丈島）"] {
+            assert_eq!(names(&points, index(&points, name)), ["伊豆諸島", name]);
+        }
         let islands = points
             .point(index(&points, "小笠原諸島"))
             .area

@@ -8,6 +8,10 @@
 
 [国土地理院の山頂の原本](../../gsi-peaks/gsi-peaks-source.json)から、山域の広がりを確認する基準山頂を選び、`provenance.referencePeakIds` に ID を記録する。同名の山は座標で区別する。これは全所属山頂の一覧ではない。参照した原本の版は `metadata.sources` に記録する。
 
+[ご当地アルプス](local-alps.md)のように、地域の通称を採用した根拠が別にある場合は、`provenance.localSourceUrls` に資料の HTTPS URL を配列で記録する。範囲が同じ呼び名は別名にし、一部の尾根を指す場合は子山域にする。
+
+地理院の山頂原本に該当する山頂がない場合は、地元の資料と地理院の標高タイルを照合して境界を手で引く。`referencePeakIds` を空配列にし、`radiusKm` は指定しない。この場合は `localSourceUrls` と `provenance.terrainAnchors` が必要。後者には尾根を確認した境界内の異なる 2 地点以上を、それぞれ `longitude` と `latitude` を持つオブジェクトとして記録する。地形の基準点は山頂の地点データには追加しない。
+
 - ID は `mountain-areas:` に小文字の英数字とハイフンで短い名前を付ける。山域名や親を変えても ID は維持する。
 - 最上位の `parentId` は `null` にする。子には親の ID を指定する。階層の深さに制限はない。
 - 境界は GeoJSON の Polygon または MultiPolygon で、座標は経度、緯度の順に書く。各リングの始点と終点をそろえる。隣り合う山域で境界を共有するときは座標を合わせる。

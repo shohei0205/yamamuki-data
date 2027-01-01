@@ -19,7 +19,19 @@ class LargeViewerTests(unittest.TestCase):
         checks=r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),zlib=require('node:zlib');
 const areas=entriesFromJson(JSON.parse(require('node:fs').readFileSync('mountain-areas/mountain-areas.json','utf8')));
-assert.ok(areas.length>=175);
+assert.equal(areas.length,218);
+assert.equal(areas.filter(p=>p.tags.includes('ご当地アルプス')).length,33);
+assert.equal(areas.filter(p=>p.tags.includes('ご当地アルプス（別名）')).length,3);
+assert.equal(areas.find(p=>p.pointName==='富岡アルプス').source.parentId,'mountain-areas:kanto');
+assert.equal(areas.find(p=>p.pointName==='房州アルプス').source.parentId,'mountain-areas:boso');
+for(const name of ['余市三山','沼津アルプス','丹沢山地','海部山地']){
+  assert.ok(areas.some(p=>p.pointName===name));
+}
+for(const name of ['三原山（伊豆大島）','天上山','雄山','八丈富士','三原山（八丈島）']){
+  assert.equal(areas.find(p=>p.pointName===name).source.parentId,'mountain-areas:izu-islands');
+}
+assert.equal(areas.find(p=>p.pointName==='尾瀬').source.parentId,'mountain-areas:echigo');
+assert.ok(areas.find(p=>p.pointName==='朝日連峰').source.aliases.some(a=>a.name==='朝日山地'));
 assert.equal(areas.find(p=>p.pointName==='富士山').source.parentId,null);
 assert.equal(areas.find(p=>p.pointName==='高尾・陣馬').source.parentId,'mountain-areas:kanto');
 assert.equal(areas.find(p=>p.pointName==='白馬連峰').source.parentId,'mountain-areas:ushiro-tateyama');
