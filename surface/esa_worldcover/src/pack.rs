@@ -162,7 +162,83 @@ pub fn import(db: &mut Connection, source: &Path, version: &str) -> Result<()> {
             write.execute(params![dataset, key, z, x, y, encoding, payload])?;
         }
     }
+    fill_pacific_gap(&tx, dataset, &shade["neutral"])?;
     yamamuki_data_sqlite::recompute_surface_coverage(&tx, dataset)?;
     tx.commit()?;
+    Ok(())
+}
+
+// 日本版の東端で北・西・南を収録済みのときだけ、間の太平洋を海として補う。
+fn fill_pacific_gap(db: &Connection, dataset: i64, neutral: &Value) -> Result<()> {
+    let neighbors: i64 = db.query_row(
+        "SELECT count(*) FROM surface_tiles
+         WHERE dataset_key=?1 AND z=5 AND layer_key IN (1,2,3)
+           AND ((x=29 AND y IN (11,13)) OR (x=28 AND y=12))",
+        [dataset],
+        |row| row.get(0),
+    )?;
+    if neighbors != 9 {
+        return Ok(());
+    }
+    let neutral = neutral
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .context("陰影の中立値が不正です")?;
+    for (layer, value) in [(1, 0), (2, 255), (3, neutral)] {
+        let side: u32 = db.query_row(
+            "SELECT tile_pixels FROM surface_levels WHERE dataset_key=?1 AND layer_key=?2 AND z=5",
+            params![dataset, layer],
+            |row| row.get(0),
+        )?;
+        ensure!((1..=4096).contains(&side), "タイル寸法が範囲外です");
+        let mut payload = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut payload).encode(
+            &vec![value; (side * side) as usize],
+            side,
+            side,
+            image::ExtendedColorType::L8,
+        )?;
+        db.execute(
+            "INSERT INTO surface_tiles VALUES(?1,?2,5,29,12,2,?3)
+             ON CONFLICT(dataset_key,layer_key,z,x,y) DO NOTHING",
+            params![dataset, layer, payload],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pacific_gap_only_fills_missing_z5_tiles() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE surface_levels(dataset_key,layer_key,z,tile_pixels);
+         CREATE TABLE surface_tiles(dataset_key,layer_key,z,x,y,encoding,payload,
+             PRIMARY KEY(dataset_key,layer_key,z,x,y));
+         INSERT INTO surface_levels VALUES(1,1,5,512),(1,2,5,512),(1,3,5,512);
+         INSERT INTO surface_tiles SELECT 1,layer_key,5,29,11,2,X'01' FROM surface_levels;
+         INSERT INTO surface_tiles SELECT 1,layer_key,5,29,13,2,X'01' FROM surface_levels;",
+    )?;
+    let count = || {
+        db.query_row("SELECT count(*) FROM surface_tiles", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    fill_pacific_gap(&db, 1, &json!(136))?;
+    assert_eq!(count()?, 6);
+    db.execute(
+        "INSERT INTO surface_tiles SELECT 1,layer_key,5,28,12,2,X'01' FROM surface_levels",
+        [],
+    )?;
+    fill_pacific_gap(&db, 1, &json!(136))?;
+    fill_pacific_gap(&db, 1, &json!(140))?;
+    assert_eq!(count()?, 12);
+    for (layer, value) in [(1, 0), (2, 255), (3, 136)] {
+        let payload: Vec<u8> = db.query_row(
+            "SELECT payload FROM surface_tiles WHERE dataset_key=1 AND layer_key=?1 AND z=5 AND x=29 AND y=12",
+            [layer], |r| r.get(0),
+        )?;
+        let image = yamamuki_data_sqlite::decode_tile(2, &payload, 512)?.to_luma8();
+        assert!(image.iter().all(|&v| v == value));
+    }
     Ok(())
 }
