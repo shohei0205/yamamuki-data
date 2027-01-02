@@ -1490,15 +1490,16 @@
               "name": {
                 "method": "usage",
                 "urls": [
-                  "https://ja.wikipedia.org/w/index.php?oldid=111628433"
+                  "https://ja.wikipedia.org/w/index.php?oldid=111628433",
+                  "https://www.shihoro.jp/kids/weather/"
                 ]
               },
               "nameReading": {
-                "method": "derived",
+                "method": "paired",
                 "urls": [
-                  "https://ja.wikipedia.org/w/index.php?oldid=111628433"
+                  "https://www.shihoro.jp/kids/weather/"
                 ],
-                "note": "大雪山の読みを参考にした。名称全体の読みは未確認。"
+                "note": "士幌町が「大雪山系」に付けた読みを採用。"
               }
             }
           },
@@ -1603,7 +1604,7 @@
       "aliases": [
         {
           "name": "大雪山系",
-          "nameReading": "たいせつざんけい"
+          "nameReading": "だいせつざんけい"
         }
       ]
     },
@@ -5743,7 +5744,7 @@
                   "https://akitayuzawa.jp/midokoro0533.html",
                   "https://www.forest-akita.jp/data/100mei-top/camuro/camuro.html"
                 ],
-                "note": "資料は表記の用例。「小」を「こ」と読んだが、名称全体の読みは未確認。"
+                "note": "湯沢市観光物産協会とあきた森づくり活動サポートセンターの資料で表記を確認。「小」に読み仮名がないため「こ」と仮定。「しょう」と読む可能性もある。"
               }
             }
           },
@@ -27944,11 +27945,11 @@
             ]
           },
           "nameReading": {
-            "method": "derived",
+            "method": "paired",
             "urls": [
               "https://ja.wikipedia.org/w/index.php?oldid=112161265"
             ],
-            "note": "山原の読みをもとにした。"
+            "note": "参照記事に「山原」の読みとして明記された「やんばる」を表示名と読みに使用。"
           },
           "aliases": {
             "山原": {
