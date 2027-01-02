@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -110,11 +111,92 @@ def check_references(body, peaks):
                 raise ValueError(f"基準山頂が山域の内側にありません: {key}, {ref} {peak['name']}")
 
 
+def check_field_sources(area, peaks):
+    """外部サイトには接続せず、各項目の出典と原本の対応を確認する。"""
+    source = area["provenance"]
+    fields = source.get("fieldSources")
+    key = area["id"]
+    if not isinstance(fields, dict):
+        raise ValueError(f"項目別の出典がありません: {key}")
+    revision_url = f"https://ja.wikipedia.org/w/index.php?oldid={source['revisionId']}"
+    if source.get("wikipediaRevisionUrl") != revision_url:
+        raise ValueError(f"Wikipedia の版へのリンクが一致しません: {key}")
+
+    def check(group, field, methods, required=True):
+        entry = group.get(field)
+        if not isinstance(entry, dict) or entry.get("method") not in methods:
+            raise ValueError(f"出典の種類が不正です: {key}, {field}")
+        urls = entry.get("urls", [])
+        if not isinstance(urls, list) or (required and not urls):
+            raise ValueError(f"出典 URL がありません: {key}, {field}")
+        for url in urls:
+            if not isinstance(url, str) or not url.startswith("https://") or not urlsplit(url).hostname:
+                raise ValueError(f"出典 URL が不正です: {key}, {field}")
+            if urlsplit(url).hostname == "ja.wikipedia.org" and url != revision_url:
+                # 合成した表示名では、島名や市町村名の読みを別記事で確認することがある。
+                if entry["method"] != "derived" or not re.fullmatch(
+                        r"https://ja\.wikipedia\.org/w/index\.php\?oldid=[1-9][0-9]*", url):
+                    raise ValueError(f"出典の版が一致しません: {key}, {field}")
+        if entry["method"] == "peak":
+            ref = entry.get("peakId")
+            if ref not in source["referencePeakIds"]:
+                raise ValueError(f"出典の山頂が基準山頂にありません: {key}, {field}")
+        return entry
+
+    def check_name(item, group):
+        check(group, "name", ("usage", "editorial"))
+        reading = check(group, "nameReading", ("paired", "peak", "derived", "composed"))
+        if reading["method"] in ("derived", "composed"):
+            note = reading.get("note")
+            if not isinstance(note, str) or not note.strip():
+                raise ValueError(f"読みの決め方がありません: {key}, {item['name']}")
+        if reading["method"] == "peak":
+            peak = peaks[reading["peakId"]]
+            if any(item[k] != peak.get(k) for k in ("name", "nameReading")):
+                raise ValueError(f"山頂の名称または読みと一致しません: {key}, {item['name']}")
+
+    check_name(area, fields)
+    aliases = fields.get("aliases", {})
+    if not isinstance(aliases, dict) or set(aliases) != {a["name"] for a in area.get("aliases", [])}:
+        raise ValueError(f"別名と出典が一致しません: {key}")
+    for alias in area.get("aliases", []):
+        group = aliases[alias["name"]]
+        if not isinstance(group, dict):
+            raise ValueError(f"別名の出典が不正です: {key}")
+        check_name(alias, group)
+    for field in ("parentId", "priority"):
+        check(fields, field, ("editorial",), required=False)
+    if area.get("tags"):
+        check(fields, "tags", ("editorial",))
+    if area.get("wikidataUrl"):
+        check(fields, "wikidataUrl", ("articleItem",))
+    boundary = check(fields, "boundary", ("estimated", "fixed", "adjusted", "ridge"))
+    if (boundary["method"] == "estimated") != ("radiusKm" in source):
+        raise ValueError(f"境界の作り方と推定半径が一致しません: {key}")
+    if boundary["method"] == "ridge":
+        width = boundary.get("widthKm")
+        if type(width) not in (int, float) or width <= 0:
+            raise ValueError(f"尾根からの幅が不正です: {key}")
+
+    label = check(fields, "labelPosition", ("peak", "terrainAnchor", "editorial"),
+                  required=False)
+    if label["method"] == "editorial":
+        return
+    locations = ([peaks[label["peakId"]]] if label["method"] == "peak"
+                 else source.get("terrainAnchors", []))
+    if not label.get("urls") or not any(
+            all(round(p[k], 6) == area[k] for k in ("longitude", "latitude")) for p in locations):
+        raise ValueError(f"表示位置と出典が一致しません: {key}")
+
+
 def prepare(version, directory):
     body = json.loads(DATA.read_bytes())
     validate(body)
     peaks = json.loads((ROOT.parent / "gsi-peaks/gsi-peaks-source.json").read_bytes())
-    check_references(body, {peak["id"]: peak for peak in peaks["points"]})
+    by_id = {peak["id"]: peak for peak in peaks["points"]}
+    check_references(body, by_id)
+    for area in body["points"]:
+        check_field_sources(area, by_id)
     return landmark_release.prepare(version, directory, DATASET, "山域", body)
 
 

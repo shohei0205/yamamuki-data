@@ -116,6 +116,8 @@ def build(body, peaks, sample):
                             - min(p.get("elevationM") or 0, 4000) / 1000)
                 area["longitude"] = round(label["longitude"], 6)
                 area["latitude"] = round(label["latitude"], 6)
+                if "fieldSources" in area["provenance"]:
+                    area["provenance"]["fieldSources"]["labelPosition"]["peakId"] = label["id"]
                 area["boundary"] = mapping(orient_polygons(project(region, reverse=True)))
             if children[key]:
                 partition(key, region)

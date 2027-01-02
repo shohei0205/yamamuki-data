@@ -23,6 +23,60 @@ class MountainAreasTest(unittest.TestCase):
         self.hotaka = areas["穂高連峰"]
         self.yari = areas["槍ヶ岳周辺"]
 
+    def test_field_sources(self):
+        areas = {p["name"]: p for p in self.body["points"]}
+        for name in ("富岡アルプス", "沼津アルプス"):
+            source = areas[name]["provenance"]
+            fields = source["fieldSources"]
+            self.assertTrue(set(source["localSourceUrls"]) <= set(fields["name"]["urls"]))
+            self.assertEqual(fields["tags"]["urls"], source["localSourceUrls"])
+        fields = areas["富岡アルプス"]["provenance"]["fieldSources"]
+        self.assertEqual(fields["labelPosition"]["method"], "terrainAnchor")
+        self.assertIn("神成山九連峰", fields["aliases"])
+        self.assertNotIn(areas["富岡アルプス"]["provenance"]["wikipediaRevisionUrl"],
+                         fields["name"]["urls"])
+
+    def test_missing_field_sources(self):
+        source = self.root["provenance"]
+        fields = source["fieldSources"]
+        for target, changes in [
+            (source, {"wikipediaRevisionUrl": "https://ja.wikipedia.org/w/index.php?oldid=1"}),
+            (fields, {"aliases": {}}),
+            (fields["name"], {"urls": []}),
+            (fields["boundary"], {"urls": ["https://"]}),
+            (fields["nameReading"], {"method": "paired", "urls": []}),
+        ]:
+            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
+                release.check_field_sources(self.root, {})
+
+    def test_reading_evidence(self):
+        fields = self.root["provenance"]["fieldSources"]
+        urls = ["https://ja.wikipedia.org/w/index.php?oldid=123"]
+        for entry in [
+            {"method": "unverified"},
+            {"method": "searchResult", "urls": urls},
+            {"method": "derived", "urls": urls},
+            {"method": "composed", "note": "表記から推定"},
+            {"method": "derived", "urls": ["https://ja.wikipedia.org/wiki/山"], "note": "地名から推定"},
+            {"method": "paired", "urls": urls},
+        ]:
+            with self.subTest(entry=entry), patch.dict(fields, nameReading=entry), self.assertRaises(ValueError):
+                release.check_field_sources(self.root, {})
+        with patch.dict(fields, nameReading={"method": "derived", "urls": urls, "note": "地名から推定"}):
+            release.check_field_sources(self.root, {})
+
+    def test_alias_reading_evidence(self):
+        aliases = self.root["provenance"]["fieldSources"]["aliases"]
+        reading = aliases["飛騨山脈"]["nameReading"]
+        with patch.dict(reading, urls=[]), self.assertRaises(ValueError):
+            release.check_field_sources(self.root, {})
+
+    def test_label_source_must_match_coordinates(self):
+        area = next(p for p in self.body["points"] if p["name"] == "利尻山")
+        ref = area["provenance"]["fieldSources"]["labelPosition"]["peakId"]
+        with self.assertRaisesRegex(ValueError, "表示位置"):
+            release.check_field_sources(area, {ref: {"longitude": 0, "latitude": 0}})
+
     def test_area_and_alias_readings(self):
         for area in self.body["points"]:
             for entry in [area, *area.get("aliases", [])]:

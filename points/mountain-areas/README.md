@@ -53,10 +53,16 @@
 
 山域名を置く位置には `longitude` と `latitude` を使う。山域全体を画面に収めるときは `boundary` の外接矩形を使う。
 
+## 地点ごとの出典
+
+各地点の `provenance.fieldSources` に、項目ごとの根拠を記録した。`method` は確認方法や決め方、`urls` は参照先、`note` は補足を示す。例えば富岡アルプスは、`name.urls` で通称の用例を、`aliases["神成山九連峰"].nameReading` で別名の読みの根拠をたどれる。
+
+読みは、資料に名称と一緒に載っているものと、山名や地名などを組み合わせて決めたものを区別した。後者は `note` に決め方を記録した。境界は地図表示用に作成した概略で、親子関係と表示の優先度は山むきで決めた。[項目ごとの記録方法](docs/development.md#項目ごとの出典)に区分をまとめた。
+
 ## 出典とライセンス
 
 ご当地アルプスの通称と範囲は、自治体や観光協会、山岳会などの資料でも確認した。追加した山域や別名の資料は各地点の `provenance.localSourceUrls` から参照できる。
 
-山域名や読み、山の位置関係は [Wikipedia 日本語版](https://ja.wikipedia.org/wiki/山脈と山地の一覧)の各記事の執筆者による情報を参照した。各地点の `wikipediaUrl` が参照記事を示す。確認した版は `provenance.revisionId` を `https://ja.wikipedia.org/w/index.php?oldid=` の末尾に付けて開ける。記事の本文や図は収録していない。資料の利用条件は [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)。[Wikidata](https://www.wikidata.org/) の項目に対応する場合は `wikidataUrl` を付けた（[CC0](https://www.wikidata.org/wiki/Wikidata:Licensing)）。
+山域名や読み、山の位置関係は [Wikipedia 日本語版](https://ja.wikipedia.org/wiki/山脈と山地の一覧)の各記事の執筆者による情報を参照した。各地点の `wikipediaUrl` が参照記事を示す。確認した版は `provenance.wikipediaRevisionUrl` から開ける。記事の本文や図は収録していない。資料の利用条件は [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)。[Wikidata](https://www.wikidata.org/) の項目に対応する場合は `wikidataUrl` を付けた（[CC0](https://www.wikidata.org/wiki/Wikidata:Licensing)）。
 
 出典：国土地理院（最適化ベクトルタイル・日本の主な山岳標高一覧・自然地名・標高タイル）を加工して作成。[国土地理院の山頂](../gsi-peaks/README.md#出典とライセンス)の位置と[標高タイル](https://maps.gsi.go.jp/development/ichiran.html)（DEM10B）から、山域の境界と名称の表示位置を決めた。元資料の利用条件は[公共データ利用規約（第1.0版）](https://www.gsi.go.jp/kikakuchousei/kikakuchousei40182.html)を参照。
